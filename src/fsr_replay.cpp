@@ -4,7 +4,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
-#include <ffx_api_loader.h>
+#include <ffx_api.h>
 #include <dx12/ffx_api_dx12.h>
 #include <ffx_upscale.h>
 
@@ -226,7 +226,12 @@ struct Texture {
 
 struct Upscaler {
     HMODULE module = nullptr;
-    ffxFunctions api{};
+    struct {
+        PfnFfxCreateContext CreateContext = nullptr;
+        PfnFfxDestroyContext DestroyContext = nullptr;
+        PfnFfxQuery Query = nullptr;
+        PfnFfxDispatch Dispatch = nullptr;
+    } api;
     ffxContext context = nullptr;
 
     ~Upscaler()
@@ -235,7 +240,14 @@ struct Upscaler {
         if (module) FreeLibrary(module);
     }
 
-    void Initialize(ID3D12Device* device, const InputHeader& capture)
+    template<typename Function>
+    void LoadExport(Function& function, const char* name)
+    {
+        function = reinterpret_cast<Function>(GetProcAddress(module, name));
+        if (!function) throw std::runtime_error(std::string("amd_fidelityfx_loader_dx12.dll is missing ") + name);
+    }
+
+    void Load()
     {
         wchar_t executable[MAX_PATH];
         const DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
@@ -246,12 +258,16 @@ struct Upscaler {
         }
         const auto runtime = directory / L"amd_fidelityfx_loader_dx12.dll";
         module = LoadLibraryExW(runtime.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        if (!module) throw std::runtime_error("Cannot load amd_fidelityfx_loader_dx12.dll");
-        ffxLoadFunctions(&api, module);
-        if (!api.CreateContext || !api.DestroyContext || !api.Query || !api.Dispatch) {
-            throw std::runtime_error("The DLL does not export the FidelityFX API");
-        }
+        if (!module) Check(HRESULT_FROM_WIN32(GetLastError()), "Load amd_fidelityfx_loader_dx12.dll");
+        LoadExport(api.CreateContext, "ffxCreateContext");
+        LoadExport(api.DestroyContext, "ffxDestroyContext");
+        LoadExport(api.Query, "ffxQuery");
+        LoadExport(api.Dispatch, "ffxDispatch");
+    }
 
+    void Initialize(ID3D12Device* device, const InputHeader& capture)
+    {
+        Load();
         std::uint64_t count = 0;
         ffxQueryDescGetVersions versions{};
         versions.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
@@ -324,11 +340,17 @@ struct Upscaler {
 
 int wmain(int argc, wchar_t** argv)
 {
-    if (argc != 3) {
-        std::fprintf(stderr, "Usage: FEAR.FsrReplay.exe <capture.ffsr> <output.bmp>\n");
-        return 2;
-    }
     try {
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--check-runtime") {
+            Upscaler fsr;
+            fsr.Load();
+            std::puts("FidelityFX API exports verified");
+            return 0;
+        }
+        if (argc != 3) {
+            std::fprintf(stderr, "Usage: FEAR.FsrReplay.exe <capture.ffsr> <output.bmp>\n");
+            return 2;
+        }
         const std::filesystem::path input = argv[1];
         const std::filesystem::path outputPath = argv[2];
         if (outputPath.extension() != L".bmp") throw std::runtime_error("Use a .bmp output path");

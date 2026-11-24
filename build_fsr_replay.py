@@ -1,6 +1,7 @@
 import shutil
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -10,7 +11,6 @@ SDK_URL = f"https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityF
 HEADERS = (
     "api/include/ffx_api.h",
     "api/include/ffx_api_types.h",
-    "api/include/ffx_api_loader.h",
     "api/include/dx12/ffx_api_dx12.h",
     "upscalers/include/ffx_upscale.h",
 )
@@ -54,9 +54,11 @@ def main() -> None:
             package.write(file, file.name)
         package.write(notice, "AMD-FSR-SDK-LICENSE.md")
         package.write(repo / "README.md", "README.md")
-    with ZipFile(archive) as package:
+    with ZipFile(archive) as package, TemporaryDirectory(prefix="fear-fsr-replay-") as smoke_test:
         if package.testzip() is not None:
             raise ValueError(f"Corrupt file in {archive}")
+        package.extractall(smoke_test)
+        subprocess.run([str(Path(smoke_test) / executable.name), "--check-runtime"], check=True)
 
 
 if __name__ == "__main__":
