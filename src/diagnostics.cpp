@@ -14,6 +14,8 @@
 #include <cwchar>
 #include <new>
 
+#include "dxvk_bridge.hpp"
+#include "fsr_client.hpp"
 #include "fsr_live_input.hpp"
 #include "fsr_live_launch.hpp"
 #include "shader_bytecode.hpp"
@@ -100,6 +102,7 @@ ULONGLONG nextRequestCheck = 0;
 bool presentObserved = false;
 bool keyWasDown = false;
 bool replayKeyWasDown = false;
+bool fsrKeyWasDown = false;
 bool requestSeen = false;
 ReplayCapture replayCapture;
 
@@ -217,9 +220,12 @@ HRESULT WINAPI ObserveTexture(IDirect3DDevice9* device, DWORD slot, IDirect3DBas
     return result;
 }
 
+void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const RECT* sourceRect, IDirect3DSurface9* destination);
+
 HRESULT WINAPI ObserveCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const RECT* sourceRect,
     IDirect3DSurface9* destination, const RECT* destinationRect, D3DTEXTUREFILTERTYPE filter)
 {
+    LiveBeforeCopy(device, source, sourceRect, destination);
     const HRESULT result = original.StretchRect(device, source, sourceRect, destination, destinationRect, filter);
     if (SUCCEEDED(result) && BeginObservation(device)) {
         RecordSurface(EventKind::CopySource, source);
@@ -344,8 +350,11 @@ void SampleDepthEncoder(IDirect3DDevice9* device)
     }
 }
 
+void LiveProbe(IDirect3DDevice9* device);
+
 void ProbeDraw(IDirect3DDevice9* device)
 {
+    LiveProbe(device);
     if (!BeginObservation(device)) return;
     const bool needDepth = depthSample.shader.hash != shader_bytecode::SikkmodShadowBlur;
     if (needDepth || !geometryTransforms.recorded || !depthEncoder.shader) {
@@ -664,6 +673,309 @@ void FinishReplayFrame(IDirect3DDevice9* device)
     replayCapture = {};
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// FSR on every frame (fsr_link.hpp): the scene and Sikkmod's packed depth at the copy of the finished scene, before the
+// HUD, go to FEAR.FsrReplay.exe --serve, and its output replaces the scene in the back buffer.
+
+struct ShaderEntry {
+    const void* shader = nullptr; // holds a reference, so the address is never reused for another shader
+    shader_bytecode::Metadata metadata;
+};
+
+std::array<ShaderEntry, 4096> shaderTable;
+unsigned shaderTableCount = 0;
+IDirect3DDevice9* shaderTableDevice = nullptr;
+
+// The references would keep a device the game replaced alive
+void ClearShaderTable()
+{
+    for (auto& entry : shaderTable) {
+        if (entry.shader) static_cast<IUnknown*>(const_cast<void*>(entry.shader))->lpVtbl->Release(
+            static_cast<IUnknown*>(const_cast<void*>(entry.shader)));
+        entry = {};
+    }
+    shaderTableCount = 0;
+}
+
+// Metadata of a shader returned by Get*Shader, whose reference this takes
+template <typename Shader>
+const shader_bytecode::Metadata& LookupShader(Shader* shader)
+{
+    const auto key = reinterpret_cast<std::uintptr_t>(shader);
+    std::size_t index = (key >> 4) * 2654435761u % shaderTable.size();
+    for (;; index = (index + 1) % shaderTable.size()) {
+        auto& entry = shaderTable[index];
+        if (entry.shader == shader) {
+            shader->lpVtbl->Release(shader);
+            return entry.metadata;
+        }
+        if (entry.shader) continue;
+        if (shaderTableCount < shaderTable.size() * 3 / 4) {
+            entry = {shader, GetBytecode(shader)};
+            ++shaderTableCount;
+            return entry.metadata;
+        }
+        static shader_bytecode::Metadata uncached;
+        uncached = GetBytecode(shader);
+        shader->lpVtbl->Release(shader);
+        return uncached;
+    }
+}
+
+struct LiveFsr {
+    bool enabled = false;          // wanted: ini, Ctrl+Shift+F10 or the live bridge
+    bool failed = false;           // gave up until the game restarts
+    float sharpness = 0.0f;
+    IDirect3DDevice9* device = nullptr;
+    dxvk_bridge::Bridge* bridge = nullptr;
+    fsr_client::Helper helper;
+    bool helperStarted = false;
+    std::uint64_t value = 0;       // last fence value submitted
+    bool reset = true;
+    LARGE_INTEGER lastEvaluate{};
+    LARGE_INTEGER frequency{};
+
+    // This frame
+    IDirect3DSurface9* backBuffer = nullptr; // compared only, not referenced
+    UINT width = 0;
+    UINT height = 0;
+    IDirect3DTexture9* packedDepth = nullptr;
+    float clipDepthScale = 0.0f;
+    fsr_live::CameraConstants camera{};
+    bool cameraSeen = false;
+    bool evaluated = false;
+    bool backBufferChecked = false;
+
+    // Since the last statistics line
+    unsigned frames = 0, evaluatedFrames = 0, noDepth = 0, noCamera = 0, noCopy = 0;
+    double cpuMs = 0.0, cpuMaxMs = 0.0;
+};
+
+LiveFsr& live = *new LiveFsr; // never destroyed: the helper outlives nothing at exit, it watches the game process
+
+bool LiveActive()
+{
+    return live.enabled && !live.failed;
+}
+
+// This frame's back buffer, looked up at its first use: with several buffers each frame renders into the next one
+bool LiveBackBuffer(IDirect3DDevice9* device)
+{
+    if (live.width) return true;
+    if (live.backBufferChecked) return false;
+    live.backBufferChecked = true;
+    if (device != shaderTableDevice) {
+        ClearShaderTable();
+        shaderTableDevice = device;
+    }
+    IDirect3DSurface9* surface = nullptr;
+    if (FAILED(IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &surface)) || !surface) return false;
+    D3DSURFACE_DESC desc{};
+    if (SUCCEEDED(IDirect3DSurface9_GetDesc(surface, &desc)) && desc.MultiSampleType == D3DMULTISAMPLE_NONE &&
+        fsr_live::ValidSize(desc.Width, desc.Height)) {
+        live.backBuffer = surface;
+        live.width = desc.Width;
+        live.height = desc.Height;
+    }
+    IDirect3DSurface9_Release(surface);
+    return live.width != 0;
+}
+
+void LiveProbe(IDirect3DDevice9* device)
+{
+    if (!LiveActive() || live.evaluated || (live.packedDepth && live.cameraSeen) || !LiveBackBuffer(device)) return;
+    IDirect3DPixelShader9* pixelShader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixelShader)) || !pixelShader) return;
+    const auto& pixel = LookupShader(pixelShader);
+    if (pixel.depthSampler < 0) return;
+
+    if (pixel.hash == shader_bytecode::SikkmodShadowBlur) {
+        if (live.packedDepth) return;
+        IDirect3DBaseTexture9* texture = nullptr;
+        if (FAILED(IDirect3DDevice9_GetTexture(device, pixel.depthSampler, &texture)) || !texture) return;
+        DWORD srgb = 0;
+        float constant[4]{};
+        if (IDirect3DBaseTexture9_GetType(texture) != D3DRTYPE_TEXTURE ||
+            FAILED(IDirect3DDevice9_GetSamplerState(device, pixel.depthSampler, D3DSAMP_SRGBTEXTURE, &srgb)) || srgb ||
+            FAILED(IDirect3DDevice9_GetPixelShaderConstantF(device, 0, constant, 1))) {
+            IDirect3DBaseTexture9_Release(texture);
+            return;
+        }
+        live.packedDepth = reinterpret_cast<IDirect3DTexture9*>(texture);
+        live.clipDepthScale = constant[0];
+        return;
+    }
+
+    // The first scene draw that reads depth into the back buffer's size holds the camera, as in the captures
+    if (live.cameraSeen) return;
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    D3DSURFACE_DESC desc{};
+    const HRESULT described = IDirect3DSurface9_GetDesc(target, &desc);
+    IDirect3DSurface9_Release(target);
+    if (FAILED(described) || desc.Width != live.width || desc.Height != live.height) return;
+    IDirect3DVertexShader9* vertexShader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertexShader)) || !vertexShader) return;
+    const auto& vertex = LookupShader(vertexShader);
+    if (vertex.objectToClip < 0 || vertex.objectToWorld < 0) return;
+    live.cameraSeen = SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToClip, &live.camera.objectToClip[0][0], 4)) &&
+        SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToWorld, &live.camera.objectToWorld[0][0], 3));
+}
+
+void LiveFail(const char* stage, const char* reason, long code, const char* message = "")
+{
+    Log("error stage=fsr-%s reason=%s code=%ld message=\"%s\"", stage, reason ? reason : "unknown", code, message);
+    live.failed = true;
+    live_server::fsrState.store(2, std::memory_order_relaxed);
+    // A copy of the output may wait for a fence value the helper will not signal any more
+    if (live.bridge && live.value) live.bridge->SignalFromCpu(live.value);
+    live.helper.Stop();
+}
+
+bool LiveReady(IDirect3DDevice9* device)
+{
+    if (live.device != device) {
+        // A new device: the bridge of the old one is abandoned, its Vulkan device may be gone
+        live.bridge = new (std::nothrow) dxvk_bridge::Bridge;
+        live.device = device;
+        live.value = 0;
+        if (!live.bridge || !live.bridge->Init(device)) {
+            LiveFail("dxvk", live.bridge ? live.bridge->failure : "allocate", live.bridge ? live.bridge->result : 0);
+            return false;
+        }
+        Log("status stage=fsr-dxvk luid=%08lX:%08lX", static_cast<unsigned long>(live.bridge->luid.HighPart),
+            static_cast<unsigned long>(live.bridge->luid.LowPart));
+    }
+    if (!live.helperStarted) {
+        wchar_t executable[MAX_PATH];
+        if (!SiblingPath(pluginModule, FsrReplayExecutable, executable) || GetFileAttributesW(executable) == INVALID_FILE_ATTRIBUTES) {
+            LiveFail("helper", "helper-missing", 0);
+            return false;
+        }
+        Log("status stage=fsr-helper-start");
+        if (!live.helper.Start(executable, logFile, live.bridge->luid, 20000)) {
+            LiveFail("helper", live.helper.failure, static_cast<long>(live.helper.error), live.helper.Message());
+            return false;
+        }
+        live.helperStarted = true;
+        Log("status stage=fsr-helper-ready adapter=\"%s\"", live.helper.Message());
+    }
+    if (live.bridge->Width() != live.width || live.bridge->Height() != live.height) {
+        if (!live.helper.Collect(2000)) {
+            LiveFail("configure", live.helper.failure, static_cast<long>(live.helper.error), live.helper.Message());
+            return false;
+        }
+        auto& shared = *live.helper.shared;
+        shared.width = shared.outputWidth = live.width;
+        shared.height = shared.outputHeight = live.height;
+        if (!live.helper.Call(fsr_link::Command::Configure, 10000)) {
+            LiveFail("configure", live.helper.failure, static_cast<long>(live.helper.error), live.helper.Message());
+            return false;
+        }
+        if (!live.bridge->Import(shared, live.width, live.height, live.width, live.height)) {
+            LiveFail("import", live.bridge->failure, live.bridge->result);
+            return false;
+        }
+        live.reset = true;
+        Log("status stage=fsr-configured width=%u height=%u", live.width, live.height);
+    }
+    return true;
+}
+
+void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const RECT* sourceRect, IDirect3DSurface9* destination)
+{
+    if (!LiveActive() || live.evaluated || !source || !LiveBackBuffer(device) || source != live.backBuffer ||
+        destination == source || sourceRect) return;
+    D3DSURFACE_DESC desc{};
+    if (!destination || FAILED(IDirect3DSurface9_GetDesc(destination, &desc)) || desc.Width < live.width || desc.Height < live.height) return;
+    // The copy of the finished scene: from here on the frame is the HUD
+    live.evaluated = true;
+    if (!live.packedDepth || !live.cameraSeen) {
+        ++(live.packedDepth ? live.noCamera : live.noDepth);
+        live.reset = true;
+        return;
+    }
+
+    LARGE_INTEGER start{};
+    QueryPerformanceCounter(&start);
+    if (!LiveReady(device)) return;
+    // The helper took the request before; it answers once its GPU work for it is queued
+    if (!live.helper.Collect(2000)) {
+        LiveFail("evaluate", live.helper.failure, static_cast<long>(live.helper.error), live.helper.Message());
+        return;
+    }
+
+    const std::uint64_t value = live.value + 1;
+    live.bridge->Flush();
+    if (!live.bridge->SubmitFrame(source, live.packedDepth, source, value)) {
+        static unsigned reported = 0;
+        if (reported++ < 5) Log("error stage=fsr-submit reason=%s code=%d", live.bridge->failure, live.bridge->result);
+        live.reset = true;
+        return;
+    }
+    live.value = value;
+
+    auto& shared = *live.helper.shared;
+    shared.fenceValue = value;
+    shared.camera = live.camera;
+    shared.camera.clipDepthScale = live.clipDepthScale;
+    const double sinceLast = live.lastEvaluate.QuadPart && live.frequency.QuadPart
+        ? double(start.QuadPart - live.lastEvaluate.QuadPart) * 1000.0 / double(live.frequency.QuadPart) : 0.0;
+    live.lastEvaluate = start;
+    if (sinceLast <= 0 || sinceLast > 250) live.reset = true;
+    shared.frameTimeMs = sinceLast > 0 && sinceLast <= 250 ? static_cast<float>(sinceLast) : 1000.0f / 60;
+    shared.reset = live.reset;
+    shared.sharpness = live.sharpness;
+    if (!live.helper.Post(fsr_link::Command::Evaluate)) {
+        LiveFail("evaluate", live.helper.failure, static_cast<long>(live.helper.error));
+        return;
+    }
+    live.reset = false;
+    ++live.evaluatedFrames;
+
+    LARGE_INTEGER end{};
+    QueryPerformanceCounter(&end);
+    const double ms = live.frequency.QuadPart ? double(end.QuadPart - start.QuadPart) * 1000.0 / double(live.frequency.QuadPart) : 0.0;
+    live.cpuMs += ms;
+    if (ms > live.cpuMaxMs) live.cpuMaxMs = ms;
+}
+
+// Once a frame at Present, before the next frame starts
+void LiveEndFrame(bool togglePressed)
+{
+    int requested = live_server::fsrRequest.exchange(-1, std::memory_order_relaxed);
+    if (togglePressed) requested = live.enabled ? 0 : 1;
+    if (requested >= 0 && bool(requested) != live.enabled) {
+        live.enabled = requested != 0;
+        live.reset = true;
+        Log("status stage=fsr-%s%s", live.enabled ? "on" : "off", live.failed ? " failed=1" : "");
+    }
+    if (!live.failed) live_server::fsrState.store(live.enabled ? 1 : 0, std::memory_order_relaxed);
+
+    if (live.packedDepth) IDirect3DTexture9_Release(live.packedDepth);
+    live.packedDepth = nullptr;
+    if (LiveActive()) {
+        ++live.frames;
+        if (!live.evaluated) {
+            ++live.noCopy;
+            live.reset = true;
+        }
+        if (live.frames >= 600) {
+            Log("status stage=fsr-stats frames=%u evaluated=%u no_scene_copy=%u no_depth=%u no_camera=%u game_cpu_ms=%.3f game_cpu_max_ms=%.3f",
+                live.frames, live.evaluatedFrames, live.noCopy, live.noDepth, live.noCamera,
+                live.evaluatedFrames ? live.cpuMs / live.evaluatedFrames : 0.0, live.cpuMaxMs);
+            live.frames = live.evaluatedFrames = live.noCopy = live.noDepth = live.noCamera = 0;
+            live.cpuMs = live.cpuMaxMs = 0.0;
+        }
+    }
+    live.evaluated = false;
+    live.cameraSeen = false;
+    live.backBuffer = nullptr;
+    live.width = live.height = 0;
+    live.backBufferChecked = false;
+}
+
 bool PollCaptureRequest()
 {
     const ULONGLONG now = GetTickCount64();
@@ -695,6 +1007,12 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     const bool modifiers = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000);
     const bool keyDown = modifiers && (GetAsyncKeyState(VK_F8) & 0x8000);
     const bool replayKeyDown = modifiers && (GetAsyncKeyState(VK_F9) & 0x8000);
+    const bool fsrKeyDown = modifiers && (GetAsyncKeyState(VK_F10) & 0x8000);
+    const bool fsrKeyPressed = fsrKeyDown && !fsrKeyWasDown;
+    fsrKeyWasDown = fsrKeyDown;
+    DWORD foreground = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+    LiveEndFrame(fsrKeyPressed && foreground == GetCurrentProcessId());
     const bool keyPressed = keyDown && !keyWasDown;
     const bool replayKeyPressed = replayKeyDown && !replayKeyWasDown;
     keyWasDown = keyDown;
@@ -809,7 +1127,7 @@ DWORD WINAPI Initialize(void* self)
     logFile = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (logFile == INVALID_HANDLE_VALUE) return 0;
-    Log("status stage=loaded schema=2 hotkey=Ctrl+Shift+F8 fsr_hotkey=Ctrl+Shift+F9 request_file=FEAR.RenderDiagnostics.request");
+    Log("status stage=loaded schema=2 hotkey=Ctrl+Shift+F8 fsr_hotkey=Ctrl+Shift+F9 fsr_toggle=Ctrl+Shift+F10 request_file=FEAR.RenderDiagnostics.request");
 
     if (!SiblingPath(nullptr, L"d3d9.dll", path)) return 0;
     HMODULE d3d9 = nullptr;
@@ -852,6 +1170,13 @@ DWORD WINAPI Initialize(void* self)
     ReleaseSRWLockExclusive(&captureLock);
 
     if (SiblingPath(pluginModule, L"FEAR.RenderDiagnostics.ini", path)) {
+        QueryPerformanceFrequency(&live.frequency);
+        wchar_t sharpness[32]{};
+        GetPrivateProfileStringW(L"FSR", L"Sharpness", L"0", sharpness, 32, path);
+        const float value = std::wcstof(sharpness, nullptr);
+        live.sharpness = std::isfinite(value) ? std::fmin(std::fmax(value, 0.0f), 1.0f) : 0.0f;
+        live.enabled = GetPrivateProfileIntW(L"FSR", L"Enabled", 0, path) != 0;
+        Log("status stage=fsr-settings enabled=%d sharpness=%.2f", live.enabled, live.sharpness);
         const unsigned port = GetPrivateProfileIntW(L"Live", L"Port", 0, path);
         if (port > 0 && port <= 65535) {
             const bool listening = live_server::Start(pluginModule, port);

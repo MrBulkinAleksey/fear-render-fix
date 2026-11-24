@@ -1,0 +1,67 @@
+// The helper's passes around FSR, compiled by build_fsr_replay.py with fxc into fsr_prepare.h.
+//
+// The shared textures hold D3D9 A8R8G8B8 bytes read through R8G8B8A8_UNORM views: blue is in .r and red in .b.
+
+cbuffer Constants : register(b0)
+{
+    row_major float4x4 reproject; // this frame's clip space to the previous frame's
+    float zFromW;                 // D3D projection: clip z = zFromW * clip w + zIntercept
+    float zIntercept;
+    float clipScale;              // packed depth code to clip z
+    float hasPrevious;
+    uint2 size;                   // render size
+    uint2 padding;
+};
+
+Texture2D<float4> sceneBgra : register(t0);
+Texture2D<float4> packedDepth : register(t1);
+RWTexture2D<unorm float4> colorOut : register(u0);
+RWTexture2D<float> depthOut : register(u1);
+RWTexture2D<float2> motionOut : register(u2);
+
+// Sikkmod's packed depth: clip z = (R * 65536 + G * 256 + B) * clipScale, which the CPU replay decoder matches.
+// Motion is the offset in pixels from this pixel to where its surface was in the previous frame.
+[numthreads(8, 8, 1)]
+void Prepare(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= size)) return;
+    const float4 scene = sceneBgra[id.xy];
+    colorOut[id.xy] = float4(scene.b, scene.g, scene.r, 1);
+
+    const uint3 bytes = (uint3)round(saturate(packedDepth[id.xy].rgb) * 255.0);
+    const uint code = (bytes.z << 16) | (bytes.y << 8) | bytes.x;
+    const float clipZ = code * clipScale;
+    const float clipW = (clipZ - zIntercept) / zFromW;
+    const float z = clipW > 0 ? clipZ / clipW : 0;
+    const bool valid = code != 0 && clipW > 0 && z >= 0 && z <= 1;
+    depthOut[id.xy] = valid ? z : 1;
+
+    float2 motion = 0;
+    if (valid && hasPrevious > 0)
+    {
+        // D3D9 pixel centres sit on integer coordinates, as in the captured frames
+        const float2 ndc = float2(id.x * (2.0 / size.x) - 1, 1 - id.y * (2.0 / size.y));
+        // Clip space itself rather than NDC depth, which has little precision left near the far plane
+        const float4 old = mul(reproject, float4(ndc * clipW, clipZ, clipW));
+        if (old.w > 1e-6)
+        {
+            const float2 oldPixel = float2((old.x / old.w + 1) * (size.x * 0.5), (1 - old.y / old.w) * (size.y * 0.5));
+            motion = clamp(oldPixel - float2(id.xy), -float2(size), float2(size));
+        }
+    }
+    motionOut[id.xy] = motion;
+}
+
+Texture2D<float4> upscaled : register(t0);
+RWTexture2D<unorm float4> outputBgra : register(u0);
+
+// FSR's RGBA output back into the byte order of the game's back buffer
+[numthreads(8, 8, 1)]
+void Finish(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    outputBgra.GetDimensions(width, height);
+    if (id.x >= width || id.y >= height) return;
+    const float4 color = upscaled[id.xy];
+    outputBgra[id.xy] = float4(color.b, color.g, color.r, 1);
+}

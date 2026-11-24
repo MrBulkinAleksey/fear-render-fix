@@ -1,0 +1,533 @@
+#pragma once
+
+// The game's side of the FSR exchange under DXVK: the helper's shared D3D12 textures and fences imported into DXVK's
+// Vulkan device, and the copies between them and the game's surfaces submitted to DXVK's own queue. The same scheme as
+// FusionFix's upscaler bridge, which runs on Windows AMD and NVIDIA drivers.
+
+#define VK_NO_PROTOTYPES
+#include <vulkan/vk_platform.h>
+#include <vulkan/vulkan_core.h>
+#include <vulkan/vulkan_win32.h>
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+
+#include "fsr_link.hpp"
+
+namespace dxvk_bridge {
+
+// DXVK's d3d9_interfaces.h, declared here for this plugin's C-style D3D9 headers
+struct InteropTexture {
+    virtual HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) = 0;
+    virtual ULONG STDMETHODCALLTYPE AddRef() = 0;
+    virtual ULONG STDMETHODCALLTYPE Release() = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetVulkanImageInfo(VkImage* image, VkImageLayout* layout, VkImageCreateInfo* info) = 0;
+};
+
+struct InteropDevice {
+    virtual HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) = 0;
+    virtual ULONG STDMETHODCALLTYPE AddRef() = 0;
+    virtual ULONG STDMETHODCALLTYPE Release() = 0;
+    virtual void STDMETHODCALLTYPE GetVulkanHandles(VkInstance* instance, VkPhysicalDevice* physicalDevice, VkDevice* device) = 0;
+    virtual void STDMETHODCALLTYPE GetSubmissionQueue(VkQueue* queue, uint32_t* queueIndex, uint32_t* queueFamilyIndex) = 0;
+    virtual void STDMETHODCALLTYPE TransitionTextureLayout(InteropTexture* texture, const VkImageSubresourceRange* subresources,
+        VkImageLayout oldLayout, VkImageLayout newLayout) = 0;
+    virtual void STDMETHODCALLTYPE FlushRenderingCommands() = 0;
+    virtual void STDMETHODCALLTYPE LockSubmissionQueue() = 0;
+    virtual void STDMETHODCALLTYPE ReleaseSubmissionQueue() = 0;
+};
+
+constexpr GUID InteropTextureId{0xd56344f5, 0x8d35, 0x46fd, {0x80, 0x6d, 0x94, 0xc3, 0x51, 0xb4, 0x72, 0xc1}};
+constexpr GUID InteropDeviceId{0x2eaa4b89, 0x0107, 0x4bdb, {0x87, 0xf7, 0x0f, 0x54, 0x1c, 0x49, 0x3c, 0xe0}};
+
+struct Vulkan {
+    PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
+    PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr = nullptr;
+    PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2 = nullptr;
+    PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties = nullptr;
+    PFN_vkCreateImage vkCreateImage = nullptr;
+    PFN_vkDestroyImage vkDestroyImage = nullptr;
+    PFN_vkGetImageMemoryRequirements vkGetImageMemoryRequirements = nullptr;
+    PFN_vkAllocateMemory vkAllocateMemory = nullptr;
+    PFN_vkFreeMemory vkFreeMemory = nullptr;
+    PFN_vkBindImageMemory vkBindImageMemory = nullptr;
+    PFN_vkGetMemoryWin32HandlePropertiesKHR vkGetMemoryWin32HandlePropertiesKHR = nullptr;
+    PFN_vkCreateSemaphore vkCreateSemaphore = nullptr;
+    PFN_vkDestroySemaphore vkDestroySemaphore = nullptr;
+    PFN_vkImportSemaphoreWin32HandleKHR vkImportSemaphoreWin32HandleKHR = nullptr;
+    PFN_vkSignalSemaphore vkSignalSemaphore = nullptr;
+    PFN_vkCreateCommandPool vkCreateCommandPool = nullptr;
+    PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers = nullptr;
+    PFN_vkBeginCommandBuffer vkBeginCommandBuffer = nullptr;
+    PFN_vkEndCommandBuffer vkEndCommandBuffer = nullptr;
+    PFN_vkResetCommandBuffer vkResetCommandBuffer = nullptr;
+    PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier = nullptr;
+    PFN_vkCmdCopyImage vkCmdCopyImage = nullptr;
+    PFN_vkQueueSubmit vkQueueSubmit = nullptr;
+    PFN_vkCreateFence vkCreateFence = nullptr;
+    PFN_vkWaitForFences vkWaitForFences = nullptr;
+    PFN_vkResetFences vkResetFences = nullptr;
+
+    bool Load(VkInstance instance, VkDevice device)
+    {
+        const HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
+        if (!loader) return false;
+        vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+            reinterpret_cast<void*>(GetProcAddress(loader, "vkGetInstanceProcAddr")));
+        if (!vkGetInstanceProcAddr) return false;
+#define FEAR_VK_INSTANCE(name) name = reinterpret_cast<PFN_##name>(vkGetInstanceProcAddr(instance, #name))
+#define FEAR_VK_DEVICE(name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name))
+        FEAR_VK_INSTANCE(vkGetDeviceProcAddr);
+        FEAR_VK_INSTANCE(vkGetPhysicalDeviceProperties2);
+        FEAR_VK_INSTANCE(vkGetPhysicalDeviceMemoryProperties);
+        if (!vkGetDeviceProcAddr || !vkGetPhysicalDeviceProperties2 || !vkGetPhysicalDeviceMemoryProperties) return false;
+        FEAR_VK_DEVICE(vkCreateImage);
+        FEAR_VK_DEVICE(vkDestroyImage);
+        FEAR_VK_DEVICE(vkGetImageMemoryRequirements);
+        FEAR_VK_DEVICE(vkAllocateMemory);
+        FEAR_VK_DEVICE(vkFreeMemory);
+        FEAR_VK_DEVICE(vkBindImageMemory);
+        FEAR_VK_DEVICE(vkGetMemoryWin32HandlePropertiesKHR);
+        FEAR_VK_DEVICE(vkCreateSemaphore);
+        FEAR_VK_DEVICE(vkDestroySemaphore);
+        FEAR_VK_DEVICE(vkImportSemaphoreWin32HandleKHR);
+        FEAR_VK_DEVICE(vkSignalSemaphore);
+        FEAR_VK_DEVICE(vkCreateCommandPool);
+        FEAR_VK_DEVICE(vkAllocateCommandBuffers);
+        FEAR_VK_DEVICE(vkBeginCommandBuffer);
+        FEAR_VK_DEVICE(vkEndCommandBuffer);
+        FEAR_VK_DEVICE(vkResetCommandBuffer);
+        FEAR_VK_DEVICE(vkCmdPipelineBarrier);
+        FEAR_VK_DEVICE(vkCmdCopyImage);
+        FEAR_VK_DEVICE(vkQueueSubmit);
+        FEAR_VK_DEVICE(vkCreateFence);
+        FEAR_VK_DEVICE(vkWaitForFences);
+        FEAR_VK_DEVICE(vkResetFences);
+#undef FEAR_VK_INSTANCE
+#undef FEAR_VK_DEVICE
+        // The external memory and semaphore functions exist only when DXVK enabled their extensions
+        return vkCreateImage && vkDestroyImage && vkGetImageMemoryRequirements && vkAllocateMemory && vkFreeMemory &&
+            vkBindImageMemory && vkGetMemoryWin32HandlePropertiesKHR && vkCreateSemaphore && vkDestroySemaphore &&
+            vkImportSemaphoreWin32HandleKHR && vkSignalSemaphore && vkCreateCommandPool && vkAllocateCommandBuffers &&
+            vkBeginCommandBuffer && vkEndCommandBuffer && vkResetCommandBuffer && vkCmdPipelineBarrier && vkCmdCopyImage &&
+            vkQueueSubmit && vkCreateFence && vkWaitForFences && vkResetFences;
+    }
+};
+
+struct GameImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageCreateInfo info{};
+};
+
+// A D3D9 surface or texture of DXVK, which can also be the back buffer
+template <typename Resource>
+bool GetGameImage(Resource* resource, GameImage& out)
+{
+    InteropTexture* interop = nullptr;
+    if (!resource || FAILED(resource->lpVtbl->QueryInterface(resource, InteropTextureId, reinterpret_cast<void**>(&interop))) ||
+        !interop) return false;
+    out.info = {};
+    out.info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    const HRESULT result = interop->GetVulkanImageInfo(&out.image, &out.layout, &out.info);
+    interop->Release();
+    return SUCCEEDED(result) && out.image != VK_NULL_HANDLE;
+}
+
+inline VkImageMemoryBarrier ImageBarrier(VkImage image, VkImageLayout oldLayout, VkImageLayout newLayout,
+    VkAccessFlags srcAccess, VkAccessFlags dstAccess,
+    uint32_t srcQueueFamily = VK_QUEUE_FAMILY_IGNORED, uint32_t dstQueueFamily = VK_QUEUE_FAMILY_IGNORED)
+{
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.srcAccessMask = srcAccess;
+    barrier.dstAccessMask = dstAccess;
+    barrier.oldLayout = oldLayout;
+    barrier.newLayout = newLayout;
+    barrier.srcQueueFamilyIndex = srcQueueFamily;
+    barrier.dstQueueFamilyIndex = dstQueueFamily;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    return barrier;
+}
+
+inline VkImageCopy FullCopy(uint32_t width, uint32_t height)
+{
+    VkImageCopy copy{};
+    copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.extent = {width, height, 1};
+    return copy;
+}
+
+class Bridge {
+public:
+    // The last failure: the step and the Vulkan result, for the log
+    const char* failure = nullptr;
+    int result = 0;
+    LUID luid{};
+
+    template <typename Device>
+    bool Init(Device* d3d9)
+    {
+        if (FAILED(d3d9->lpVtbl->QueryInterface(d3d9, InteropDeviceId, reinterpret_cast<void**>(&interop_))) || !interop_) {
+            interop_ = nullptr;
+            return Fail("no-dxvk-interop");
+        }
+        interop_->GetVulkanHandles(&instance_, &physicalDevice_, &device_);
+        uint32_t queueIndex = 0;
+        interop_->GetSubmissionQueue(&queue_, &queueIndex, &queueFamily_);
+        if (!instance_ || !physicalDevice_ || !device_ || !queue_) return Fail("no-vulkan-handles");
+        if (!vk_.Load(instance_, device_)) return Fail("vulkan-external-functions");
+
+        VkPhysicalDeviceIDProperties id{};
+        id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        VkPhysicalDeviceProperties2 properties{};
+        properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        properties.pNext = &id;
+        vk_.vkGetPhysicalDeviceProperties2(physicalDevice_, &properties);
+        if (!id.deviceLUIDValid) return Fail("no-device-luid");
+        std::memcpy(&luid, id.deviceLUID, sizeof(luid));
+
+        VkCommandPoolCreateInfo poolInfo{};
+        poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        poolInfo.queueFamilyIndex = queueFamily_;
+        if (!Check(vk_.vkCreateCommandPool(device_, &poolInfo, nullptr, &pool_), "create-command-pool")) return false;
+        for (auto& slot : slots_) {
+            VkCommandBuffer buffers[2]{};
+            VkCommandBufferAllocateInfo allocate{};
+            allocate.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            allocate.commandPool = pool_;
+            allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            allocate.commandBufferCount = 2;
+            if (!Check(vk_.vkAllocateCommandBuffers(device_, &allocate, buffers), "allocate-command-buffers")) return false;
+            slot.inputs = buffers[0];
+            slot.output = buffers[1];
+            VkFenceCreateInfo fenceInfo{};
+            fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            if (!Check(vk_.vkCreateFence(device_, &fenceInfo, nullptr, &slot.fence), "create-fence")) return false;
+        }
+        return true;
+    }
+
+    bool Ready() const { return images_[fsr_link::Output].image != VK_NULL_HANDLE; }
+    uint32_t Width() const { return width_; }
+    uint32_t Height() const { return height_; }
+
+    // The textures and fences of a Configure answer. The game owns the handles and closes them, imported or not.
+    bool Import(fsr_link::Shared& shared, uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight)
+    {
+        ReleaseImports();
+        bool ok = true;
+        for (unsigned i = 0; i < fsr_link::TextureCount && ok; ++i) {
+            const bool output = i == fsr_link::Output;
+            ok = ImportImage(images_[i], reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.textureHandles[i])),
+                output ? outputWidth : width, output ? outputHeight : height);
+        }
+        ok = ok && ImportFence(inputSemaphore_, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.inputFenceHandle))) &&
+            ImportFence(outputSemaphore_, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.outputFenceHandle)));
+        for (auto& handle : shared.textureHandles) {
+            if (handle) CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)));
+            handle = 0;
+        }
+        for (auto* handle : {&shared.inputFenceHandle, &shared.outputFenceHandle}) {
+            if (*handle) CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(*handle)));
+            *handle = 0;
+        }
+        if (!ok) {
+            ReleaseImports();
+            return false;
+        }
+        width_ = width;
+        height_ = height;
+        outputWidth_ = outputWidth;
+        outputHeight_ = outputHeight;
+        return true;
+    }
+
+    // DXVK's recorded work is submitted first, so the game images are current. Before the images are looked up, too:
+    // DXVK can give a resource new storage, which only its command thread knows about.
+    void Flush() { interop_->FlushRenderingCommands(); }
+
+    // Copies the scene and the packed depth into the shared textures and signals the input fence at value, then queues the
+    // copy of the helper's output into target behind the output fence at the same value. Flush first; no D3D9 call may come
+    // in between.
+    template <typename Surface, typename Texture>
+    bool SubmitFrame(Surface* scene, Texture* packedDepth, Surface* target, uint64_t value)
+    {
+        GameImage color, depth, destination;
+        if (!GetGameImage(scene, color) || !GetGameImage(packedDepth, depth) || !GetGameImage(target, destination)) {
+            return Fail("game-image-lookup");
+        }
+        if (!Matches(color, width_, height_) || !Matches(depth, width_, height_) ||
+            !Matches(destination, outputWidth_, outputHeight_)) {
+            result = static_cast<int>(color.info.format) * 1000 + static_cast<int>(depth.info.format);
+            return Fail("game-image-format");
+        }
+
+        auto& slot = NextSlot();
+        VkCommandBuffer inputs = slot.inputs;
+        Begin(inputs);
+        VkImageMemoryBarrier before[4], after[4];
+        unsigned count = 0;
+        const auto shareInput = [&](const GameImage& source, unsigned index) {
+            before[count] = ImageBarrier(source.image, source.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            after[count++] = ImageBarrier(source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, source.layout,
+                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+            before[count] = ImageBarrier(images_[index].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0, VK_ACCESS_TRANSFER_WRITE_BIT);
+            // Handed over to D3D12, where it is in the common state
+            after[count++] = ImageBarrier(images_[index].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, 0, queueFamily_, VK_QUEUE_FAMILY_EXTERNAL);
+        };
+        shareInput(color, fsr_link::Color);
+        shareInput(depth, fsr_link::PackedDepth);
+        vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+            0, nullptr, count, before);
+        const VkImageCopy inputCopy = FullCopy(width_, height_);
+        vk_.vkCmdCopyImage(inputs, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images_[fsr_link::Color].image,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inputCopy);
+        vk_.vkCmdCopyImage(inputs, depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images_[fsr_link::PackedDepth].image,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inputCopy);
+        vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+            0, nullptr, count, after);
+        vk_.vkEndCommandBuffer(inputs);
+
+        VkCommandBuffer output = slot.output;
+        Begin(output);
+        const VkImage shared = images_[fsr_link::Output].image;
+        const VkImageMemoryBarrier take[2] = {
+            ImageBarrier(shared, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_QUEUE_FAMILY_EXTERNAL, queueFamily_),
+            ImageBarrier(destination.image, destination.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT),
+        };
+        const VkImageMemoryBarrier give[2] = {
+            ImageBarrier(shared, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, 0,
+                queueFamily_, VK_QUEUE_FAMILY_EXTERNAL),
+            ImageBarrier(destination.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, destination.layout,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT),
+        };
+        vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+            0, nullptr, 2, take);
+        const VkImageCopy outputCopy = FullCopy(outputWidth_, outputHeight_);
+        vk_.vkCmdCopyImage(output, shared, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination.image,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &outputCopy);
+        vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+            0, nullptr, 2, give);
+        vk_.vkEndCommandBuffer(output);
+
+        // Two batches: the copies in and the input fence, then the wait for the helper and the copy out
+        const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkTimelineSemaphoreSubmitInfo signalValue{}, waitValue{};
+        signalValue.sType = waitValue.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+        signalValue.signalSemaphoreValueCount = 1;
+        signalValue.pSignalSemaphoreValues = &value;
+        waitValue.waitSemaphoreValueCount = 1;
+        waitValue.pWaitSemaphoreValues = &value;
+        VkSubmitInfo submits[2]{};
+        submits[0].sType = submits[1].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submits[0].pNext = &signalValue;
+        submits[0].commandBufferCount = 1;
+        submits[0].pCommandBuffers = &inputs;
+        submits[0].signalSemaphoreCount = 1;
+        submits[0].pSignalSemaphores = &inputSemaphore_;
+        submits[1].pNext = &waitValue;
+        submits[1].waitSemaphoreCount = 1;
+        submits[1].pWaitSemaphores = &outputSemaphore_;
+        submits[1].pWaitDstStageMask = &waitStage;
+        submits[1].commandBufferCount = 1;
+        submits[1].pCommandBuffers = &output;
+
+        interop_->LockSubmissionQueue();
+        const VkResult submitted = vk_.vkQueueSubmit(queue_, 2, submits, slot.fence);
+        interop_->ReleaseSubmissionQueue();
+        if (!Check(submitted, "queue-submit")) return false;
+        slot.submitted = true;
+        return true;
+    }
+
+    // The helper will not signal value any more: the copy that waits for it is let go from the CPU
+    void SignalFromCpu(uint64_t value)
+    {
+        if (!outputSemaphore_) return;
+        VkSemaphoreSignalInfo signal{};
+        signal.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+        signal.semaphore = outputSemaphore_;
+        signal.value = value;
+        vk_.vkSignalSemaphore(device_, &signal);
+    }
+
+    void ReleaseImports()
+    {
+        for (auto& slot : slots_) {
+            if (!slot.submitted) continue;
+            vk_.vkWaitForFences(device_, 1, &slot.fence, VK_TRUE, 2000000000ull);
+            vk_.vkResetFences(device_, 1, &slot.fence);
+            slot.submitted = false;
+        }
+        for (auto& image : images_) {
+            if (image.image) vk_.vkDestroyImage(device_, image.image, nullptr);
+            if (image.memory) vk_.vkFreeMemory(device_, image.memory, nullptr);
+            image = {};
+        }
+        for (auto* semaphore : {&inputSemaphore_, &outputSemaphore_}) {
+            if (*semaphore) vk_.vkDestroySemaphore(device_, *semaphore, nullptr);
+            *semaphore = VK_NULL_HANDLE;
+        }
+        width_ = height_ = outputWidth_ = outputHeight_ = 0;
+    }
+
+private:
+    struct Slot {
+        VkCommandBuffer inputs = VK_NULL_HANDLE;
+        VkCommandBuffer output = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        bool submitted = false;
+    };
+
+    struct SharedImage {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+    };
+
+    InteropDevice* interop_ = nullptr;
+    VkInstance instance_ = VK_NULL_HANDLE;
+    VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkQueue queue_ = VK_NULL_HANDLE;
+    uint32_t queueFamily_ = 0;
+    Vulkan vk_;
+    VkCommandPool pool_ = VK_NULL_HANDLE;
+    std::array<Slot, 4> slots_{};
+    unsigned slot_ = 0;
+    std::array<SharedImage, fsr_link::TextureCount> images_{};
+    VkSemaphore inputSemaphore_ = VK_NULL_HANDLE;
+    VkSemaphore outputSemaphore_ = VK_NULL_HANDLE;
+    uint32_t width_ = 0, height_ = 0, outputWidth_ = 0, outputHeight_ = 0;
+
+    bool Fail(const char* step, int code = 0)
+    {
+        failure = step;
+        result = code;
+        return false;
+    }
+
+    bool Check(VkResult value, const char* step)
+    {
+        return value == VK_SUCCESS || Fail(step, value);
+    }
+
+    static bool Matches(const GameImage& image, uint32_t width, uint32_t height)
+    {
+        return image.info.format == VK_FORMAT_B8G8R8A8_UNORM && image.info.samples == VK_SAMPLE_COUNT_1_BIT &&
+            image.info.extent.width == width && image.info.extent.height == height;
+    }
+
+    void Begin(VkCommandBuffer buffer)
+    {
+        vk_.vkResetCommandBuffer(buffer, 0);
+        VkCommandBufferBeginInfo begin{};
+        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_.vkBeginCommandBuffer(buffer, &begin);
+    }
+
+    Slot& NextSlot()
+    {
+        slot_ = (slot_ + 1) % slots_.size();
+        auto& slot = slots_[slot_];
+        if (slot.submitted) {
+            vk_.vkWaitForFences(device_, 1, &slot.fence, VK_TRUE, 2000000000ull);
+            vk_.vkResetFences(device_, 1, &slot.fence);
+            slot.submitted = false;
+        }
+        return slot;
+    }
+
+    // A D3D12 resource handle of the helper, as R8G8B8A8_UNORM like the D3D12 texture
+    bool ImportImage(SharedImage& target, HANDLE handle, uint32_t width, uint32_t height)
+    {
+        if (!handle) return Fail("import-missing-handle");
+        constexpr auto handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+        VkExternalMemoryImageCreateInfo external{};
+        external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        external.handleTypes = handleType;
+        VkImageCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        info.pNext = &external;
+        info.imageType = VK_IMAGE_TYPE_2D;
+        info.format = VK_FORMAT_R8G8B8A8_UNORM;
+        info.extent = {width, height, 1};
+        info.mipLevels = 1;
+        info.arrayLayers = 1;
+        info.samples = VK_SAMPLE_COUNT_1_BIT;
+        info.tiling = VK_IMAGE_TILING_OPTIMAL;
+        info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (!Check(vk_.vkCreateImage(device_, &info, nullptr, &target.image), "import-create-image")) return false;
+
+        VkMemoryRequirements requirements{};
+        vk_.vkGetImageMemoryRequirements(device_, target.image, &requirements);
+        VkMemoryWin32HandlePropertiesKHR handleProperties{};
+        handleProperties.sType = VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR;
+        if (!Check(vk_.vkGetMemoryWin32HandlePropertiesKHR(device_, handleType, handle, &handleProperties), "import-handle-properties")) {
+            return false;
+        }
+        const uint32_t types = requirements.memoryTypeBits & handleProperties.memoryTypeBits;
+        VkPhysicalDeviceMemoryProperties memory{};
+        vk_.vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memory);
+        uint32_t typeIndex = UINT32_MAX;
+        for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+            const auto flags = memory.memoryTypes[i].propertyFlags;
+            if (!(types & (1u << i)) || !(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) continue;
+            if (typeIndex == UINT32_MAX || flags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) typeIndex = i;
+            if (flags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) break;
+        }
+        if (typeIndex == UINT32_MAX) return Fail("import-memory-type", static_cast<int>(types));
+
+        VkMemoryDedicatedAllocateInfo dedicated{};
+        dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicated.image = target.image;
+        VkImportMemoryWin32HandleInfoKHR import{};
+        import.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
+        import.pNext = &dedicated;
+        import.handleType = handleType;
+        import.handle = handle;
+        VkMemoryAllocateInfo allocate{};
+        allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocate.pNext = &import;
+        allocate.allocationSize = requirements.size;
+        allocate.memoryTypeIndex = typeIndex;
+        return Check(vk_.vkAllocateMemory(device_, &allocate, nullptr, &target.memory), "import-allocate-memory") &&
+            Check(vk_.vkBindImageMemory(device_, target.image, target.memory, 0), "import-bind-memory");
+    }
+
+    // A D3D12 fence of the helper as a timeline semaphore
+    bool ImportFence(VkSemaphore& semaphore, HANDLE handle)
+    {
+        if (!handle) return Fail("import-missing-fence");
+        VkSemaphoreTypeCreateInfo type{};
+        type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+        type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        VkSemaphoreCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        info.pNext = &type;
+        if (!Check(vk_.vkCreateSemaphore(device_, &info, nullptr, &semaphore), "fence-create-semaphore")) {
+            semaphore = VK_NULL_HANDLE;
+            return false;
+        }
+        VkImportSemaphoreWin32HandleInfoKHR import{};
+        import.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR;
+        import.semaphore = semaphore;
+        import.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
+        import.handle = handle;
+        return Check(vk_.vkImportSemaphoreWin32HandleKHR(device_, &import), "fence-import");
+    }
+};
+
+} // namespace dxvk_bridge

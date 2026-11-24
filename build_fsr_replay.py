@@ -40,10 +40,22 @@ def main() -> None:
             if file.read(2) != b"MZ":
                 raise ValueError(f"Expected a signed Windows DLL at {dll}")
 
+    # The helper's compute passes around FSR, from the Windows SDK's fxc
+    fxc = shutil.which("fxc")
+    if not fxc:
+        raise FileNotFoundError("fxc.exe from the Windows SDK is not on PATH")
+    shaders = []
+    for entry in ("Prepare", "Finish"):
+        header = output / f"{entry}.h"
+        subprocess.run([fxc, "/nologo", "/T", "cs_5_0", "/E", entry, "/O3", "/WX", "/Vn", f"{entry}Shader",
+                        "/Fh", str(header), str(repo / "src/fsr_prepare.hlsl")], check=True)
+        shaders.append(header.read_text())
+    (output / "fsr_prepare.h").write_text("#pragma once\n" + "\n".join(shaders))
+
     executable = output / "FEAR.FsrReplay.exe"
     subprocess.run([
         "cl", "/nologo", "/std:c++20", "/EHsc", "/O2", "/W4", "/utf-8", "/MT",
-        f"/I{sdk / 'api/include'}", f"/I{sdk / 'upscalers/include'}", f"/Fe:{executable}",
+        f"/I{sdk / 'api/include'}", f"/I{sdk / 'upscalers/include'}", f"/I{output}", f"/Fe:{executable}",
         str(repo / "src/fsr_replay.cpp"), "/link", "d3d12.lib", "dxgi.lib",
     ], cwd=output, check=True)
 

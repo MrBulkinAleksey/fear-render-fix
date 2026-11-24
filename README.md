@@ -42,6 +42,7 @@ The MCP server uses local port `5052` by default. Pass `--live-port` if the Linu
 - `live_status` reports the last render boundary, capture state and the loaded `FEAR.exe` base and size.
 - `live_request_capture` queues a capture for the next render boundary.
 - `live_request_fsr_replay` queues a two-frame FSR replay from the running game.
+- `live_set_fsr` turns FSR on every frame on or off; the status's `fsr` field shows `on`, `off` or `failed`.
 - `live_log` reads the render or DXVK log directly from the game.
 - `live_read_memory` reads 1–256 bytes at an RVA inside the readable `FEAR.exe` image.
 - `live_collect` saves the latest completed render log, BMPs and the DXVK log when available in a `live-<pid>-<capture>` folder beside the configured local log.
@@ -77,3 +78,11 @@ The replay pins an advertised FSR 3.1 provider, resets history for the first fra
 4. Look for `fsr-live-ready` and the `*-upscaled.bmp` snapshot in the render log. With MCP, use `live_status` and then `live_collect` to retrieve it. Error status and the helper output are recorded in the same log.
 
 The replay reads back two gameplay frames and saves a separate BMP preview. The helper logs input preparation and D3D12 submission times, including transfers and the wait for completion.
+
+### FSR on every frame
+
+With `[FSR] Enabled = 1` in `FEAR.RenderDiagnostics.ini` and the helper in `plugins/fsr/`, the plugin runs FSR 3.1 on each frame at the game's resolution (native anti-aliasing; no camera jitter yet, so it mostly smooths over time). `Ctrl+Shift+F10` turns it on and off. It needs DXVK on Windows and Sikkmod's soft shadows, whose packed depth it decodes.
+
+At the copy of the finished scene, before the HUD, the plugin copies the scene and the packed depth into textures it shares with `FEAR.FsrReplay.exe --serve` on DXVK's own Vulkan queue. The helper decodes depth and camera motion on the GPU, runs FSR and hands the result back through a shared fence. The game copies it into the back buffer. The CPU of neither process waits for the GPU.
+
+The render log shows `fsr-helper-ready`, `fsr-configured` and every 600 frames `fsr-stats` with the frames FSR ran on, the reasons it skipped others and the plugin's CPU time. The helper adds `[Helper]` lines with its GPU time. A failure is logged as `error stage=fsr-...`, and FSR stays off until the game restarts.

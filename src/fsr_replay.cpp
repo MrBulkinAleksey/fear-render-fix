@@ -2,14 +2,17 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 
 #include <ffx_api.h>
 #include <dx12/ffx_api_dx12.h>
 #include <ffx_upscale.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdarg>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -25,6 +28,7 @@
 #include <vector>
 
 #include "fsr_camera.hpp"
+#include "fsr_link.hpp"
 
 namespace {
 
@@ -261,7 +265,7 @@ struct Upscaler {
 
     ~Upscaler()
     {
-        if (context) api.DestroyContext(&context, nullptr);
+        Destroy();
         if (module) FreeLibrary(module);
     }
 
@@ -290,9 +294,12 @@ struct Upscaler {
         LoadExport(api.Dispatch, "ffxDispatch");
     }
 
-    void Initialize(ID3D12Device* device, const InputHeader& capture)
+    // A context for render size up to width x height and output up to outputWidth x outputHeight, on the advertised
+    // FSR 3.1 provider. Load first.
+    void Create(ID3D12Device* device, std::uint32_t width, std::uint32_t height, std::uint32_t outputWidth,
+        std::uint32_t outputHeight, bool infiniteDepth)
     {
-        Load();
+        Destroy();
         std::uint64_t count = 0;
         ffxQueryDescGetVersions versions{};
         versions.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
@@ -325,9 +332,9 @@ struct Upscaler {
         create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
         create.header.pNext = &backend.header;
         create.flags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
-        if (capture.cameraFar == 0) create.flags |= FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
-        create.maxRenderSize = {capture.width, capture.height};
-        create.maxUpscaleSize = {capture.outputWidth, capture.outputHeight};
+        if (infiniteDepth) create.flags |= FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
+        create.maxRenderSize = {width, height};
+        create.maxUpscaleSize = {outputWidth, outputHeight};
         CheckFfx(api.CreateContext(&context, &create.header, nullptr), "Create FSR 3.1 context");
 
         ffxQueryGetProviderVersion actual{};
@@ -337,29 +344,60 @@ struct Upscaler {
         std::printf("Active FSR provider: %s\n", actual.versionName ? actual.versionName : "FSR 3.1");
     }
 
-    void Dispatch(ID3D12GraphicsCommandList* command, const InputHeader& capture, const Texture& color,
-        const Texture& depth, const Texture& motion, const Texture& output, bool reset)
+    void Destroy()
+    {
+        if (context) api.DestroyContext(&context, nullptr);
+        context = nullptr;
+    }
+
+    void Initialize(ID3D12Device* device, const InputHeader& capture)
+    {
+        Load();
+        Create(device, capture.width, capture.height, capture.outputWidth, capture.outputHeight, capture.cameraFar == 0);
+    }
+
+    struct Frame {
+        std::uint32_t width, height, outputWidth, outputHeight;
+        float cameraNear, cameraFar, verticalFov, frameTime, sharpness;
+        bool reset;
+    };
+
+    // Color, depth and motion in the compute read state, output in the unordered access state
+    void Dispatch(ID3D12GraphicsCommandList* command, ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* motion,
+        ID3D12Resource* output, const Frame& frame)
     {
         ffxDispatchDescUpscale dispatch{};
         dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
         dispatch.commandList = command;
-        dispatch.color = ffxApiGetResourceDX12(color.image.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-        dispatch.depth = ffxApiGetResourceDX12(depth.image.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-        dispatch.motionVectors = ffxApiGetResourceDX12(motion.image.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-        dispatch.output = ffxApiGetResourceDX12(output.image.Get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
-        dispatch.renderSize = {capture.width, capture.height};
-        dispatch.upscaleSize = {capture.outputWidth, capture.outputHeight};
+        dispatch.color = ffxApiGetResourceDX12(color, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        dispatch.depth = ffxApiGetResourceDX12(depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        dispatch.motionVectors = ffxApiGetResourceDX12(motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        dispatch.output = ffxApiGetResourceDX12(output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        dispatch.renderSize = {frame.width, frame.height};
+        dispatch.upscaleSize = {frame.outputWidth, frame.outputHeight};
         dispatch.motionVectorScale = {1.0f, 1.0f};
+        dispatch.enableSharpening = frame.sharpness > 0;
+        dispatch.sharpness = frame.sharpness;
         dispatch.preExposure = 1.0f;
-        dispatch.frameTimeDelta = capture.frameTime;
-        dispatch.cameraNear = capture.cameraNear;
-        dispatch.cameraFar = capture.cameraFar == 0 ? 1e8f : capture.cameraFar;
-        dispatch.cameraFovAngleVertical = capture.verticalFov;
+        dispatch.frameTimeDelta = frame.frameTime;
+        dispatch.cameraNear = frame.cameraNear;
+        dispatch.cameraFar = frame.cameraFar == 0 ? 1e8f : frame.cameraFar;
+        dispatch.cameraFovAngleVertical = frame.verticalFov;
         dispatch.viewSpaceToMetersFactor = 1.0f;
-        dispatch.reset = reset;
+        dispatch.reset = frame.reset;
         CheckFfx(api.Dispatch(&context, &dispatch.header), "Dispatch FSR 3.1");
     }
+
+    void Dispatch(ID3D12GraphicsCommandList* command, const InputHeader& capture, const Texture& color,
+        const Texture& depth, const Texture& motion, const Texture& output, bool reset)
+    {
+        Dispatch(command, color.image.Get(), depth.image.Get(), motion.image.Get(), output.image.Get(),
+            {capture.width, capture.height, capture.outputWidth, capture.outputHeight, capture.cameraNear, capture.cameraFar,
+                capture.verticalFov, capture.frameTime, 0.0f, reset});
+    }
 };
+
+#include "fsr_server.hpp"
 
 template<typename UploadFrame>
 void Replay(const InputHeader& capture, const std::filesystem::path& outputPath, UploadFrame upload)
@@ -487,6 +525,7 @@ int wmain(int argc, wchar_t** argv)
             CheckLiveDecoder();
             return 0;
         }
+        if (argc == 6 && std::wstring_view(argv[1]) == L"--serve") return Serve(argv + 2);
         const bool liveReplay = argc == 4 && std::wstring_view(argv[1]) == L"--live-input";
         if (argc != 3 && !liveReplay) {
             std::fprintf(stderr, "Usage: FEAR.FsrReplay.exe <capture.ffsr> <output.bmp>\n");

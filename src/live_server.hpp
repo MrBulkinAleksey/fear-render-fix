@@ -32,6 +32,9 @@ constexpr unsigned MaxReadBytes = 256;
 inline std::atomic<CaptureState> captureState = CaptureState::Idle;
 inline std::atomic<std::uint64_t> latestCapture = 0;
 inline std::atomic<DWORD> lastFrame = 0;
+// FSR on every frame: a request from the bridge (-1 none, 0 off, 1 on) and the state (0 off, 1 on, 2 failed)
+inline std::atomic<int> fsrRequest = -1;
+inline std::atomic<int> fsrState = 0;
 inline HMODULE pluginModule = nullptr;
 inline const unsigned char* imageBase = nullptr;
 inline unsigned imageSize = 0;
@@ -178,13 +181,15 @@ inline void SendStatus(SOCKET client, bool accepted)
     const auto capture = latestCapture.load(std::memory_order_acquire);
     const auto tick = lastFrame.load(std::memory_order_relaxed);
     const char* phase = state == CaptureState::Capturing ? "capturing" : state == CaptureState::Idle ? "idle" : "queued";
+    const int fsr = fsrState.load(std::memory_order_relaxed);
     char json[384];
     const int bytes = std::snprintf(json, sizeof(json),
         "{\"process_id\":%u,\"capture_state\":\"%s\",\"capture_id\":%u,\"snapshots\":%u,"
-        "\"accepted\":%s,\"last_frame_ms\":%lld,\"image_base\":\"0x%08X\",\"image_size\":%u}",
+        "\"accepted\":%s,\"last_frame_ms\":%lld,\"image_base\":\"0x%08X\",\"image_size\":%u,\"fsr\":\"%s\"}",
         unsigned(GetCurrentProcessId()), phase, unsigned(capture >> 32), unsigned(capture), accepted ? "true" : "false",
         tick ? static_cast<long long>(GetTickCount() - tick) : -1ll,
-        static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(imageBase)), imageSize);
+        static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(imageBase)), imageSize,
+        fsr == 2 ? "failed" : fsr == 1 ? "on" : "off");
     if (bytes > 0 && bytes < int(sizeof(json)) && SendHeader(client, static_cast<DWORD>(bytes))) {
         Send(client, json, static_cast<DWORD>(bytes));
     }
@@ -206,6 +211,9 @@ inline void Serve(SOCKET client)
             auto expected = CaptureState::Idle;
             const auto requested = command == "capture" ? CaptureState::Queued : CaptureState::QueuedReplay;
             SendStatus(client, captureState.compare_exchange_strong(expected, requested));
+        } else if (command == "fsr on" || command == "fsr off") {
+            fsrRequest.store(command == "fsr on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
         } else if (command == "log render") {
             SendFile(client, renderLog, MaxLogBytes, true);
         } else if (command == "log dxvk") {

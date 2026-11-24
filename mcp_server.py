@@ -132,7 +132,7 @@ def live_exchange(port: int, command: str, limit: int) -> bytes:
         raise ToolError(f"F.E.A.R. live bridge unreachable at 127.0.0.1:{port}: {error}") from error
 
 
-def live_state(port: int, command: Literal["status", "capture", "fsr-replay"] = "status") -> dict:
+def live_state(port: int, command: Literal["status", "capture", "fsr-replay", "fsr on", "fsr off"] = "status") -> dict:
     try:
         state = json.loads(live_exchange(port, command, 512))
         if not isinstance(state, dict):
@@ -189,6 +189,11 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
     def live_request_fsr_replay() -> dict[str, Any]:
         """Capture two consecutive gameplay frames and run FSR 3.1 on them. Check completion with live_status and download the result with live_collect."""
         return live_state(live_port, "fsr-replay")
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
+    def live_set_fsr(enabled: bool) -> dict[str, Any]:
+        """Turn FSR on every frame on or off in the running game; it applies at the next frame. The status's fsr field shows the state."""
+        return live_state(live_port, "fsr on" if enabled else "fsr off")
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False), structured_output=True)
     def live_log(source: Literal["render", "dxvk"] = "render", lines: int = 80) -> dict[str, Any]:

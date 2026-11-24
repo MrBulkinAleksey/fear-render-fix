@@ -1,0 +1,601 @@
+// FEAR.FsrReplay.exe --serve: FSR for every frame of the running game, see fsr_link.hpp. Included by fsr_replay.cpp
+// inside its anonymous namespace, after Upscaler.
+
+// Needs <dxgi1_4.h> and fsr_link.hpp, included at the top of fsr_replay.cpp
+#include "fsr_prepare.h"
+
+class Server {
+public:
+    Server(HANDLE mapping, HANDLE request, HANDLE response, HANDLE game)
+        : mapping_(mapping), request_(request), response_(response), game_(game) {}
+
+    ~Server()
+    {
+        if (queue_ && localFence_) WaitIdle();
+        upscaler_.Destroy();
+        if (shared_) UnmapViewOfFile(shared_);
+        for (auto handle : {mapping_, request_, response_, game_}) {
+            if (handle) CloseHandle(handle);
+        }
+        if (fenceEvent_) CloseHandle(fenceEvent_);
+    }
+
+    int Run()
+    {
+        shared_ = static_cast<fsr_link::Shared*>(MapViewOfFile(mapping_, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(fsr_link::Shared)));
+        if (!shared_ || shared_->magic != fsr_link::Magic || shared_->version != fsr_link::Version) {
+            Log("The game's request block is missing or from another version");
+            return 3;
+        }
+        Log("Started for process %u", shared_->gameProcessId);
+        // The game's GPU work waits for what this submits: the helper must get the CPU soon after a request
+        const bool raised = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) &&
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        Log("Priority %s", raised ? "raised" : "unchanged");
+
+        std::uint32_t serial = shared_->requestSerial;
+        try {
+            CreateDevice();
+            upscaler_.Load();
+            CreatePipelines();
+            Respond(serial, true, "%s", adapterName_);
+        } catch (const std::exception& error) {
+            Log("Start failed: %s", error.what());
+            Respond(serial, false, "%s", error.what());
+            return 2;
+        }
+
+        const HANDLE handles[] = {request_, game_};
+        for (;;) {
+            const DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+            if (wait != WAIT_OBJECT_0) {
+                Log(wait == WAIT_OBJECT_0 + 1 ? "The game exited" : "Waiting for requests failed");
+                break;
+            }
+            MemoryBarrier();
+            serial = shared_->requestSerial;
+            MemoryBarrier();
+            const auto command = shared_->command;
+            if (command == fsr_link::Command::Shutdown) {
+                Respond(serial, true, "stopping");
+                break;
+            }
+            try {
+                if (command == fsr_link::Command::Configure) {
+                    Configure();
+                    Respond(serial, true, "configured %ux%u to %ux%u", width_, height_, outputWidth_, outputHeight_);
+                } else if (command == fsr_link::Command::Evaluate) {
+                    Evaluate();
+                    Respond(serial, true, "");
+                } else {
+                    Respond(serial, true, "");
+                }
+            } catch (const std::exception& error) {
+                Log("Request %u failed: %s", unsigned(command), error.what());
+                // The game's copy of the output waits for this frame's fence value: let it go
+                if (command == fsr_link::Command::Evaluate) LetGo(shared_->fenceValue);
+                Respond(serial, false, "%s", error.what());
+            }
+        }
+        Log("Stopped after %llu frames", static_cast<unsigned long long>(frames_));
+        return 0;
+    }
+
+private:
+    static constexpr unsigned Slots = 3;
+    static constexpr unsigned StatsFrames = 600;
+
+    struct PrepareConstants {
+        float reproject[4][4];
+        float zFromW;
+        float zIntercept;
+        float clipScale;
+        float hasPrevious;
+        std::uint32_t width;
+        std::uint32_t height;
+        std::uint32_t padding[2];
+    };
+    static_assert(sizeof(PrepareConstants) == 24 * 4);
+
+    // Descriptor heap: the prepare pass reads 0-1 and writes 2-4, the finish pass reads 5-6 and writes 7-9
+    enum Descriptor : unsigned {
+        SharedColorRead, SharedDepthRead, ColorWrite, DepthWrite, MotionWrite,
+        UpscaledRead, NullRead, SharedOutputWrite, NullWrite1, NullWrite2, DescriptorCount
+    };
+
+    HANDLE mapping_, request_, response_, game_;
+    fsr_link::Shared* shared_ = nullptr;
+
+    ComPtr<ID3D12Device> device_;
+    ComPtr<ID3D12CommandQueue> queue_;
+    ComPtr<ID3D12CommandAllocator> allocators_[Slots];
+    ComPtr<ID3D12GraphicsCommandList> list_;
+    ComPtr<ID3D12Fence> localFence_;
+    HANDLE fenceEvent_ = nullptr;
+    std::uint64_t localValue_ = 0;
+    std::uint64_t slotValues_[Slots]{};
+    bool slotTimed_[Slots]{};
+    unsigned slot_ = 0;
+    char adapterName_[128]{};
+
+    ComPtr<ID3D12RootSignature> rootSignature_;
+    ComPtr<ID3D12PipelineState> prepare_;
+    ComPtr<ID3D12PipelineState> finish_;
+    ComPtr<ID3D12DescriptorHeap> heap_;
+    UINT descriptorSize_ = 0;
+    ComPtr<ID3D12QueryHeap> timestamps_;
+    ComPtr<ID3D12Resource> timestampReadback_;
+    std::uint64_t timestampFrequency_ = 0;
+
+    ComPtr<ID3D12Fence> inputFence_;
+    ComPtr<ID3D12Fence> outputFence_;
+    ComPtr<ID3D12Resource> sharedTextures_[fsr_link::TextureCount];
+    ComPtr<ID3D12Resource> color_, depth_, motion_, upscaled_;
+    std::uint32_t width_ = 0, height_ = 0, outputWidth_ = 0, outputHeight_ = 0;
+
+    Upscaler upscaler_;
+    bool contextReady_ = false;
+    bool contextInfinite_ = false;
+    fsr_live::Camera previous_{};
+    bool hasPrevious_ = false;
+
+    std::uint64_t frames_ = 0;
+    unsigned statsFrames_ = 0, statsGpuFrames_ = 0, statsPassthrough_ = 0;
+    double statsCpu_ = 0, statsCpuMax_ = 0, statsGpu_ = 0, statsGpuMax_ = 0;
+
+    static void Log(const char* format, ...)
+    {
+        SYSTEMTIME time;
+        GetLocalTime(&time);
+        std::printf("[%02u:%02u:%02u.%03u] [Helper] ", unsigned(time.wHour), unsigned(time.wMinute),
+            unsigned(time.wSecond), unsigned(time.wMilliseconds));
+        va_list args;
+        va_start(args, format);
+        std::vprintf(format, args);
+        va_end(args);
+        std::printf("\r\n");
+        std::fflush(stdout);
+    }
+
+    void Respond(std::uint32_t serial, bool ok, const char* format, ...)
+    {
+        va_list args;
+        va_start(args, format);
+        std::vsnprintf(shared_->message, sizeof(shared_->message), format, args);
+        va_end(args);
+        shared_->status = ok ? fsr_link::Status::Ok : fsr_link::Status::Failed;
+        MemoryBarrier();
+        shared_->responseSerial = serial;
+        SetEvent(response_);
+    }
+
+    void CreateDevice()
+    {
+        ComPtr<IDXGIFactory4> factory;
+        Check(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())), "CreateDXGIFactory1");
+        const LUID luid{shared_->adapterLuidLow, shared_->adapterLuidHigh};
+        ComPtr<IDXGIAdapter1> adapter;
+        Check(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(adapter.GetAddressOf())), "Find the game's adapter");
+        DXGI_ADAPTER_DESC1 description{};
+        adapter->GetDesc1(&description);
+        std::snprintf(adapterName_, sizeof(adapterName_), "%ls", description.Description);
+        Log("Adapter: %s", adapterName_);
+        Check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device_.GetAddressOf())), "D3D12CreateDevice");
+
+        D3D12_COMMAND_QUEUE_DESC queueDesc{};
+        queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        queueDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+        if (FAILED(device_->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue_.GetAddressOf())))) {
+            queueDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            Check(device_->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue_.GetAddressOf())), "CreateCommandQueue");
+        }
+        for (auto& allocator : allocators_) {
+            Check(device_->CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(allocator.GetAddressOf())), "CreateCommandAllocator");
+        }
+        Check(device_->CreateCommandList(0, queueDesc.Type, allocators_[0].Get(), nullptr, IID_PPV_ARGS(list_.GetAddressOf())),
+            "CreateCommandList");
+        Check(list_->Close(), "Close command list");
+        Check(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(localFence_.GetAddressOf())), "CreateFence");
+        fenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!fenceEvent_) throw std::runtime_error("CreateEvent failed");
+        Check(device_->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(inputFence_.GetAddressOf())), "Create input fence");
+        Check(device_->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(outputFence_.GetAddressOf())), "Create output fence");
+
+        D3D12_QUERY_HEAP_DESC queries{};
+        queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        queries.Count = Slots * 2;
+        if (SUCCEEDED(queue_->GetTimestampFrequency(&timestampFrequency_)) && timestampFrequency_ &&
+            SUCCEEDED(device_->CreateQueryHeap(&queries, IID_PPV_ARGS(timestamps_.GetAddressOf())))) {
+            timestampReadback_ = Buffer(D3D12_HEAP_TYPE_READBACK, Slots * 2 * sizeof(std::uint64_t), D3D12_RESOURCE_STATE_COPY_DEST);
+        }
+    }
+
+    ComPtr<ID3D12Resource> Buffer(D3D12_HEAP_TYPE heap, UINT64 bytes, D3D12_RESOURCE_STATES state)
+    {
+        const D3D12_HEAP_PROPERTIES properties{heap, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = bytes;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> resource;
+        Check(device_->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+            IID_PPV_ARGS(resource.GetAddressOf())), "Create buffer");
+        return resource;
+    }
+
+    ComPtr<ID3D12Resource> Texture2D(std::uint32_t width, std::uint32_t height, DXGI_FORMAT format, bool unorderedAccess,
+        bool shared, D3D12_RESOURCE_STATES state)
+    {
+        const D3D12_HEAP_PROPERTIES properties{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = width;
+        desc.Height = height;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Flags = unorderedAccess ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+        ComPtr<ID3D12Resource> resource;
+        Check(device_->CreateCommittedResource(&properties, shared ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE, &desc,
+            state, nullptr, IID_PPV_ARGS(resource.GetAddressOf())), "Create texture");
+        return resource;
+    }
+
+    void CreatePipelines()
+    {
+        D3D12_DESCRIPTOR_RANGE ranges[2]{};
+        ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
+        ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 0};
+        D3D12_ROOT_PARAMETER parameters[3]{};
+        parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        parameters[0].Constants = {0, 0, sizeof(PrepareConstants) / 4};
+        for (unsigned i = 0; i < 2; ++i) {
+            parameters[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            parameters[1 + i].DescriptorTable = {1, &ranges[i]};
+        }
+        const D3D12_ROOT_SIGNATURE_DESC desc{3, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ComPtr<ID3DBlob> blob, error;
+        Check(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, blob.GetAddressOf(), error.GetAddressOf()),
+            "Serialize root signature");
+        Check(device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+            IID_PPV_ARGS(rootSignature_.GetAddressOf())), "CreateRootSignature");
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
+        pipeline.pRootSignature = rootSignature_.Get();
+        pipeline.CS = {PrepareShader, sizeof(PrepareShader)};
+        Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(prepare_.GetAddressOf())), "Create prepare pipeline");
+        pipeline.CS = {FinishShader, sizeof(FinishShader)};
+        Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(finish_.GetAddressOf())), "Create finish pipeline");
+
+        D3D12_DESCRIPTOR_HEAP_DESC heap{};
+        heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        heap.NumDescriptors = DescriptorCount;
+        heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        Check(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(heap_.GetAddressOf())), "CreateDescriptorHeap");
+        descriptorSize_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE Cpu(Descriptor index) const
+    {
+        auto handle = heap_->GetCPUDescriptorHandleForHeapStart();
+        handle.ptr += SIZE_T(index) * descriptorSize_;
+        return handle;
+    }
+
+    D3D12_GPU_DESCRIPTOR_HANDLE Gpu(Descriptor index) const
+    {
+        auto handle = heap_->GetGPUDescriptorHandleForHeapStart();
+        handle.ptr += UINT64(index) * descriptorSize_;
+        return handle;
+    }
+
+    void Read(Descriptor index, ID3D12Resource* resource, DXGI_FORMAT format)
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = format;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Texture2D.MipLevels = 1;
+        device_->CreateShaderResourceView(resource, &view, Cpu(index));
+    }
+
+    void Write(Descriptor index, ID3D12Resource* resource, DXGI_FORMAT format)
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+        view.Format = format;
+        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device_->CreateUnorderedAccessView(resource, nullptr, &view, Cpu(index));
+    }
+
+    void WaitIdle()
+    {
+        queue_->Signal(localFence_.Get(), ++localValue_);
+        WaitLocal(localValue_);
+    }
+
+    void WaitLocal(std::uint64_t value)
+    {
+        if (localFence_->GetCompletedValue() >= value) return;
+        Check(localFence_->SetEventOnCompletion(value, fenceEvent_), "SetEventOnCompletion");
+        if (WaitForSingleObject(fenceEvent_, 10000) != WAIT_OBJECT_0) throw std::runtime_error("The helper's GPU work timed out");
+    }
+
+    HANDLE Share(ID3D12DeviceChild* object)
+    {
+        HANDLE own = nullptr, theirs = nullptr;
+        Check(device_->CreateSharedHandle(object, nullptr, GENERIC_ALL, nullptr, &own), "CreateSharedHandle");
+        const BOOL duplicated = DuplicateHandle(GetCurrentProcess(), own, game_, &theirs, 0, FALSE,
+            DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+        if (!duplicated || !theirs) throw std::runtime_error("Cannot hand a shared resource to the game");
+        return theirs;
+    }
+
+    void Configure()
+    {
+        const std::uint32_t width = shared_->width, height = shared_->height;
+        const std::uint32_t outputWidth = shared_->outputWidth, outputHeight = shared_->outputHeight;
+        if (!fsr_live::ValidSize(width, height) || outputWidth < width || outputHeight < height ||
+            outputWidth > fsr_live::MaxOutputExtent || outputHeight > fsr_live::MaxOutputExtent) {
+            throw std::runtime_error("Invalid render or output size");
+        }
+        WaitIdle();
+        upscaler_.Destroy();
+        contextReady_ = false;
+        hasPrevious_ = false;
+        for (auto& texture : sharedTextures_) texture.Reset();
+        color_.Reset();
+        depth_.Reset();
+        motion_.Reset();
+        upscaled_.Reset();
+        width_ = height_ = outputWidth_ = outputHeight_ = 0;
+
+        constexpr auto rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sharedTextures_[fsr_link::Color] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
+        sharedTextures_[fsr_link::PackedDepth] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
+        sharedTextures_[fsr_link::Output] = Texture2D(outputWidth, outputHeight, rgba, true, true, D3D12_RESOURCE_STATE_COMMON);
+        constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        color_ = Texture2D(width, height, rgba, true, false, write);
+        depth_ = Texture2D(width, height, DXGI_FORMAT_R32_FLOAT, true, false, write);
+        motion_ = Texture2D(width, height, DXGI_FORMAT_R32G32_FLOAT, true, false, write);
+        upscaled_ = Texture2D(outputWidth, outputHeight, rgba, true, false, write);
+
+        Read(SharedColorRead, sharedTextures_[fsr_link::Color].Get(), rgba);
+        Read(SharedDepthRead, sharedTextures_[fsr_link::PackedDepth].Get(), rgba);
+        Write(ColorWrite, color_.Get(), rgba);
+        Write(DepthWrite, depth_.Get(), DXGI_FORMAT_R32_FLOAT);
+        Write(MotionWrite, motion_.Get(), DXGI_FORMAT_R32G32_FLOAT);
+        Read(UpscaledRead, upscaled_.Get(), rgba);
+        Read(NullRead, nullptr, rgba);
+        Write(SharedOutputWrite, sharedTextures_[fsr_link::Output].Get(), rgba);
+        Write(NullWrite1, nullptr, DXGI_FORMAT_R32_FLOAT);
+        Write(NullWrite2, nullptr, DXGI_FORMAT_R32G32_FLOAT);
+
+        for (unsigned i = 0; i < fsr_link::TextureCount; ++i) {
+            shared_->textureHandles[i] = reinterpret_cast<std::uintptr_t>(Share(sharedTextures_[i].Get()));
+        }
+        shared_->inputFenceHandle = reinterpret_cast<std::uintptr_t>(Share(inputFence_.Get()));
+        shared_->outputFenceHandle = reinterpret_cast<std::uintptr_t>(Share(outputFence_.Get()));
+        width_ = width;
+        height_ = height;
+        outputWidth_ = outputWidth;
+        outputHeight_ = outputHeight;
+        Log("Configured: render %ux%u, output %ux%u", width, height, outputWidth, outputHeight);
+    }
+
+    static void Transition(D3D12_RESOURCE_BARRIER& barrier, ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
+        D3D12_RESOURCE_STATES after)
+    {
+        barrier = {};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+    }
+
+    // The next command list slot, its last frame's GPU time collected
+    ID3D12GraphicsCommandList* BeginList()
+    {
+        slot_ = (slot_ + 1) % Slots;
+        WaitLocal(slotValues_[slot_]);
+        if (slotTimed_[slot_]) {
+            void* mapped = nullptr;
+            const D3D12_RANGE range{slot_ * 16, slot_ * 16 + 16};
+            if (SUCCEEDED(timestampReadback_->Map(0, &range, &mapped))) {
+                const auto* ticks = reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(mapped) + range.Begin);
+                if (ticks[1] > ticks[0]) {
+                    const double ms = double(ticks[1] - ticks[0]) * 1000.0 / double(timestampFrequency_);
+                    statsGpu_ += ms;
+                    statsGpuMax_ = std::max(statsGpuMax_, ms);
+                    ++statsGpuFrames_;
+                }
+                const D3D12_RANGE none{0, 0};
+                timestampReadback_->Unmap(0, &none);
+            }
+            slotTimed_[slot_] = false;
+        }
+        Check(allocators_[slot_]->Reset(), "Reset command allocator");
+        Check(list_->Reset(allocators_[slot_].Get(), nullptr), "Reset command list");
+        return list_.Get();
+    }
+
+    // After the game's copies into the shared textures (input fence), before its copy out (output fence)
+    void SubmitList(std::uint64_t value)
+    {
+        Check(list_->Close(), "Close command list");
+        Check(queue_->Wait(inputFence_.Get(), value), "Wait for the game's input");
+        ID3D12CommandList* lists[] = {list_.Get()};
+        queue_->ExecuteCommandLists(1, lists);
+        Check(queue_->Signal(outputFence_.Get(), value), "Signal the output");
+        Check(queue_->Signal(localFence_.Get(), ++localValue_), "Signal the helper fence");
+        slotValues_[slot_] = localValue_;
+    }
+
+    void LetGo(std::uint64_t value)
+    {
+        if (!queue_ || !outputFence_ || !value) return;
+        list_->Close(); // fails harmlessly when it was not open
+        if (outputFence_->GetCompletedValue() < value) queue_->Signal(outputFence_.Get(), value);
+    }
+
+    // The scene itself as the output, when FSR can't run this frame: the frame stays correct, its history is dropped
+    void Passthrough(std::uint64_t value, const char* reason)
+    {
+        static unsigned reported = 0;
+        if (reported++ < 5) Log("Passthrough frame: %s", reason);
+        hasPrevious_ = false;
+        ++statsPassthrough_;
+        auto* list = BeginList();
+        if (outputWidth_ == width_ && outputHeight_ == height_) {
+            D3D12_RESOURCE_BARRIER barriers[2];
+            Transition(barriers[0], sharedTextures_[fsr_link::Color].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            Transition(barriers[1], sharedTextures_[fsr_link::Output].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->ResourceBarrier(2, barriers);
+            list->CopyResource(sharedTextures_[fsr_link::Output].Get(), sharedTextures_[fsr_link::Color].Get());
+            for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            list->ResourceBarrier(2, barriers);
+        }
+        SubmitList(value);
+    }
+
+    void Evaluate()
+    {
+        const auto start = std::chrono::steady_clock::now();
+        const std::uint64_t value = shared_->fenceValue;
+        const fsr_live::CameraConstants constants = shared_->camera;
+        const bool requestedReset = shared_->reset != 0;
+        const float frameTime = shared_->frameTimeMs;
+        const float sharpness = std::clamp(shared_->sharpness, 0.0f, 1.0f);
+        if (!width_ || !value) throw std::runtime_error("Evaluate before Configure");
+
+        fsr_live::Camera camera{};
+        try {
+            camera = fsr_live::RecoverCamera(constants);
+        } catch (const std::exception& error) {
+            Passthrough(value, error.what());
+            return;
+        }
+        const double clipScale = double(constants.clipDepthScale) / (255.0 * 65536.0);
+        if (!std::isfinite(clipScale) || clipScale <= 0 || camera.verticalFov <= 0 || camera.verticalFov >= 3.14) {
+            Passthrough(value, "invalid depth packing or field of view");
+            return;
+        }
+        const bool infinite = camera.farPlane == 0;
+        if (!contextReady_ || infinite != contextInfinite_) {
+            upscaler_.Create(device_.Get(), width_, height_, outputWidth_, outputHeight_, infinite);
+            contextReady_ = true;
+            contextInfinite_ = infinite;
+            hasPrevious_ = false;
+        }
+        const bool reset = requestedReset || !hasPrevious_ || !fsr_live::SameProjection(camera, previous_);
+
+        PrepareConstants prepare{};
+        const fsr_live::Matrix reproject = reset ? fsr_live::Matrix{} :
+            fsr_live::Multiply(previous_.viewProjection, fsr_live::Inverse(camera.viewProjection));
+        for (unsigned row = 0; row < 4; ++row) {
+            for (unsigned col = 0; col < 4; ++col) prepare.reproject[row][col] = static_cast<float>(reproject[row][col]);
+        }
+        prepare.zFromW = static_cast<float>(camera.zFromW);
+        prepare.zIntercept = static_cast<float>(camera.zIntercept);
+        prepare.clipScale = static_cast<float>(clipScale);
+        prepare.hasPrevious = reset ? 0.0f : 1.0f;
+        prepare.width = width_;
+        prepare.height = height_;
+
+        auto* list = BeginList();
+        const bool timed = timestamps_ && timestampReadback_;
+        if (timed) list->EndQuery(timestamps_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2);
+
+        ID3D12Resource* sharedColor = sharedTextures_[fsr_link::Color].Get();
+        ID3D12Resource* sharedDepth = sharedTextures_[fsr_link::PackedDepth].Get();
+        ID3D12Resource* sharedOutput = sharedTextures_[fsr_link::Output].Get();
+        constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
+        constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        D3D12_RESOURCE_BARRIER barriers[6];
+        Transition(barriers[0], sharedColor, common, read);
+        Transition(barriers[1], sharedDepth, common, read);
+        list->ResourceBarrier(2, barriers);
+
+        ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(rootSignature_.Get());
+        list->SetComputeRoot32BitConstants(0, sizeof(prepare) / 4, &prepare, 0);
+        list->SetComputeRootDescriptorTable(1, Gpu(SharedColorRead));
+        list->SetComputeRootDescriptorTable(2, Gpu(ColorWrite));
+        list->SetPipelineState(prepare_.Get());
+        list->Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
+
+        Transition(barriers[0], color_.Get(), write, read);
+        Transition(barriers[1], depth_.Get(), write, read);
+        Transition(barriers[2], motion_.Get(), write, read);
+        Transition(barriers[3], sharedColor, read, common);
+        Transition(barriers[4], sharedDepth, read, common);
+        list->ResourceBarrier(5, barriers);
+
+        upscaler_.Dispatch(list, color_.Get(), depth_.Get(), motion_.Get(), upscaled_.Get(),
+            {width_, height_, outputWidth_, outputHeight_, static_cast<float>(camera.nearPlane), static_cast<float>(camera.farPlane),
+                static_cast<float>(camera.verticalFov), frameTime > 0 && frameTime < 250 ? frameTime : 1000.0f / 60, sharpness, reset});
+
+        Transition(barriers[0], upscaled_.Get(), write, read);
+        Transition(barriers[1], sharedOutput, common, write);
+        Transition(barriers[2], color_.Get(), read, write);
+        Transition(barriers[3], depth_.Get(), read, write);
+        Transition(barriers[4], motion_.Get(), read, write);
+        list->ResourceBarrier(5, barriers);
+
+        // FSR set its own descriptor heap and root signature
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(rootSignature_.Get());
+        list->SetComputeRoot32BitConstants(0, sizeof(prepare) / 4, &prepare, 0);
+        list->SetComputeRootDescriptorTable(1, Gpu(UpscaledRead));
+        list->SetComputeRootDescriptorTable(2, Gpu(SharedOutputWrite));
+        list->SetPipelineState(finish_.Get());
+        list->Dispatch((outputWidth_ + 7) / 8, (outputHeight_ + 7) / 8, 1);
+
+        Transition(barriers[0], upscaled_.Get(), read, write);
+        Transition(barriers[1], sharedOutput, write, common);
+        list->ResourceBarrier(2, barriers);
+        if (timed) {
+            list->EndQuery(timestamps_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2 + 1);
+            list->ResolveQueryData(timestamps_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2, 2, timestampReadback_.Get(), slot_ * 16);
+            slotTimed_[slot_] = true;
+        }
+        SubmitList(value);
+        previous_ = camera;
+        hasPrevious_ = true;
+        if (frames_++ == 0) Log("First frame evaluated");
+
+        const double cpu = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        statsCpu_ += cpu;
+        statsCpuMax_ = std::max(statsCpuMax_, cpu);
+        if (++statsFrames_ >= StatsFrames) {
+            Log("Over %u frames: GPU %.3f ms on average, %.3f at most; helper CPU %.3f ms on average, %.3f at most; %u passthrough",
+                statsFrames_, statsGpuFrames_ ? statsGpu_ / statsGpuFrames_ : 0.0, statsGpuMax_, statsCpu_ / statsFrames_,
+                statsCpuMax_, statsPassthrough_);
+            statsFrames_ = statsGpuFrames_ = statsPassthrough_ = 0;
+            statsCpu_ = statsCpuMax_ = statsGpu_ = statsGpuMax_ = 0;
+        }
+    }
+};
+
+HANDLE HandleFromArgument(const wchar_t* argument)
+{
+    wchar_t* end = nullptr;
+    errno = 0;
+    const auto value = std::wcstoull(argument, &end, 10);
+    if (errno || end == argument || *end || !value || value > UINT32_MAX) {
+        throw std::runtime_error("Expected handles inherited from the 32-bit plugin");
+    }
+    // Handles of a 32-bit process are sign-extended 32-bit values
+    return reinterpret_cast<HANDLE>(static_cast<std::intptr_t>(static_cast<std::int32_t>(value)));
+}
+
+int Serve(wchar_t** arguments)
+{
+    Server server(HandleFromArgument(arguments[0]), HandleFromArgument(arguments[1]), HandleFromArgument(arguments[2]),
+        HandleFromArgument(arguments[3]));
+    return server.Run();
+}

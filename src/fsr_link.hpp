@@ -1,0 +1,64 @@
+#pragma once
+
+// Shared memory between the 32-bit plugin and the 64-bit FEAR.FsrReplay.exe --serve helper, which runs FSR every frame.
+//
+// The helper creates shared D3D12 textures and two shared fences and duplicates their handles into the game. The plugin
+// imports them into DXVK's Vulkan device. Each frame it copies the scene and the packed depth into the shared textures
+// on DXVK's queue and signals the input fence, posts Evaluate, then queues a copy of the shared output back into the
+// back buffer behind a wait for the output fence. The helper waits for the input fence on its own queue, decodes depth,
+// derives camera motion, runs FSR and signals the output fence. The CPU of neither side waits for the GPU.
+
+#include <cstddef>
+#include <cstdint>
+
+#include "fsr_live_input.hpp"
+
+namespace fsr_link {
+
+constexpr std::uint32_t Magic = 0x314b4c46; // FLK1, little endian
+constexpr std::uint32_t Version = 1;
+
+enum class Command : std::uint32_t { None, Configure, Evaluate, Shutdown };
+enum class Status : std::uint32_t { Pending, Ok, Failed };
+
+// Shared textures. All are R8G8B8A8_UNORM holding the bytes of D3D9's A8R8G8B8/X8R8G8B8, so B is in the red channel:
+// Vulkan copies between the two 32-bit formats byte for byte.
+enum Texture : unsigned { Color, PackedDepth, Output, TextureCount };
+
+struct Shared {
+    // Written once by the game before the helper starts
+    std::uint32_t magic;
+    std::uint32_t version;
+    std::uint32_t gameProcessId;
+    std::uint32_t adapterLuidLow;
+    std::int32_t adapterLuidHigh;
+
+    // Request: the game fills it, increments requestSerial and sets the request event
+    std::uint32_t requestSerial;
+    Command command;
+    std::uint32_t width;          // Configure: render size of Color and PackedDepth
+    std::uint32_t height;
+    std::uint32_t outputWidth;    // Configure: size of Output
+    std::uint32_t outputHeight;
+    std::uint32_t reset;          // Evaluate: drop FSR's history
+    float frameTimeMs;            // Evaluate
+    float sharpness;              // Evaluate: 0 = RCAS off
+    std::uint64_t fenceValue;     // Evaluate: the game signals the input fence and waits for the output fence at it
+    fsr_live::CameraConstants camera; // Evaluate: this frame's scene transforms and depth packing
+
+    // Answer: the helper fills it, sets responseSerial = requestSerial and sets the response event
+    std::uint32_t responseSerial;
+    Status status;
+    std::uint32_t padding;
+    std::uint64_t textureHandles[TextureCount]; // Configure: duplicated into the game, which closes them
+    std::uint64_t inputFenceHandle;
+    std::uint64_t outputFenceHandle;
+    char message[256];
+};
+
+// The same layout in the 32-bit plugin and the 64-bit helper
+static_assert(offsetof(Shared, fenceValue) == 56 && offsetof(Shared, camera) == 64);
+static_assert(offsetof(Shared, responseSerial) == 180 && offsetof(Shared, textureHandles) == 192);
+static_assert(offsetof(Shared, message) == 232 && sizeof(Shared) == 488);
+
+} // namespace fsr_link
