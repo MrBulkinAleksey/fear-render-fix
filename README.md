@@ -15,6 +15,8 @@ Look for `status stage=hooks`, followed by `status stage=present` or `status sta
 
 Run `sh build.sh` with `uv` and Python 3 installed. It builds a Win32 plugin and produces `dist/FEAR.RenderDiagnostics.zip`.
 
+On GitHub, the **Build Windows package** workflow builds on branch pushes, pull requests and manual runs. Download `FEAR.RenderDiagnostics.zip` from the run's **Artifacts** section.
+
 ## MCP tools
 
 Use `uv` as the executable and `run /absolute/path/to/fear-render-fix/mcp_server.py` as its arguments in a stdio MCP client. The server reads `log/FEAR.RenderDiagnostics.log` in the checkout by default. To use another copy, append `--log` and the absolute path. A server running on the Windows machine can point directly to the game's log.
