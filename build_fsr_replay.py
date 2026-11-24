@@ -1,0 +1,63 @@
+import shutil
+import subprocess
+from pathlib import Path
+from urllib.request import urlopen
+from zipfile import ZIP_DEFLATED, ZipFile
+
+
+SDK_COMMIT = "7539ae8b6568ad29ed78a753404351daf3b5cca7"  # AMD FSR SDK v2.4.0
+SDK_URL = f"https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/{SDK_COMMIT}/Kits/FidelityFX"
+HEADERS = (
+    "api/include/ffx_api.h",
+    "api/include/ffx_api_types.h",
+    "api/include/ffx_api_loader.h",
+    "api/include/dx12/ffx_api_dx12.h",
+    "upscalers/include/ffx_upscale.h",
+)
+RUNTIME = ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll")
+
+
+def fetch(root: Path, name: str) -> Path:
+    target = root / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(target.suffix + ".download")
+    with urlopen(f"{SDK_URL}/{name}", timeout=45) as response, temporary.open("wb") as output:
+        shutil.copyfileobj(response, output)
+    temporary.replace(target)
+    return target
+
+
+def main() -> None:
+    repo = Path(__file__).resolve().parent
+    output = repo / "build" / "fsr-replay"
+    sdk = output / "sdk"
+    for header in HEADERS:
+        fetch(sdk, header)
+    notice = fetch(sdk, "docs/license.md")
+    dlls = [fetch(sdk, f"signedbin/{name}") for name in RUNTIME]
+    for dll in dlls:
+        with dll.open("rb") as file:
+            if file.read(2) != b"MZ":
+                raise ValueError(f"Expected a signed Windows DLL at {dll}")
+
+    executable = output / "FEAR.FsrReplay.exe"
+    subprocess.run([
+        "cl", "/nologo", "/std:c++20", "/EHsc", "/O2", "/W4", "/utf-8", "/MT",
+        f"/I{sdk / 'api/include'}", f"/I{sdk / 'upscalers/include'}", f"/Fe:{executable}",
+        str(repo / "src/fsr_replay.cpp"), "/link", "d3d12.lib", "dxgi.lib",
+    ], cwd=output, check=True)
+
+    archive = repo / "dist" / "FEAR.FsrReplay.zip"
+    archive.parent.mkdir(exist_ok=True)
+    with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=3) as package:
+        for file in (executable, *dlls):
+            package.write(file, file.name)
+        package.write(notice, "AMD-FSR-SDK-LICENSE.md")
+        package.write(repo / "README.md", "README.md")
+    with ZipFile(archive) as package:
+        if package.testzip() is not None:
+            raise ValueError(f"Corrupt file in {archive}")
+
+
+if __name__ == "__main__":
+    main()

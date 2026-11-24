@@ -11,7 +11,7 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from struct import unpack_from
+from struct import pack, unpack_from
 
 import numpy as np
 from mcp.server.fastmcp.exceptions import ToolError
@@ -151,13 +151,56 @@ def load_capture(log: Path, capture_id: int | None = None) -> dict:
     return capture
 
 
+def frame_inputs(log: Path, capture: dict, camera: Camera,
+                 scale: float | None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    sample = capture["depth_sample"] or {}
+    if scale is None or sample.get("match") != "sikkmod-shadow-blur" or sample.get("srgb") != "0":
+        raise ValueError("Export needs the verified Sikkmod depth decoder and its captured scale")
+    packed = capture_bitmap(log, capture, "depth")
+    color = capture_bitmap(log, capture, "scene-copy")
+    if packed.shape != color.shape:
+        raise ValueError("Color and depth dimensions do not match")
+    depth, valid = decode_depth(packed, camera, scale)
+    if not valid.any():
+        raise ValueError("No valid geometry depth after decoding")
+    return color[..., 2::-1], depth, valid
+
+
+def write_replay(path: Path, current: Camera, previous: Camera, color: np.ndarray, depth: np.ndarray,
+                 motion: np.ndarray, previous_color: np.ndarray, previous_depth: np.ndarray) -> tuple[int, int]:
+    height, width = depth.shape
+    output_width, output_height = (width * 3 + 1) // 2, (height * 3 + 1) // 2
+    if previous_depth.shape != depth.shape or max(output_width, output_height) > 4096:
+        raise ValueError("Replay requires matching input sizes and a Quality output of at most 4096x4096")
+    if ((current.far is None) != (previous.far is None) or not math.isclose(current.near, previous.near, rel_tol=0.01)
+            or not math.isclose(current.vertical_fov_radians, previous.vertical_fov_radians, rel_tol=0.01)
+            or (current.far is not None and not math.isclose(current.far, previous.far, rel_tol=0.01))):
+        raise ValueError("Replay requires matching camera projection parameters")
+
+    zero_motion = np.zeros_like(motion)
+    # A two-frame dispatch smoke test uses nominal timing and the captured, unjittered pixels.
+    with path.open("wb") as stream:
+        stream.write(pack("<8s4I4f", b"FEARFSR1", width, height, output_width, output_height,
+                          current.near, current.far or 0.0, current.vertical_fov_radians, 1000.0 / 60))
+        for rgb, z, vectors in ((previous_color, previous_depth, zero_motion), (color, depth, motion)):
+            rgba = np.empty((height, width, 4), dtype=np.uint8)
+            rgba[..., :3] = rgb
+            rgba[..., 3] = 255
+            rgba.tofile(stream)
+            z.astype("<f4", copy=False).tofile(stream)
+            np.clip(vectors, (-width, -height), (width, height)).astype("<f4", copy=False).tofile(stream)
+    return output_width, output_height
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--capture", type=int)
     parser.add_argument("--previous", type=Path, help="Log supplying the previous camera for reprojection")
     parser.add_argument("--previous-capture", type=int)
-    parser.add_argument("--output", type=Path, help="Write color, depth, motion and validity masks to a .npz archive")
+    export = parser.add_mutually_exclusive_group()
+    export.add_argument("--output", type=Path, help="Write color, depth, motion and validity masks to a .npz archive")
+    export.add_argument("--replay", type=Path, help="Write two frames for FEAR.FsrReplay.exe to a .ffsr file")
     args = parser.parse_args()
 
     try:
@@ -171,29 +214,27 @@ def main() -> None:
             previous_capture = load_capture(args.previous, args.previous_capture)
             previous = recover_camera(previous_capture)
             report["camera_translation"] = float(np.linalg.norm(current.eye - previous.eye))
-        if args.output:
-            if args.output.suffix.lower() != ".npz" or previous is None:
-                raise ValueError("Export requires a .npz output and a previous frame")
-            sample = capture["depth_sample"] or {}
-            if scale is None or sample.get("match") != "sikkmod-shadow-blur" or sample.get("srgb") != "0":
-                raise ValueError("Export needs the verified Sikkmod depth decoder and its captured scale")
-            packed = capture_bitmap(args.log, capture, "depth")
-            color = capture_bitmap(args.log, capture, "scene-copy")
-            if packed.shape != color.shape:
-                raise ValueError("Color and depth dimensions do not match")
-            height, width = packed.shape[:2]
+        if args.output or args.replay:
+            output = args.output or args.replay
+            suffix = ".ffsr" if args.replay else ".npz"
+            if output.suffix.lower() != suffix or previous is None:
+                raise ValueError(f"Export requires a {suffix} output and a previous frame")
+            color, depth, valid = frame_inputs(args.log, capture, current, scale)
+            height, width = depth.shape
             if not any(item["role"] == "depth" and (item["width"], item["height"]) == (width, height)
                        for item in previous_capture["snapshots"]):
                 raise ValueError("The previous frame must use the same depth resolution")
-            depth, valid = decode_depth(packed, current, scale)
-            if not valid.any():
-                raise ValueError("No valid geometry depth after decoding")
             motion, reprojection_valid = camera_motion(depth, valid, current, previous)
-            np.savez(args.output, color=color[..., 2::-1], depth=depth, motion=motion,
-                     valid_depth=valid, valid_motion=reprojection_valid,
-                     view_projection=current.view_projection)
-            report.update(width=depth.shape[1], height=depth.shape[0], valid_depth=int(valid.sum()),
-                          valid_motion=int(reprojection_valid.sum()), output=str(args.output))
+            if args.replay:
+                previous_color, previous_depth, _ = frame_inputs(args.previous, previous_capture, previous,
+                                                                 captured_scale(previous_capture))
+                w, h = write_replay(output, current, previous, color, depth, motion, previous_color, previous_depth)
+                report.update(replay_width=w, replay_height=h)
+            else:
+                np.savez(output, color=color, depth=depth, motion=motion, valid_depth=valid,
+                         valid_motion=reprojection_valid, view_projection=current.view_projection)
+            report.update(width=width, height=height, valid_depth=int(valid.sum()),
+                          valid_motion=int(reprojection_valid.sum()), output=str(output))
         print(json.dumps(report, indent=2))
     except (OSError, ValueError, KeyError, ToolError, np.linalg.LinAlgError) as error:
         parser.exit(1, f"{error}\n")

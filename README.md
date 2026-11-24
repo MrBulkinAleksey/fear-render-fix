@@ -56,4 +56,14 @@ uv run --script fsr_inputs.py current/FEAR.RenderDiagnostics.log \
     --previous previous/FEAR.RenderDiagnostics.log --output inputs.npz
 ```
 
-Omit `--output` to inspect the camera even with older logs. The export includes RGB before the HUD, normalized Direct3D depth, current-to-previous camera motion in render pixels, and validity masks. Object animation, transparency, jitter, and the FSR dispatch belong to the in-game integration.
+Omit `--output` to inspect the camera even with older logs. The export includes RGB before the HUD, normalized Direct3D depth, current-to-previous camera motion in render pixels, and validity masks. Object motion, transparency, and projection jitter require additional in-game integration.
+
+### FSR 3.1 replay on Windows
+
+Use `--replay capture.ffsr` in place of `--output inputs.npz` to prepare an input for the 64-bit D3D12 replay. Download **FEAR.FsrReplay.zip** from GitHub Actions, extract it, and put `capture.ffsr` in the same directory. From that directory run:
+
+```powershell
+.\FEAR.FsrReplay.exe .\capture.ffsr .\upscaled.bmp
+```
+
+The replay pins an advertised FSR 3.1 provider, resets history for the first frame, accumulates the second, then saves it at the 1.5× Quality resolution. A replay uses the exact captured scene and depth, camera-only motion, zero jitter and nominal 60 FPS timing. Its purpose is to check the Direct3D 12 resource and AMD dispatch path before an in-game implementation. The DLLs and license come from the pinned AMD FSR SDK v2.4.0 release.
