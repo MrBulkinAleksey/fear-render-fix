@@ -1,26 +1,30 @@
 # F.E.A.R. Render Diagnostics
 
-The first build records Direct3D 9 resource metadata. The target is the original Steam campaign on Windows, using EchoPatch and an app-local x86 DXVK. The plugin observes calls and forwards their original arguments and return values. The capture contains buffer descriptions and addresses for matching within the same capture.
+The plugin captures Direct3D 9 resources from the original Steam campaign on Windows, using EchoPatch and an app-local x86 DXVK. It observes calls and forwards their original arguments and return values. Buffer descriptions and addresses in the log can be matched within the same capture.
 
 ## Install and capture
 
 1. Install EchoPatch and put the x86 DXVK `d3d9.dll` beside `FEAR.exe`.
 2. Close F.E.A.R. and extract the release ZIP beside `FEAR.exe`. The plugin goes into `plugins/FEAR.RenderDiagnostics.asi`.
 3. Start the campaign and press `Ctrl+Shift+F8` during gameplay. You can also switch to the desktop, run `Capture-Next-Frame.cmd` from the game directory and return to the game. The script queues one capture. The plugin takes it once F.E.A.R. is in the foreground.
-4. Retrieve `plugins/FEAR.RenderDiagnostics.log` after the capture completes.
+4. Retrieve `plugins/FEAR.RenderDiagnostics.log` and the BMP files named on the `snapshot` lines after the capture completes. A one-frame GPU readback can pause the game briefly.
 5. The log starts fresh on each launch. Retain a separate copy when comparing two runs. To uninstall, remove `plugins/FEAR.RenderDiagnostics.asi` and `Capture-Next-Frame.cmd` after exiting the game.
 
-Look for `status stage=hooks`, followed by `status stage=present` or `status stage=endscene-fallback`. `status stage=capture-start` identifies the trigger, and `capture-end` indicates a completed capture. Samples of render-target textures use the level-zero surface identity so they can be compared with render-target bindings in the same capture. A sampled color surface can be an RGB-packed depth buffer. Confirm its meaning from the active shader and validate its contents before wiring it to FSR.
+Look for `status stage=hooks`, followed by `status stage=present` or `status stage=endscene-fallback`. `status stage=capture-start` identifies the trigger, and `capture-end` indicates a completed capture. Samples of render-target textures use the level-zero surface identity so they can be compared with render-target bindings in the same capture.
+
+- `depth` preserves the packed RGB and stencil-alpha bytes read from `sDepthMapSampler`. A shader match uses the Sikkmod v3 soft-shadow shader fingerprint or the sampler name in the shader constant table. The log records the actual sampler and any available screen resolution and near/far constants.
+- `scene-copy` captures the source of the first copy between the back buffer and a surface at least as large. Compare it with `final` to determine whether HUD pixels appear in the copy.
+- `final` shows the back buffer at the end of the captured frame.
+
+Each BMP is top-down and stores unmodified BGRA bytes. Shader variants can omit depth constants. When a screen-sized draw exposes both named vertex transforms, the log includes the raw `mObjectToClip` and `mObjectToWorld` registers from that draw. The log records failed readbacks with their HRESULT and includes a `depth-sample match=none` record when no qualifying shader runs.
 
 ## Build and package
 
-Run `sh build.sh` with `uv` and Python 3 installed. It builds a Win32 plugin and produces `dist/FEAR.RenderDiagnostics.zip`.
-
-On GitHub, the **Build Windows package** workflow builds on branch pushes, pull requests and manual runs. Download `FEAR.RenderDiagnostics.zip` from the run's **Artifacts** section.
+The **Build Windows package** GitHub Actions workflow runs `sh build.sh` on branch pushes, pull requests and manual runs. Download `FEAR.RenderDiagnostics.zip` from the run's **Artifacts** section.
 
 ## MCP tools
 
 Use `uv` as the executable and `run /absolute/path/to/fear-render-fix/mcp_server.py` as its arguments in a stdio MCP client. The server reads `log/FEAR.RenderDiagnostics.log` in the checkout by default. To use another copy, append `--log` and the absolute path. A server running on the Windows machine can point directly to the game's log.
 
-- `capture_summary` reports startup status, capture IDs and observed buffer types and formats.
+- `capture_summary` reports startup status, capture IDs, buffer types, the depth match and any snapshots.
 - `capture_events` returns frame events in order. Use the returned `next_offset` for the next page.

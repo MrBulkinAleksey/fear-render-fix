@@ -4,10 +4,14 @@
 #include <windows.h>
 #include <d3d9.h>
 
+#include <array>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cwchar>
+
+#include "shader_bytecode.hpp"
+#include "surface_dump.hpp"
 
 namespace {
 
@@ -24,12 +28,46 @@ struct Event {
     D3DSURFACE_DESC desc;
 };
 
+struct DepthSample {
+    shader_bytecode::Metadata shader;
+    const void* resource = nullptr;
+    surface_dump::Snapshot snapshot;
+    int srgb = -1;
+    bool hasScreenRes = false;
+    bool hasNearPlane = false;
+    bool hasFarPlane = false;
+    float screenRes[4]{};
+    float nearPlane[4]{};
+    float farPlane[4]{};
+};
+
+struct CachedShader {
+    IDirect3DPixelShader9* shader = nullptr;
+    shader_bytecode::Metadata metadata;
+};
+
+struct GeometryTransforms {
+    shader_bytecode::Metadata shader;
+    bool recorded = false;
+    float objectToClip[4][4]{};
+    float objectToWorld[3][4]{};
+};
+
 HANDLE logFile = INVALID_HANDLE_VALUE;
+HMODULE pluginModule = nullptr;
 wchar_t captureRequestPath[MAX_PATH]{};
 IDirect3DDevice9Vtbl original;
 SRWLOCK captureLock = SRWLOCK_INIT;
 std::atomic<bool> capturing = false;
 IDirect3DDevice9* capturedDevice = nullptr;
+const void* captureBackBuffer = nullptr;
+UINT backBufferWidth = 0;
+UINT backBufferHeight = 0;
+DepthSample depthSample;
+GeometryTransforms geometryTransforms;
+surface_dump::Snapshot sceneCopy;
+std::array<CachedShader, 256> shaderCache;
+unsigned nextShader = 0;
 Event events[MaxEvents];
 unsigned captureId = 0;
 unsigned eventCount = 0;
@@ -39,6 +77,8 @@ ULONGLONG nextRequestCheck = 0;
 bool presentObserved = false;
 bool keyWasDown = false;
 bool requestSeen = false;
+
+bool SiblingPath(HMODULE module, const wchar_t* name, wchar_t (&path)[MAX_PATH]);
 
 void Log(const char* format, ...)
 {
@@ -121,28 +161,32 @@ HRESULT WINAPI ObserveDepthStencil(IDirect3DDevice9* device, IDirect3DSurface9* 
     return result;
 }
 
+IDirect3DSurface9* TextureSurface(IDirect3DBaseTexture9* texture)
+{
+    if (!texture || IDirect3DBaseTexture9_GetType(texture) != D3DRTYPE_TEXTURE) return nullptr;
+    IDirect3DSurface9* surface = nullptr;
+    auto* texture2d = reinterpret_cast<IDirect3DTexture9*>(texture);
+    return SUCCEEDED(IDirect3DTexture9_GetSurfaceLevel(texture2d, 0, &surface)) ? surface : nullptr;
+}
+
 HRESULT WINAPI ObserveTexture(IDirect3DDevice9* device, DWORD slot, IDirect3DBaseTexture9* texture)
 {
     const HRESULT result = original.SetTexture(device, slot, texture);
     if (FAILED(result) || !texture || !BeginObservation(device)) return result;
 
-    if (IDirect3DBaseTexture9_GetType(texture) == D3DRTYPE_TEXTURE) {
+    if (auto* surface = TextureSurface(texture)) {
         D3DSURFACE_DESC desc{};
-        auto* texture2d = reinterpret_cast<IDirect3DTexture9*>(texture);
         // An RGB-packed depth buffer can look like an ordinary color render target.
-        if (SUCCEEDED(IDirect3DTexture9_GetLevelDesc(texture2d, 0, &desc)) &&
+        if (SUCCEEDED(IDirect3DSurface9_GetDesc(surface, &desc)) &&
             (desc.Usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL))) {
-            IDirect3DSurface9* surface = nullptr;
-            if (SUCCEEDED(IDirect3DTexture9_GetSurfaceLevel(texture2d, 0, &surface))) {
-                bool seen = false;
-                for (unsigned i = 0; i < eventCount && !seen; ++i) {
-                    const Event& event = events[i];
-                    seen = event.kind == EventKind::Texture && event.slot == slot && event.resource == surface;
-                }
-                if (!seen) Record(EventKind::Texture, surface, slot, desc);
-                IDirect3DSurface9_Release(surface);
+            bool seen = false;
+            for (unsigned i = 0; i < eventCount && !seen; ++i) {
+                const Event& event = events[i];
+                seen = event.kind == EventKind::Texture && event.slot == slot && event.resource == surface;
             }
+            if (!seen) Record(EventKind::Texture, surface, slot, desc);
         }
+        IDirect3DSurface9_Release(surface);
     }
     ReleaseSRWLockExclusive(&captureLock);
     return result;
@@ -155,9 +199,148 @@ HRESULT WINAPI ObserveCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, 
     if (SUCCEEDED(result) && BeginObservation(device)) {
         RecordSurface(EventKind::CopySource, source);
         RecordSurface(EventKind::CopyDestination, destination);
+        if (!sceneCopy.queued && source && destination && source != destination &&
+            (source == captureBackBuffer || destination == captureBackBuffer)) {
+            auto* otherSurface = source == captureBackBuffer ? destination : source;
+            D3DSURFACE_DESC other{}, desc{};
+            if (SUCCEEDED(IDirect3DSurface9_GetDesc(otherSurface, &other)) && other.Width >= backBufferWidth &&
+                other.Height >= backBufferHeight && SUCCEEDED(IDirect3DSurface9_GetDesc(source, &desc))) {
+                sceneCopy = surface_dump::Queue(device, source, desc);
+            }
+        }
         ReleaseSRWLockExclusive(&captureLock);
     }
     return result;
+}
+
+template <typename Shader>
+shader_bytecode::Metadata GetBytecode(Shader* shader)
+{
+    static std::array<std::uint32_t, 16 * 1024> tokens;
+    UINT bytes = 0;
+    const auto validSize = [](UINT size) { return size && size <= sizeof(tokens) && size % sizeof(tokens[0]) == 0; };
+    if (SUCCEEDED(shader->lpVtbl->GetFunction(shader, nullptr, &bytes)) && validSize(bytes) &&
+        SUCCEEDED(shader->lpVtbl->GetFunction(shader, tokens.data(), &bytes)) && validSize(bytes)) {
+        return shader_bytecode::Inspect(std::span(tokens).first(bytes / sizeof(tokens[0])));
+    }
+    return {};
+}
+
+shader_bytecode::Metadata GetPixelShaderMetadata(IDirect3DDevice9* device)
+{
+    IDirect3DPixelShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return {};
+
+    for (const auto& entry : shaderCache) {
+        if (entry.shader == shader) {
+            IDirect3DPixelShader9_Release(shader);
+            return entry.metadata;
+        }
+        if (!entry.shader) break;
+    }
+
+    const auto metadata = GetBytecode(shader);
+    auto& entry = shaderCache[nextShader++ % shaderCache.size()];
+    if (entry.shader) IDirect3DPixelShader9_Release(entry.shader);
+    entry = {shader, metadata};
+    return metadata;
+}
+
+bool ReadShaderConstant(IDirect3DDevice9* device, int slot, float (&value)[4])
+{
+    return slot >= 0 && SUCCEEDED(IDirect3DDevice9_GetPixelShaderConstantF(device, slot, value, 1));
+}
+
+void SampleShaderDepth(IDirect3DDevice9* device, const shader_bytecode::Metadata& metadata)
+{
+    const bool preferred = metadata.hash == shader_bytecode::SikkmodShadowBlur;
+    if (metadata.depthSampler < 0 || (depthSample.resource && !preferred)) return;
+
+    IDirect3DBaseTexture9* texture = nullptr;
+    if (FAILED(IDirect3DDevice9_GetTexture(device, metadata.depthSampler, &texture)) || !texture) return;
+    IDirect3DSurface9* surface = TextureSurface(texture);
+    IDirect3DBaseTexture9_Release(texture);
+    if (!surface) return;
+
+    D3DSURFACE_DESC desc{};
+    if (SUCCEEDED(IDirect3DSurface9_GetDesc(surface, &desc))) {
+        surface_dump::Release(depthSample.snapshot);
+        depthSample = {};
+        depthSample.resource = surface;
+        depthSample.shader = metadata;
+        depthSample.snapshot = surface_dump::Queue(device, surface, desc);
+        DWORD srgb = 0;
+        if (SUCCEEDED(IDirect3DDevice9_GetSamplerState(device, metadata.depthSampler, D3DSAMP_SRGBTEXTURE, &srgb))) {
+            depthSample.srgb = srgb != 0;
+        }
+        depthSample.hasScreenRes = ReadShaderConstant(device, metadata.screenRes, depthSample.screenRes);
+        depthSample.hasNearPlane = ReadShaderConstant(device, metadata.nearPlane, depthSample.nearPlane);
+        depthSample.hasFarPlane = ReadShaderConstant(device, metadata.farPlane, depthSample.farPlane);
+    }
+    IDirect3DSurface9_Release(surface);
+}
+
+void SampleGeometryTransforms(IDirect3DDevice9* device)
+{
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    D3DSURFACE_DESC desc{};
+    const HRESULT description = IDirect3DSurface9_GetDesc(target, &desc);
+    IDirect3DSurface9_Release(target);
+    if (FAILED(description) || desc.Width != backBufferWidth || desc.Height != backBufferHeight) return;
+
+    IDirect3DVertexShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &shader)) || !shader) return;
+    const auto metadata = GetBytecode(shader);
+    IDirect3DVertexShader9_Release(shader);
+    if (metadata.objectToClip < 0 || metadata.objectToWorld < 0) return;
+
+    auto& transforms = geometryTransforms;
+    transforms.shader = metadata;
+    transforms.recorded = SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device,
+        metadata.objectToClip, &transforms.objectToClip[0][0], 4)) &&
+        SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, metadata.objectToWorld, &transforms.objectToWorld[0][0], 3));
+}
+
+void ProbeDraw(IDirect3DDevice9* device)
+{
+    if (!BeginObservation(device)) return;
+    const bool needDepth = depthSample.shader.hash != shader_bytecode::SikkmodShadowBlur;
+    if (needDepth || !geometryTransforms.recorded) {
+        const auto metadata = GetPixelShaderMetadata(device);
+        if (needDepth) SampleShaderDepth(device, metadata);
+        if (!geometryTransforms.recorded && metadata.depthSampler >= 0 && metadata.hash != shader_bytecode::SikkmodShadowBlur) {
+            SampleGeometryTransforms(device);
+        }
+    }
+    ReleaseSRWLockExclusive(&captureLock);
+}
+
+HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
+{
+    ProbeDraw(device);
+    return original.DrawPrimitive(device, type, start, count);
+}
+
+HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base,
+    UINT minIndex, UINT vertices, UINT start, UINT count)
+{
+    ProbeDraw(device);
+    return original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
+}
+
+HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT count,
+    const void* vertices, UINT stride)
+{
+    ProbeDraw(device);
+    return original.DrawPrimitiveUP(device, type, count, vertices, stride);
+}
+
+HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT minIndex,
+    UINT vertices, UINT count, const void* indices, D3DFORMAT format, const void* data, UINT stride)
+{
+    ProbeDraw(device);
+    return original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
 }
 
 void StartCapture(IDirect3DDevice9* device, const char* source)
@@ -171,7 +354,13 @@ void StartCapture(IDirect3DDevice9* device, const char* source)
 
     IDirect3DSurface9* surface;
     if (SUCCEEDED(IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &surface))) {
-        RecordSurface(EventKind::BackBuffer, surface);
+        D3DSURFACE_DESC desc{};
+        if (SUCCEEDED(IDirect3DSurface9_GetDesc(surface, &desc))) {
+            captureBackBuffer = surface;
+            backBufferWidth = desc.Width;
+            backBufferHeight = desc.Height;
+            Record(EventKind::BackBuffer, surface, 0, desc);
+        }
         IDirect3DSurface9_Release(surface);
     }
     if (SUCCEEDED(IDirect3DDevice9_GetRenderTarget(device, 0, &surface))) {
@@ -184,9 +373,46 @@ void StartCapture(IDirect3DDevice9* device, const char* source)
     }
 }
 
-void FinishCapture(const char* boundary)
+void SaveSnapshot(surface_dump::Snapshot& snapshot, const char* role, const wchar_t* wideRole)
+{
+    if (!snapshot.queued) return;
+    wchar_t fileName[96];
+    wchar_t path[MAX_PATH];
+    const unsigned process = GetCurrentProcessId();
+    std::swprintf(fileName, 96, L"FEAR.RenderDiagnostics.capture-%u-%u-%ls.bmp", process, captureId, wideRole);
+    const HRESULT saved = SiblingPath(pluginModule, fileName, path) ? surface_dump::WriteBitmap(snapshot, path) : E_FAIL;
+    if (SUCCEEDED(saved)) {
+        Log("snapshot role=%s width=%u height=%u format=0x%08X file=FEAR.RenderDiagnostics.capture-%u-%u-%s.bmp",
+            role, snapshot.desc.Width, snapshot.desc.Height, unsigned(snapshot.desc.Format), process, captureId, role);
+    } else {
+        Log("snapshot role=%s width=%u height=%u format=0x%08X hresult=0x%08X",
+            role, snapshot.desc.Width, snapshot.desc.Height, unsigned(snapshot.desc.Format), unsigned(saved));
+    }
+    surface_dump::Release(snapshot);
+}
+
+template <size_t Registers>
+void LogTransform(const char* name, std::uint64_t shader, int firstRegister, const float (&values)[Registers][4])
+{
+    for (unsigned i = 0; i < Registers; ++i) {
+        Log("geometry-transform name=%s shader=0x%016llX register=%d value=%.9g,%.9g,%.9g,%.9g", name,
+            static_cast<unsigned long long>(shader), firstRegister + static_cast<int>(i),
+            values[i][0], values[i][1], values[i][2], values[i][3]);
+    }
+}
+
+void FinishCapture(IDirect3DDevice9* device, const char* boundary)
 {
     capturing.store(false, std::memory_order_relaxed);
+    surface_dump::Snapshot finalColor;
+    if (capturedDevice == device) {
+        IDirect3DSurface9* surface = nullptr;
+        if (SUCCEEDED(IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &surface))) {
+            D3DSURFACE_DESC desc{};
+            if (SUCCEEDED(IDirect3DSurface9_GetDesc(surface, &desc))) finalColor = surface_dump::Queue(device, surface, desc);
+            IDirect3DSurface9_Release(surface);
+        }
+    }
     capturedDevice = nullptr;
     Log("capture-begin id=%u boundary=%s", captureId, boundary);
     for (unsigned i = 0; i < eventCount; ++i) {
@@ -195,7 +421,44 @@ void FinishCapture(const char* boundary)
             i, EventName(event.kind), event.slot, const_cast<void*>(event.resource), event.desc.Width, event.desc.Height,
             unsigned(event.desc.Format), unsigned(event.desc.Usage), unsigned(event.desc.MultiSampleType));
     }
+
+    if (depthSample.resource) {
+        Log("depth-sample match=%s shader=0x%016llX slot=%d resource=%p srgb=%d",
+            depthSample.shader.hash == shader_bytecode::SikkmodShadowBlur ? "sikkmod-shadow-blur" : "ctab",
+            static_cast<unsigned long long>(depthSample.shader.hash), depthSample.shader.depthSampler,
+            const_cast<void*>(depthSample.resource), depthSample.srgb);
+        if (depthSample.hasScreenRes) {
+            Log("depth-constant name=screen-res slot=%d value=%.9g,%.9g,%.9g,%.9g", depthSample.shader.screenRes,
+                depthSample.screenRes[0], depthSample.screenRes[1], depthSample.screenRes[2], depthSample.screenRes[3]);
+        }
+        if (depthSample.hasNearPlane) {
+            Log("depth-constant name=near-plane slot=%d value=%.9g", depthSample.shader.nearPlane, depthSample.nearPlane[0]);
+        }
+        if (depthSample.hasFarPlane) {
+            Log("depth-constant name=far-plane slot=%d value=%.9g", depthSample.shader.farPlane, depthSample.farPlane[0]);
+        }
+    } else {
+        Log("depth-sample match=none shaders_examined=%u", nextShader);
+    }
+    if (geometryTransforms.recorded) {
+        const auto& shader = geometryTransforms.shader;
+        LogTransform("object-to-clip", shader.hash, shader.objectToClip, geometryTransforms.objectToClip);
+        LogTransform("object-to-world", shader.hash, shader.objectToWorld, geometryTransforms.objectToWorld);
+    }
+    SaveSnapshot(depthSample.snapshot, "depth", L"depth");
+    SaveSnapshot(sceneCopy, "scene-copy", L"scene-copy");
+    SaveSnapshot(finalColor, "final", L"final");
     Log("capture-end id=%u events=%u dropped=%u", captureId, eventCount, droppedEvents);
+
+    depthSample = {};
+    geometryTransforms = {};
+    captureBackBuffer = nullptr;
+    backBufferWidth = backBufferHeight = 0;
+    for (auto& entry : shaderCache) {
+        if (entry.shader) IDirect3DPixelShader9_Release(entry.shader);
+        entry = {};
+    }
+    nextShader = 0;
 }
 
 bool PollCaptureRequest()
@@ -228,7 +491,7 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     const bool keyDown = (GetAsyncKeyState(VK_F8) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
         (GetAsyncKeyState(VK_SHIFT) & 0x8000);
     if (capturedDevice) {
-        FinishCapture(capturedDevice == device ? (present ? "present" : "endscene") : "device-changed");
+        FinishCapture(device, capturedDevice == device ? (present ? "present" : "endscene") : "device-changed");
     }
     const bool keyPressed = keyDown && !keyWasDown;
     const bool fileRequested = PollCaptureRequest();
@@ -328,12 +591,12 @@ DWORD WINAPI Initialize(void* self)
     const wchar_t* separator = std::wcsrchr(path, L'\\');
     if (!separator || _wcsicmp(separator + 1, L"FEAR.exe") != 0) return 0;
 
-    const auto module = static_cast<HMODULE>(self);
-    if (!SiblingPath(module, CaptureRequestName, captureRequestPath) || !SiblingPath(module, LogName, path)) return 0;
+    pluginModule = static_cast<HMODULE>(self);
+    if (!SiblingPath(pluginModule, CaptureRequestName, captureRequestPath) || !SiblingPath(pluginModule, LogName, path)) return 0;
     logFile = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (logFile == INVALID_HANDLE_VALUE) return 0;
-    Log("status stage=loaded schema=1 hotkey=Ctrl+Shift+F8 request_file=FEAR.RenderDiagnostics.request");
+    Log("status stage=loaded schema=2 hotkey=Ctrl+Shift+F8 request_file=FEAR.RenderDiagnostics.request");
 
     if (!SiblingPath(nullptr, L"d3d9.dll", path)) return 0;
     HMODULE d3d9 = nullptr;
@@ -364,10 +627,15 @@ DWORD WINAPI Initialize(void* self)
     const bool depth = InstallHook(table->SetDepthStencilSurface, original.SetDepthStencilSurface, ObserveDepthStencil);
     const bool texture = InstallHook(table->SetTexture, original.SetTexture, ObserveTexture);
     const bool copy = InstallHook(table->StretchRect, original.StretchRect, ObserveCopy);
+    const bool draw = InstallHook(table->DrawPrimitive, original.DrawPrimitive, ObserveDrawPrimitive);
+    const bool indexed = InstallHook(table->DrawIndexedPrimitive, original.DrawIndexedPrimitive, ObserveDrawIndexedPrimitive);
+    const bool up = InstallHook(table->DrawPrimitiveUP, original.DrawPrimitiveUP, ObserveDrawPrimitiveUP);
+    const bool indexedUp = InstallHook(table->DrawIndexedPrimitiveUP, original.DrawIndexedPrimitiveUP, ObserveDrawIndexedPrimitiveUP);
     const bool end = InstallHook(table->EndScene, original.EndScene, ObserveEndScene);
     const bool present = InstallHook(table->Present, original.Present, ObservePresent);
     Log("status stage=hooks render_target=%d depth=%d texture=%d copy=%d present=%d endscene=%d",
         rt, depth, texture, copy, present, end);
+    Log("status stage=draw-hooks draw=%d indexed=%d up=%d indexed_up=%d", draw, indexed, up, indexedUp);
     ReleaseSRWLockExclusive(&captureLock);
     return 0;
 }

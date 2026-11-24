@@ -39,12 +39,24 @@ def read_log(path: Path) -> tuple[list[dict], list[dict]]:
                 if kind in ("status", "error"):
                     status.append(dict(values, type=kind, time=time.strip("[]")))
                 elif kind == "capture-begin":
-                    current = {"id": int(values["id"]), "boundary": values["boundary"], "events": []}
+                    current = {"id": int(values["id"]), "boundary": values["boundary"], "events": [],
+                               "depth_sample": None, "depth_constants": [], "geometry_transforms": [], "snapshots": []}
                 elif kind == "event" and current is not None:
                     for key in ("index", "slot", "width", "height", "multisample"):
                         values[key] = int(values[key])
                     values["format_name"] = decode_format(values["format"])
                     current["events"].append(values)
+                elif kind == "depth-sample" and current is not None:
+                    current["depth_sample"] = values
+                elif kind == "depth-constant" and current is not None:
+                    current["depth_constants"].append(values)
+                elif kind == "geometry-transform" and current is not None:
+                    current["geometry_transforms"].append(values)
+                elif kind == "snapshot" and current is not None:
+                    for key in ("width", "height"):
+                        values[key] = int(values[key])
+                    values["format_name"] = decode_format(values["format"])
+                    current["snapshots"].append(values)
                 elif kind == "capture-end" and current is not None:
                     if current["id"] == int(values["id"]) and len(current["events"]) == int(values["events"]):
                         current["dropped"] = int(values["dropped"])
@@ -82,6 +94,10 @@ def summarize_capture(capture: dict) -> dict:
         "boundary": capture["boundary"],
         "dropped": capture["dropped"],
         "event_counts": dict(Counter(event["kind"] for event in capture["events"])),
+        "depth_sample": capture["depth_sample"],
+        "depth_constants": capture["depth_constants"],
+        "geometry_transforms": capture["geometry_transforms"],
+        "snapshots": capture["snapshots"],
         "buffers": [dict(buffer, resource=resource, kinds=sorted(buffer["kinds"]))
                     for resource, buffer in buffers.items()],
     }
