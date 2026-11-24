@@ -6,9 +6,12 @@
 
 namespace shader_bytecode {
 
-// Sikkmod v3, Shaders/internal/ShadowBlur_BlurBuffer.fxo, Translucent/Blur.
 // Hash of the pixel shader tokens with compiler comments removed.
+// Sikkmod v3, Shaders/internal/ShadowBlur_BlurBuffer.fxo, Translucent/Blur.
 constexpr std::uint64_t SikkmodShadowBlur = 0x5a334d45dbd7f6be;
+// Sikkmod v3 depth-writing vertex shaders from rigid/solid/specular_{bump,alphatest_bump}.fxo.
+constexpr std::uint64_t SikkmodBumpDepth = 0xd727774dec97ffb7;
+constexpr std::uint64_t SikkmodAlphaTestDepth = 0xbdfa437f728c65e8;
 
 struct Metadata {
     std::uint64_t hash = 0;
@@ -18,6 +21,8 @@ struct Metadata {
     int farPlane = -1;
     int objectToClip = -1;
     int objectToWorld = -1;
+    bool depthEncodeRG = false;
+    bool depthEncodeBA = false;
 };
 
 template <typename Integral>
@@ -51,8 +56,10 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
         const auto registerSet = ReadValue<std::uint16_t>(entry + 4);
         const auto slot = ReadValue<std::uint16_t>(entry + 6);
         const auto registerCount = ReadValue<std::uint16_t>(entry + 8);
-        if (registerSet == 3 && slot < 16 && registerCount == 1 && !std::strcmp(name, "sDepthMapSampler")) {
-            result.depthSampler = slot;
+        if (registerSet == 3 && slot < 16 && registerCount == 1) {
+            if (!std::strcmp(name, "sDepthMapSampler")) result.depthSampler = slot;
+            if (!std::strcmp(name, "sDepth_EncodeMapRGSampler")) result.depthEncodeRG = true;
+            if (!std::strcmp(name, "sDepth_EncodeMapBASampler")) result.depthEncodeBA = true;
         } else if (registerSet == 2 && slot < 224 && registerCount == 1) {
             if (!std::strcmp(name, "vScene_ScreenRes")) result.screenRes = slot;
             if (!std::strcmp(name, "fScene_NearZ")) result.nearPlane = slot;

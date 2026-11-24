@@ -37,9 +37,11 @@ struct DepthSample {
     bool hasScreenRes = false;
     bool hasNearPlane = false;
     bool hasFarPlane = false;
+    bool hasClipDepthScale = false;
     float screenRes[4]{};
     float nearPlane[4]{};
     float farPlane[4]{};
+    float clipDepthScale[4]{};
 };
 
 struct CachedShader {
@@ -54,6 +56,11 @@ struct GeometryTransforms {
     float objectToWorld[3][4]{};
 };
 
+struct DepthEncoder {
+    std::uint64_t shader = 0;
+    float inverseScale = 0.0f;
+};
+
 HANDLE logFile = INVALID_HANDLE_VALUE;
 HMODULE pluginModule = nullptr;
 wchar_t captureRequestPath[MAX_PATH]{};
@@ -66,6 +73,7 @@ UINT backBufferWidth = 0;
 UINT backBufferHeight = 0;
 DepthSample depthSample;
 GeometryTransforms geometryTransforms;
+DepthEncoder depthEncoder;
 surface_dump::Snapshot sceneCopy;
 std::array<CachedShader, 256> shaderCache;
 unsigned nextShader = 0;
@@ -277,6 +285,8 @@ void SampleShaderDepth(IDirect3DDevice9* device, const shader_bytecode::Metadata
         depthSample.hasScreenRes = ReadShaderConstant(device, metadata.screenRes, depthSample.screenRes);
         depthSample.hasNearPlane = ReadShaderConstant(device, metadata.nearPlane, depthSample.nearPlane);
         depthSample.hasFarPlane = ReadShaderConstant(device, metadata.farPlane, depthSample.farPlane);
+        // This shader reconstructs clip-space Z as dot(RGB, (1, 1/256, 1/65536)) * c0.x.
+        if (preferred) depthSample.hasClipDepthScale = ReadShaderConstant(device, 0, depthSample.clipDepthScale);
     }
     IDirect3DSurface9_Release(surface);
 }
@@ -303,16 +313,32 @@ void SampleGeometryTransforms(IDirect3DDevice9* device)
         SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, metadata.objectToWorld, &transforms.objectToWorld[0][0], 3));
 }
 
+void SampleDepthEncoder(IDirect3DDevice9* device)
+{
+    IDirect3DVertexShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &shader)) || !shader) return;
+    const auto metadata = GetBytecode(shader);
+    IDirect3DVertexShader9_Release(shader);
+    if (metadata.hash != shader_bytecode::SikkmodBumpDepth && metadata.hash != shader_bytecode::SikkmodAlphaTestDepth) return;
+
+    // These two vertex shaders multiply clip.z by c4.x before addressing the depth encoding textures.
+    float value[4]{};
+    if (SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, 4, value, 1))) {
+        depthEncoder = {metadata.hash, value[0]};
+    }
+}
+
 void ProbeDraw(IDirect3DDevice9* device)
 {
     if (!BeginObservation(device)) return;
     const bool needDepth = depthSample.shader.hash != shader_bytecode::SikkmodShadowBlur;
-    if (needDepth || !geometryTransforms.recorded) {
+    if (needDepth || !geometryTransforms.recorded || !depthEncoder.shader) {
         const auto metadata = GetPixelShaderMetadata(device);
         if (needDepth) SampleShaderDepth(device, metadata);
         if (!geometryTransforms.recorded && metadata.depthSampler >= 0 && metadata.hash != shader_bytecode::SikkmodShadowBlur) {
             SampleGeometryTransforms(device);
         }
+        if (!depthEncoder.shader && metadata.depthEncodeRG && metadata.depthEncodeBA) SampleDepthEncoder(device);
     }
     ReleaseSRWLockExclusive(&captureLock);
 }
@@ -440,8 +466,15 @@ void FinishCapture(IDirect3DDevice9* device, const char* boundary)
         if (depthSample.hasFarPlane) {
             Log("depth-constant name=far-plane slot=%d value=%.9g", depthSample.shader.farPlane, depthSample.farPlane[0]);
         }
+        if (depthSample.hasClipDepthScale) {
+            Log("depth-constant name=clip-depth-scale slot=0 value=%.9g", depthSample.clipDepthScale[0]);
+        }
     } else {
         Log("depth-sample match=none shaders_examined=%u", nextShader);
+    }
+    if (depthEncoder.shader) {
+        Log("depth-constant name=clip-depth-inverse-scale slot=4 shader=0x%016llX value=%.9g",
+            static_cast<unsigned long long>(depthEncoder.shader), depthEncoder.inverseScale);
     }
     if (geometryTransforms.recorded) {
         const auto& shader = geometryTransforms.shader;
@@ -456,6 +489,7 @@ void FinishCapture(IDirect3DDevice9* device, const char* boundary)
 
     depthSample = {};
     geometryTransforms = {};
+    depthEncoder = {};
     captureBackBuffer = nullptr;
     backBufferWidth = backBufferHeight = 0;
     for (auto& entry : shaderCache) {

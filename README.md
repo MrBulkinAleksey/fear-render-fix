@@ -44,3 +44,16 @@ The MCP server uses local port `5052` by default. Pass `--live-port` if the Linu
 - `live_log` reads the render or DXVK log directly from the game.
 - `live_read_memory` reads 1–256 bytes at an RVA inside the readable `FEAR.exe` image.
 - `live_collect` saves the latest completed render log, BMPs and the DXVK log when available in a `live-<pid>-<capture>` folder beside the configured local log.
+
+## FSR reference inputs
+
+The Sikkmod v3 shadow blur shader reads packed RGB and multiplies the decoded value by `c0.x` to reconstruct clip-space Z. A confirmed shader match records this constant as `clip-depth-scale`. If a recognized depth encoder also draws, the log records its reciprocal from vertex constant `c4.x`.
+
+Use the collected logs and snapshots to inspect the two camera poses or export reference inputs. Use consecutive gameplay frames with the same resolution for motion-vector testing.
+
+```sh
+uv run --script fsr_inputs.py current/FEAR.RenderDiagnostics.log \
+    --previous previous/FEAR.RenderDiagnostics.log --output inputs.npz
+```
+
+Omit `--output` to inspect the camera even with older logs. The export includes RGB before the HUD, normalized Direct3D depth, current-to-previous camera motion in render pixels, and validity masks. Object animation, transparency, jitter, and the FSR dispatch belong to the in-game integration.
