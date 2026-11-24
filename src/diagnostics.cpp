@@ -7,10 +7,15 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
+#include <new>
 
+#include "fsr_live_input.hpp"
+#include "fsr_live_launch.hpp"
 #include "shader_bytecode.hpp"
 #include "surface_dump.hpp"
 
@@ -18,6 +23,7 @@ namespace {
 
 constexpr wchar_t LogName[] = L"FEAR.RenderDiagnostics.log";
 constexpr wchar_t CaptureRequestName[] = L"FEAR.RenderDiagnostics.request";
+constexpr wchar_t FsrReplayExecutable[] = L"fsr\\FEAR.FsrReplay.exe";
 constexpr unsigned MaxEvents = 512;
 
 enum class EventKind { BackBuffer, RenderTarget, DepthStencil, Texture, CopySource, CopyDestination };
@@ -61,6 +67,14 @@ struct DepthEncoder {
     float inverseScale = 0.0f;
 };
 
+struct ReplayCapture {
+    bool requested = false;
+    unsigned frames = 0;
+    HANDLE mapping = nullptr;
+    fsr_live::Input* input = nullptr;
+    LARGE_INTEGER firstFrame{};
+};
+
 HANDLE logFile = INVALID_HANDLE_VALUE;
 HMODULE pluginModule = nullptr;
 wchar_t captureRequestPath[MAX_PATH]{};
@@ -85,7 +99,9 @@ unsigned endSceneCount = 0;
 ULONGLONG nextRequestCheck = 0;
 bool presentObserved = false;
 bool keyWasDown = false;
+bool replayKeyWasDown = false;
 bool requestSeen = false;
+ReplayCapture replayCapture;
 
 using live_server::SiblingPath;
 
@@ -370,15 +386,12 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
     return original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
 }
 
-void StartCapture(IDirect3DDevice9* device, const char* source)
+void BeginFrame(IDirect3DDevice9* device)
 {
     eventCount = 0;
     droppedEvents = 0;
-    ++captureId;
     capturedDevice = device;
-    live_server::captureState.store(live_server::CaptureState::Capturing, std::memory_order_release);
     capturing.store(true, std::memory_order_relaxed);
-    Log("status stage=capture-start id=%u source=%s", captureId, source);
 
     IDirect3DSurface9* surface;
     if (SUCCEEDED(IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &surface))) {
@@ -399,6 +412,32 @@ void StartCapture(IDirect3DDevice9* device, const char* source)
         RecordSurface(EventKind::DepthStencil, surface);
         IDirect3DSurface9_Release(surface);
     }
+}
+
+void StartCapture(IDirect3DDevice9* device, const char* source)
+{
+    ++captureId;
+    Log("status stage=capture-start id=%u source=%s", captureId, source);
+    BeginFrame(device);
+}
+
+void ReleaseFrame(bool clearShaderCache = true)
+{
+    capturing.store(false, std::memory_order_relaxed);
+    capturedDevice = nullptr;
+    surface_dump::Release(depthSample.snapshot);
+    surface_dump::Release(sceneCopy);
+    depthSample = {};
+    geometryTransforms = {};
+    depthEncoder = {};
+    captureBackBuffer = nullptr;
+    backBufferWidth = backBufferHeight = 0;
+    if (!clearShaderCache) return;
+    for (auto& entry : shaderCache) {
+        if (entry.shader) IDirect3DPixelShader9_Release(entry.shader);
+        entry = {};
+    }
+    nextShader = 0;
 }
 
 bool SaveSnapshot(surface_dump::Snapshot& snapshot, const live_server::Artifact& artifact)
@@ -487,17 +526,142 @@ void FinishCapture(IDirect3DDevice9* device, const char* boundary)
     if (SaveSnapshot(finalColor, live_server::Final)) artifacts |= live_server::Final.bit;
     Log("capture-end id=%u events=%u dropped=%u", captureId, eventCount, droppedEvents);
 
-    depthSample = {};
-    geometryTransforms = {};
-    depthEncoder = {};
-    captureBackBuffer = nullptr;
-    backBufferWidth = backBufferHeight = 0;
-    for (auto& entry : shaderCache) {
-        if (entry.shader) IDirect3DPixelShader9_Release(entry.shader);
-        entry = {};
-    }
-    nextShader = 0;
+    ReleaseFrame();
     live_server::PublishCapture(captureId, artifacts);
+}
+
+struct ReplayJob {
+    unsigned id;
+    unsigned width;
+    unsigned height;
+    HANDLE mapping;
+    wchar_t executable[MAX_PATH];
+    wchar_t output[MAX_PATH];
+};
+
+DWORD WINAPI RunReplay(void* state)
+{
+    auto* job = static_cast<ReplayJob*>(state);
+    const fsr_live::Handle mapping(job->mapping);
+    DWORD error = 0, exitCode = 0;
+    const auto* failure = fsr_live::RunHelper(job->executable, job->output, mapping.Get(), logFile, error, exitCode);
+    if (!failure && GetFileAttributesW(job->output) == INVALID_FILE_ATTRIBUTES) failure = "output-missing";
+    Log("capture-begin id=%u boundary=fsr-live", job->id);
+    if (failure) {
+        Log("error stage=fsr-live id=%u reason=%s win32=%lu exit=%lu", job->id, failure,
+            static_cast<unsigned long>(error), static_cast<unsigned long>(exitCode));
+        DeleteFileW(job->output);
+    } else {
+        Log("snapshot role=upscaled width=%u height=%u format=0x00000016 file=FEAR.RenderDiagnostics.capture-%u-%u-upscaled.bmp",
+            job->width, job->height, unsigned(GetCurrentProcessId()), job->id);
+        Log("status stage=fsr-live-ready id=%u width=%u height=%u", job->id, job->width, job->height);
+    }
+    Log("capture-end id=%u events=0 dropped=0", job->id);
+    const unsigned id = job->id;
+    delete job;
+    live_server::PublishCapture(id, failure ? 0 : live_server::Upscaled.bit);
+    return 0;
+}
+
+void FailReplay(const char* reason, HRESULT result = S_OK)
+{
+    Log("capture-begin id=%u boundary=fsr-live", captureId);
+    Log("error stage=fsr-live id=%u frames=%u reason=%s hresult=0x%08X", captureId, replayCapture.frames,
+        reason, unsigned(result));
+    Log("capture-end id=%u events=0 dropped=0", captureId);
+    ReleaseFrame();
+    if (replayCapture.input) UnmapViewOfFile(replayCapture.input);
+    if (replayCapture.mapping) CloseHandle(replayCapture.mapping);
+    replayCapture = {};
+    live_server::PublishCapture(captureId, 0);
+}
+
+void StartReplay(IDirect3DDevice9* device, const char* source)
+{
+    ++captureId;
+    wchar_t helper[MAX_PATH];
+    if (!SiblingPath(pluginModule, FsrReplayExecutable, helper) || GetFileAttributesW(helper) == INVALID_FILE_ATTRIBUTES) {
+        FailReplay("helper-missing");
+        return;
+    }
+    replayCapture.requested = true;
+    Log("status stage=fsr-live-start id=%u source=%s", captureId, source);
+    BeginFrame(device);
+}
+
+void FinishReplayFrame(IDirect3DDevice9* device)
+{
+    if (device != capturedDevice) return FailReplay("device-changed");
+    if (!sceneCopy.queued || FAILED(sceneCopy.result)) return FailReplay("scene-copy", sceneCopy.result);
+    if (depthSample.shader.hash != shader_bytecode::SikkmodShadowBlur || depthSample.srgb != 0 ||
+        !depthSample.hasClipDepthScale || !std::isfinite(depthSample.clipDepthScale[0]) || depthSample.clipDepthScale[0] <= 0 ||
+        FAILED(depthSample.snapshot.result)) return FailReplay("packed-depth", depthSample.snapshot.result);
+    if (!geometryTransforms.recorded) return FailReplay("camera-constants");
+
+    const UINT width = sceneCopy.desc.Width;
+    const UINT height = sceneCopy.desc.Height;
+    if (!fsr_live::ValidSize(width, height) || depthSample.snapshot.desc.Width != width || depthSample.snapshot.desc.Height != height ||
+        (replayCapture.input && (replayCapture.input->width != width || replayCapture.input->height != height))) {
+        return FailReplay("input-size");
+    }
+    LARGE_INTEGER tick{};
+    QueryPerformanceCounter(&tick);
+    if (!replayCapture.input) {
+        fsr_live::Input header{};
+        header.magic = fsr_live::Magic;
+        header.width = width;
+        header.height = height;
+        header.frameTime = 1000.0f / 60;
+        const auto size = static_cast<DWORD>(fsr_live::MappingBytes(header));
+        replayCapture.mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, nullptr);
+        if (!replayCapture.mapping) return FailReplay("create-mapping", HRESULT_FROM_WIN32(GetLastError()));
+        auto* view = MapViewOfFile(replayCapture.mapping, FILE_MAP_WRITE, 0, 0, size);
+        if (!view) return FailReplay("map-input", HRESULT_FROM_WIN32(GetLastError()));
+        replayCapture.input = new (view) fsr_live::Input(header);
+        replayCapture.firstFrame = tick;
+    }
+    auto* input = replayCapture.input;
+    auto& camera = input->camera[replayCapture.frames];
+    std::memcpy(camera.objectToClip, geometryTransforms.objectToClip, sizeof(camera.objectToClip));
+    std::memcpy(camera.objectToWorld, geometryTransforms.objectToWorld, sizeof(camera.objectToWorld));
+    camera.clipDepthScale = depthSample.clipDepthScale[0];
+    auto* pixels = reinterpret_cast<std::byte*>(input) + sizeof(*input) + fsr_live::FrameOffset(*input, replayCapture.frames);
+    HRESULT result = surface_dump::CopyPixels(sceneCopy, pixels);
+    if (SUCCEEDED(result)) result = surface_dump::CopyPixels(depthSample.snapshot, pixels + fsr_live::ImageBytes(*input));
+    if (FAILED(result)) return FailReplay("copy-input", result);
+    ++replayCapture.frames;
+    Log("status stage=fsr-live-frame id=%u frame=%u width=%u height=%u", captureId, replayCapture.frames,
+        unsigned(width), unsigned(height));
+    if (replayCapture.frames < fsr_live::FrameCount) {
+        ReleaseFrame(false);
+        BeginFrame(device);
+        return;
+    }
+
+    LARGE_INTEGER frequency{};
+    if (QueryPerformanceFrequency(&frequency)) {
+        const auto ms = double(tick.QuadPart - replayCapture.firstFrame.QuadPart) * 1000 / double(frequency.QuadPart);
+        if (ms > 0 && ms <= 250) input->frameTime = static_cast<float>(ms);
+    }
+    auto* job = new (std::nothrow) ReplayJob{captureId, fsr_live::QualityExtent(width), fsr_live::QualityExtent(height),
+        replayCapture.mapping, {}, {}};
+    if (!job) return FailReplay("allocate-helper-job");
+    if (!SiblingPath(pluginModule, FsrReplayExecutable, job->executable) ||
+        !live_server::SnapshotPath(pluginModule, captureId, live_server::Upscaled, job->output)) {
+        delete job;
+        return FailReplay("helper-path");
+    }
+    UnmapViewOfFile(input);
+    replayCapture.input = nullptr;
+    ReleaseFrame();
+    Log("status stage=fsr-live-dispatch id=%u", captureId);
+    const fsr_live::Handle worker(CreateThread(nullptr, 0, RunReplay, job, 0, nullptr));
+    if (!worker) {
+        const DWORD error = GetLastError();
+        delete job;
+        return FailReplay("launch-worker", HRESULT_FROM_WIN32(error));
+    }
+    replayCapture = {};
 }
 
 bool PollCaptureRequest()
@@ -528,30 +692,47 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     if (!present && endSceneCount == 30) Log("status stage=endscene-fallback");
     live_server::lastFrame.store(GetTickCount(), std::memory_order_relaxed);
 
-    const bool keyDown = (GetAsyncKeyState(VK_F8) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
-        (GetAsyncKeyState(VK_SHIFT) & 0x8000);
+    const bool modifiers = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000);
+    const bool keyDown = modifiers && (GetAsyncKeyState(VK_F8) & 0x8000);
+    const bool replayKeyDown = modifiers && (GetAsyncKeyState(VK_F9) & 0x8000);
+    const bool keyPressed = keyDown && !keyWasDown;
+    const bool replayKeyPressed = replayKeyDown && !replayKeyWasDown;
+    keyWasDown = keyDown;
+    replayKeyWasDown = replayKeyDown;
     if (capturedDevice) {
+        if (replayCapture.requested) {
+            FinishReplayFrame(device);
+            ReleaseSRWLockExclusive(&captureLock);
+            return;
+        }
         FinishCapture(device, capturedDevice == device ? (present ? "present" : "endscene") : "device-changed");
     }
-    const bool keyPressed = keyDown && !keyWasDown;
+    using live_server::CaptureState;
+    auto state = live_server::captureState.load(std::memory_order_acquire);
     const bool fileRequested = PollCaptureRequest();
-    if (live_server::captureState.load(std::memory_order_acquire) == live_server::CaptureState::Queued) {
-        StartCapture(device, "live");
-    } else if (keyPressed || fileRequested) {
+    if (state == CaptureState::Queued || state == CaptureState::QueuedReplay) {
+        live_server::captureState.store(CaptureState::Capturing, std::memory_order_release);
+        if (state == CaptureState::QueuedReplay) StartReplay(device, "live");
+        else StartCapture(device, "live");
+    } else if (state == CaptureState::Idle && (keyPressed || replayKeyPressed || fileRequested)) {
         DWORD foregroundProcess = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &foregroundProcess);
-        if (foregroundProcess == GetCurrentProcessId()) {
-            if (fileRequested && DeleteFileW(captureRequestPath)) {
+        if (foregroundProcess == GetCurrentProcessId() &&
+            live_server::captureState.compare_exchange_strong(state, CaptureState::Capturing)) {
+            if (replayKeyPressed) {
+                StartReplay(device, "hotkey");
+            } else if (fileRequested && DeleteFileW(captureRequestPath)) {
                 requestSeen = false;
                 StartCapture(device, "file");
             } else if (keyPressed) {
                 StartCapture(device, "hotkey");
+            } else {
+                live_server::captureState.store(CaptureState::Idle, std::memory_order_release);
             }
-        } else if (keyPressed) {
+        } else if (foregroundProcess != GetCurrentProcessId() && (keyPressed || replayKeyPressed)) {
             Log("status stage=hotkey-ignored reason=game-not-foreground");
         }
     }
-    keyWasDown = keyDown;
     ReleaseSRWLockExclusive(&captureLock);
 }
 
@@ -628,7 +809,7 @@ DWORD WINAPI Initialize(void* self)
     logFile = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (logFile == INVALID_HANDLE_VALUE) return 0;
-    Log("status stage=loaded schema=2 hotkey=Ctrl+Shift+F8 request_file=FEAR.RenderDiagnostics.request");
+    Log("status stage=loaded schema=2 hotkey=Ctrl+Shift+F8 fsr_hotkey=Ctrl+Shift+F9 request_file=FEAR.RenderDiagnostics.request");
 
     if (!SiblingPath(nullptr, L"d3d9.dll", path)) return 0;
     HMODULE d3d9 = nullptr;

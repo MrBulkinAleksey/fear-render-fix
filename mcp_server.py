@@ -16,7 +16,8 @@ from mcp.types import ToolAnnotations
 
 LIVE_LOG_BYTES = 1024 * 1024
 LIVE_BMP_BYTES = 4096 * 4096 * 4 + 54
-LIVE_ARTIFACTS = ((1, "depth"), (2, "scene-copy"), (4, "final"))
+LIVE_ARTIFACTS = ((1, "depth"), (2, "scene-copy"), (4, "final"), (8, "upscaled"))
+LIVE_SNAPSHOT_MASK = sum(bit for bit, _ in LIVE_ARTIFACTS)
 
 
 def decode_format(value: str) -> str:
@@ -131,7 +132,7 @@ def live_exchange(port: int, command: str, limit: int) -> bytes:
         raise ToolError(f"F.E.A.R. live bridge unreachable at 127.0.0.1:{port}: {error}") from error
 
 
-def live_state(port: int, command: Literal["status", "capture"] = "status") -> dict:
+def live_state(port: int, command: Literal["status", "capture", "fsr-replay"] = "status") -> dict:
     try:
         state = json.loads(live_exchange(port, command, 512))
         if not isinstance(state, dict):
@@ -139,7 +140,7 @@ def live_state(port: int, command: Literal["status", "capture"] = "status") -> d
         for key in ("process_id", "capture_id", "snapshots", "image_size"):
             if type(state[key]) is not int or state[key] < 0:
                 raise ValueError(f"invalid {key}")
-        if state["capture_state"] not in ("idle", "queued", "capturing") or state["snapshots"] > 7:
+        if state["capture_state"] not in ("idle", "queued", "capturing") or state["snapshots"] & ~LIVE_SNAPSHOT_MASK:
             raise ValueError("invalid capture state")
     except (KeyError, ValueError) as error:
         raise ToolError(f"Invalid F.E.A.R. live status: {error}") from error
@@ -183,6 +184,11 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
     def live_request_capture() -> dict[str, Any]:
         """Queue one render capture in the running game and return immediately. Use live_status to check completion."""
         return live_state(live_port, "capture")
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
+    def live_request_fsr_replay() -> dict[str, Any]:
+        """Capture two consecutive gameplay frames and run FSR 3.1 on them. Check completion with live_status and download the result with live_collect."""
+        return live_state(live_port, "fsr-replay")
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False), structured_output=True)
     def live_log(source: Literal["render", "dxvk"] = "render", lines: int = 80) -> dict[str, Any]:

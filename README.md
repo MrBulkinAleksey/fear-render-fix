@@ -41,6 +41,7 @@ The MCP server uses local port `5052` by default. Pass `--live-port` if the Linu
 
 - `live_status` reports the last render boundary, capture state and the loaded `FEAR.exe` base and size.
 - `live_request_capture` queues a capture for the next render boundary.
+- `live_request_fsr_replay` queues a two-frame FSR replay from the running game.
 - `live_log` reads the render or DXVK log directly from the game.
 - `live_read_memory` reads 1–256 bytes at an RVA inside the readable `FEAR.exe` image.
 - `live_collect` saves the latest completed render log, BMPs and the DXVK log when available in a `live-<pid>-<capture>` folder beside the configured local log.
@@ -67,3 +68,12 @@ Use `--replay capture.ffsr` in place of `--output inputs.npz` to prepare an inpu
 ```
 
 The replay pins an advertised FSR 3.1 provider, resets history for the first frame, accumulates the second, then saves it at the 1.5× Quality resolution. A replay uses the exact captured scene and depth, camera-only motion, zero jitter and nominal 60 FPS timing. Its purpose is to check the Direct3D 12 resource and AMD dispatch path before an in-game implementation. The DLLs and license come from the pinned AMD FSR SDK v2.4.0 release.
+
+### Replay directly from a running game
+
+1. Install `FEAR.RenderDiagnostics.zip` from the same workflow run. Extract `FEAR.FsrReplay.zip` to `plugins/fsr/` beside the ASI. The helper and both AMD DLLs should be together in `plugins/fsr/`.
+2. Run the original campaign with DXVK and Sikkmod v3 soft shadows enabled. Use `SSAAScale = 1.0` so the depth and scene snapshots use the same size.
+3. During gameplay press `Ctrl+Shift+F9` or call `live_request_fsr_replay` through MCP. The plugin copies two consecutive pre-HUD scene and packed depth snapshots into shared memory. The helper decodes depth, derives camera motion, and runs FSR in a separate process.
+4. Look for `fsr-live-ready` and the `*-upscaled.bmp` snapshot in the render log. With MCP, use `live_status` and then `live_collect` to retrieve it. Error status and the helper output are recorded in the same log.
+
+The replay reads back two gameplay frames and saves a separate BMP preview. The helper logs input preparation and D3D12 submission times, including transfers and the wait for completion.

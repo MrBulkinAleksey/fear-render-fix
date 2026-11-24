@@ -145,6 +145,8 @@ def camera_motion(depth: np.ndarray, valid: np.ndarray, current: Camera, previou
 
 def load_capture(log: Path, capture_id: int | None = None) -> dict:
     _, captures = read_log(log)
+    if capture_id is None:
+        captures = [capture for capture in captures if capture["boundary"] != "fsr-live"]
     capture = select_capture(captures, capture_id)
     if capture is None:
         raise ValueError(f"No completed capture in {log}")

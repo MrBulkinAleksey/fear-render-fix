@@ -13,7 +13,7 @@
 
 namespace live_server {
 
-enum class CaptureState { Idle, Queued, Capturing };
+enum class CaptureState { Idle, Queued, QueuedReplay, Capturing };
 
 struct Artifact {
     std::string_view name;
@@ -24,6 +24,7 @@ struct Artifact {
 constexpr Artifact Depth{"depth", L"depth", 1};
 constexpr Artifact SceneCopy{"scene-copy", L"scene-copy", 2};
 constexpr Artifact Final{"final", L"final", 4};
+constexpr Artifact Upscaled{"upscaled", L"upscaled", 8};
 constexpr DWORD MaxLogBytes = 1024 * 1024;
 constexpr DWORD MaxSnapshotBytes = 4096u * 4096 * 4 + 54;
 constexpr unsigned MaxReadBytes = 256;
@@ -161,7 +162,7 @@ inline void ReadSnapshot(SOCKET client, std::string_view arguments)
     }
 
     const auto role = arguments.substr(split + 1);
-    for (const auto& artifact : {Depth, SceneCopy, Final}) {
+    for (const auto& artifact : {Depth, SceneCopy, Final, Upscaled}) {
         wchar_t path[MAX_PATH];
         if (role == artifact.name && (capture & artifact.bit) && SnapshotPath(pluginModule, id, artifact, path)) {
             SendFile(client, path, MaxSnapshotBytes, false);
@@ -176,7 +177,7 @@ inline void SendStatus(SOCKET client, bool accepted)
     const auto state = captureState.load(std::memory_order_acquire);
     const auto capture = latestCapture.load(std::memory_order_acquire);
     const auto tick = lastFrame.load(std::memory_order_relaxed);
-    const char* phase = state == CaptureState::Queued ? "queued" : state == CaptureState::Capturing ? "capturing" : "idle";
+    const char* phase = state == CaptureState::Capturing ? "capturing" : state == CaptureState::Idle ? "idle" : "queued";
     char json[384];
     const int bytes = std::snprintf(json, sizeof(json),
         "{\"process_id\":%u,\"capture_state\":\"%s\",\"capture_id\":%u,\"snapshots\":%u,"
@@ -201,9 +202,10 @@ inline void Serve(SOCKET client)
         const std::string_view command(buffer, i);
         if (command == "status") {
             SendStatus(client, false);
-        } else if (command == "capture") {
+        } else if (command == "capture" || command == "fsr-replay") {
             auto expected = CaptureState::Idle;
-            SendStatus(client, captureState.compare_exchange_strong(expected, CaptureState::Queued));
+            const auto requested = command == "capture" ? CaptureState::Queued : CaptureState::QueuedReplay;
+            SendStatus(client, captureState.compare_exchange_strong(expected, requested));
         } else if (command == "log render") {
             SendFile(client, renderLog, MaxLogBytes, true);
         } else if (command == "log dxvk") {

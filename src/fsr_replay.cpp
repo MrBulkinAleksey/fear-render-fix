@@ -8,16 +8,23 @@
 #include <dx12/ffx_api_dx12.h>
 #include <ffx_upscale.h>
 
+#include <array>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "fsr_camera.hpp"
 
 namespace {
 
@@ -49,21 +56,25 @@ void CheckFfx(ffxReturnCode_t result, const char* operation)
     if (result != FFX_API_RETURN_OK) throw std::runtime_error(std::string(operation) + " failed (" + std::to_string(result) + ")");
 }
 
-InputHeader ReadHeader(std::ifstream& file, const std::filesystem::path& path)
+void ValidateHeader(const InputHeader& header)
 {
-    InputHeader header{};
-    if (!file.read(reinterpret_cast<char*>(&header), sizeof(header)) || std::string_view(header.signature, 8) != "FEARFSR1") {
-        throw std::runtime_error("Expected a FEARFSR1 capture file");
-    }
-    constexpr std::uint32_t MaxExtent = 4096;
     if (!header.width || !header.height || header.outputWidth < header.width || header.outputHeight < header.height ||
-        header.outputWidth > MaxExtent || header.outputHeight > MaxExtent ||
+        header.outputWidth > fsr_live::MaxOutputExtent || header.outputHeight > fsr_live::MaxOutputExtent ||
         !std::isfinite(header.cameraNear) || header.cameraNear <= 0 || !std::isfinite(header.cameraFar) ||
         (header.cameraFar != 0 && header.cameraFar <= header.cameraNear) ||
         !std::isfinite(header.verticalFov) || header.verticalFov <= 0 || header.verticalFov >= 3.14f ||
         !std::isfinite(header.frameTime) || header.frameTime <= 0 || header.frameTime > 250) {
         throw std::runtime_error("Invalid size or camera settings in the capture");
     }
+}
+
+InputHeader ReadHeader(std::ifstream& file, const std::filesystem::path& path)
+{
+    InputHeader header{};
+    if (!file.read(reinterpret_cast<char*>(&header), sizeof(header)) || std::string_view(header.signature, 8) != "FEARFSR1") {
+        throw std::runtime_error("Expected a FEARFSR1 capture file");
+    }
+    ValidateHeader(header);
     const std::uint64_t bytes = sizeof(header) + 2ull * header.width * header.height * 16;
     if (std::filesystem::file_size(path) != bytes) throw std::runtime_error("Capture payload does not match its dimensions");
     return header;
@@ -178,20 +189,34 @@ struct Texture {
         list->CopyTextureRegion(upload ? &texture : &linear, 0, 0, 0, upload ? &linear : &texture, nullptr);
     }
 
-    void Upload(ID3D12GraphicsCommandList* list, std::ifstream& file)
+    template<typename FillRow>
+    void UploadRows(ID3D12GraphicsCommandList* list, FillRow fill)
     {
         D3D12_RANGE noRead{0, 0};
         void* mapped = nullptr;
         Check(buffer->Map(0, &noRead, &mapped), "Map upload texture");
         auto* bytes = static_cast<char*>(mapped) + footprint.Offset;
-        for (UINT row = 0; row < rows && file; ++row) {
-            file.read(bytes + std::size_t(row) * footprint.Footprint.RowPitch, static_cast<std::streamsize>(rowBytes));
+        for (UINT row = 0; row < rows; ++row) {
+            fill(row, bytes + std::size_t(row) * footprint.Footprint.RowPitch);
         }
         buffer->Unmap(0, nullptr);
-        if (!file) throw std::runtime_error("Unexpected end of texture data");
         Transition(list, D3D12_RESOURCE_STATE_COPY_DEST);
         Copy(list, true);
         Transition(list, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+
+    void Upload(ID3D12GraphicsCommandList* list, std::ifstream& file)
+    {
+        UploadRows(list, [&](UINT, char* destination) { file.read(destination, static_cast<std::streamsize>(rowBytes)); });
+        if (!file) throw std::runtime_error("Unexpected end of texture data");
+    }
+
+    void Upload(ID3D12GraphicsCommandList* list, std::span<const std::byte> source)
+    {
+        if (source.size() != rows * rowBytes) throw std::runtime_error("Decoded input has the wrong size");
+        UploadRows(list, [&](UINT row, char* destination) {
+            std::memcpy(destination, source.data() + row * rowBytes, rowBytes);
+        });
     }
 
     void SaveBitmap(const std::filesystem::path& path, std::uint32_t width, std::uint32_t height)
@@ -336,6 +361,120 @@ struct Upscaler {
     }
 };
 
+template<typename UploadFrame>
+void Replay(const InputHeader& capture, const std::filesystem::path& outputPath, UploadFrame upload)
+{
+    using Clock = std::chrono::steady_clock;
+    Device gpu;
+    Texture color(gpu, capture.width, capture.height, DXGI_FORMAT_R8G8B8A8_UNORM, false);
+    Texture depth(gpu, capture.width, capture.height, DXGI_FORMAT_R32_FLOAT, false);
+    Texture motion(gpu, capture.width, capture.height, DXGI_FORMAT_R32G32_FLOAT, false);
+    Texture output(gpu, capture.outputWidth, capture.outputHeight, DXGI_FORMAT_R8G8B8A8_UNORM, true);
+
+    Upscaler fsr;
+    fsr.Initialize(gpu.api.Get(), capture);
+    for (unsigned frame = 0; frame < 2; ++frame) {
+        if (frame != 0) gpu.Reset();
+        auto* command = gpu.list.Get();
+        const auto start = Clock::now();
+        upload(frame, command, color, depth, motion);
+        const auto uploaded = Clock::now();
+        output.Transition(command, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        fsr.Dispatch(command, capture, color, depth, motion, output, frame == 0);
+        output.Transition(command, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        if (frame == 1) output.Copy(command, false);
+        gpu.Submit();
+        using Milliseconds = std::chrono::duration<double, std::milli>;
+        std::printf("FSR frame %u: prepare %.2f ms, dispatch and wait %.2f ms\n", frame + 1,
+            Milliseconds(uploaded - start).count(), Milliseconds(Clock::now() - uploaded).count());
+    }
+    output.SaveBitmap(outputPath, capture.outputWidth, capture.outputHeight);
+    std::printf("Replayed two frames: %ux%u to %ux%u\n", capture.width, capture.height, capture.outputWidth, capture.outputHeight);
+}
+
+struct MappingView {
+    const std::byte* bytes;
+
+    explicit MappingView(HANDLE mapping, SIZE_T size)
+        : bytes(static_cast<const std::byte*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size)))
+    {
+        if (!bytes) throw std::runtime_error("Cannot read the live input mapping");
+    }
+    ~MappingView() { UnmapViewOfFile(bytes); }
+    MappingView(const MappingView&) = delete;
+    MappingView& operator=(const MappingView&) = delete;
+};
+
+void CheckLiveDecoder()
+{
+    struct {
+        fsr_live::Input header;
+        std::array<std::byte, 2 * 2 * 4 * 2 * fsr_live::FrameCount> pixels;
+    } pair{};
+    auto& header = pair.header;
+    header.width = header.height = 2;
+    for (unsigned i = 0; i < fsr_live::FrameCount; ++i) {
+        auto& c = header.camera[i];
+        for (unsigned row = 0; row < 3; ++row) c.objectToWorld[row][row] = 1;
+        c.objectToClip[0][0] = c.objectToClip[1][1] = 2;
+        c.objectToClip[0][3] = i == 0 ? 0 : -2;
+        c.objectToClip[2][2] = c.objectToClip[3][2] = 1;
+        c.objectToClip[2][3] = -1;
+        c.clipDepthScale = 255;
+        auto* color = pair.pixels.data() + fsr_live::FrameOffset(header, i);
+        color[0] = std::byte{10};
+        color[1] = std::byte{20};
+        color[2] = std::byte{30};
+        color[fsr_live::ImageBytes(header) + 2] = std::byte{1};
+    }
+    const auto previous = fsr_live::RecoverCamera(header.camera[0]);
+    const auto current = fsr_live::RecoverCamera(header.camera[1]);
+    fsr_live::DecodedFrame frame(header.width, header.height);
+    frame.Decode(header, pair.pixels.data(), 1, current, &previous);
+    if (!fsr_live::SameProjection(current, previous) || current.nearPlane != 1 || current.farPlane != 0 ||
+        frame.color[0] != 0xff0a141eu || frame.depth[0] != 0.5f || frame.depth[1] != 1.0f ||
+        std::abs(frame.motion[0][0] - 1) > 1e-6f || std::abs(frame.motion[0][1]) > 1e-6f) {
+        throw std::runtime_error("Live input decoder check failed");
+    }
+    std::puts("Live input decoder verified");
+}
+
+void ReplayLive(const wchar_t* mappingArgument, const std::filesystem::path& outputPath)
+{
+    wchar_t* end = nullptr;
+    errno = 0;
+    const auto handleNumber = std::wcstoull(mappingArgument, &end, 10);
+    if (errno || end == mappingArgument || *end || !handleNumber || handleNumber > UINT32_MAX) {
+        throw std::runtime_error("Expected an inherited mapping handle from the 32-bit plugin");
+    }
+    const auto mapping = reinterpret_cast<HANDLE>(static_cast<std::intptr_t>(static_cast<std::int32_t>(handleNumber)));
+    fsr_live::Input input{};
+    {
+        const MappingView header(mapping, sizeof(input));
+        std::memcpy(&input, header.bytes, sizeof(input));
+    }
+    if (input.magic != fsr_live::Magic || !fsr_live::ValidSize(input.width, input.height)) {
+        throw std::runtime_error("Invalid live input header");
+    }
+    const MappingView view(mapping, fsr_live::MappingBytes(input));
+    CloseHandle(mapping);
+    const auto* pixels = view.bytes + sizeof(input);
+    const auto previous = fsr_live::RecoverCamera(input.camera[0]);
+    const auto current = fsr_live::RecoverCamera(input.camera[1]);
+    if (!fsr_live::SameProjection(current, previous)) throw std::runtime_error("Live camera projection changed between frames");
+    const InputHeader capture{{}, input.width, input.height, fsr_live::QualityExtent(input.width), fsr_live::QualityExtent(input.height),
+        static_cast<float>(current.nearPlane), static_cast<float>(current.farPlane),
+        static_cast<float>(current.verticalFov), input.frameTime};
+    ValidateHeader(capture);
+    fsr_live::DecodedFrame decoded(input.width, input.height);
+    Replay(capture, outputPath, [&](unsigned frame, ID3D12GraphicsCommandList* command, Texture& color, Texture& depth, Texture& motion) {
+        decoded.Decode(input, pixels, frame, frame == 0 ? previous : current, frame == 0 ? nullptr : &previous);
+        color.Upload(command, std::as_bytes(std::span(decoded.color)));
+        depth.Upload(command, std::as_bytes(std::span(decoded.depth)));
+        motion.Upload(command, std::as_bytes(std::span(decoded.motion)));
+    });
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv)
@@ -345,38 +484,28 @@ int wmain(int argc, wchar_t** argv)
             Upscaler fsr;
             fsr.Load();
             std::puts("FidelityFX API exports verified");
+            CheckLiveDecoder();
             return 0;
         }
-        if (argc != 3) {
+        const bool liveReplay = argc == 4 && std::wstring_view(argv[1]) == L"--live-input";
+        if (argc != 3 && !liveReplay) {
             std::fprintf(stderr, "Usage: FEAR.FsrReplay.exe <capture.ffsr> <output.bmp>\n");
             return 2;
         }
-        const std::filesystem::path input = argv[1];
-        const std::filesystem::path outputPath = argv[2];
+        const std::filesystem::path outputPath = argv[argc - 1];
         if (outputPath.extension() != L".bmp") throw std::runtime_error("Use a .bmp output path");
+        if (liveReplay) {
+            ReplayLive(argv[2], outputPath);
+            return 0;
+        }
+        const std::filesystem::path input = argv[1];
         std::ifstream file(input, std::ios::binary);
         const auto capture = ReadHeader(file, input);
-        Device gpu;
-        Texture color(gpu, capture.width, capture.height, DXGI_FORMAT_R8G8B8A8_UNORM, false);
-        Texture depth(gpu, capture.width, capture.height, DXGI_FORMAT_R32_FLOAT, false);
-        Texture motion(gpu, capture.width, capture.height, DXGI_FORMAT_R32G32_FLOAT, false);
-        Texture output(gpu, capture.outputWidth, capture.outputHeight, DXGI_FORMAT_R8G8B8A8_UNORM, true);
-
-        Upscaler fsr;
-        fsr.Initialize(gpu.api.Get(), capture);
-        for (unsigned frame = 0; frame < 2; ++frame) {
-            if (frame != 0) gpu.Reset();
-            color.Upload(gpu.list.Get(), file);
-            depth.Upload(gpu.list.Get(), file);
-            motion.Upload(gpu.list.Get(), file);
-            output.Transition(gpu.list.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            fsr.Dispatch(gpu.list.Get(), capture, color, depth, motion, output, frame == 0);
-            output.Transition(gpu.list.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
-            if (frame == 1) output.Copy(gpu.list.Get(), false);
-            gpu.Submit();
-        }
-        output.SaveBitmap(outputPath, capture.outputWidth, capture.outputHeight);
-        std::printf("Replayed two frames: %ux%u to %ux%u\n", capture.width, capture.height, capture.outputWidth, capture.outputHeight);
+        Replay(capture, outputPath, [&](unsigned, ID3D12GraphicsCommandList* command, Texture& color, Texture& depth, Texture& motion) {
+            color.Upload(command, file);
+            depth.Upload(command, file);
+            motion.Upload(command, file);
+        });
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

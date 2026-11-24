@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstddef>
+#include <cstring>
+
 namespace surface_dump {
 
 struct Snapshot {
@@ -39,6 +42,24 @@ inline bool Write(HANDLE file, const void* bytes, DWORD length)
 {
     DWORD written = 0;
     return WriteFile(file, bytes, length, &written, nullptr) && written == length;
+}
+
+inline HRESULT CopyPixels(const Snapshot& snapshot, std::byte* output)
+{
+    if (FAILED(snapshot.result)) return snapshot.result;
+    D3DLOCKED_RECT pixels{};
+    const HRESULT result = IDirect3DSurface9_LockRect(snapshot.staging, &pixels, nullptr, D3DLOCK_READONLY);
+    if (FAILED(result)) return result;
+    const UINT rowBytes = snapshot.desc.Width * 4;
+    const bool valid = pixels.pBits && pixels.Pitch >= 0 && static_cast<UINT>(pixels.Pitch) >= rowBytes;
+    if (valid) {
+        const auto* source = static_cast<const std::byte*>(pixels.pBits);
+        for (UINT y = 0; y < snapshot.desc.Height; ++y) {
+            std::memcpy(output + size_t(y) * rowBytes, source + size_t(y) * pixels.Pitch, rowBytes);
+        }
+    }
+    IDirect3DSurface9_UnlockRect(snapshot.staging);
+    return valid ? S_OK : E_FAIL;
 }
 
 inline HRESULT WriteBitmap(Snapshot& snapshot, const wchar_t* path)
