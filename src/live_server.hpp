@@ -1,0 +1,276 @@
+#pragma once
+
+#include <winsock2.h>
+#include <windows.h>
+
+#include <atomic>
+#include <charconv>
+#include <cstdint>
+#include <cstdio>
+#include <cwchar>
+#include <initializer_list>
+#include <string_view>
+
+namespace live_server {
+
+enum class CaptureState { Idle, Queued, Capturing };
+
+struct Artifact {
+    std::string_view name;
+    const wchar_t* fileSuffix;
+    unsigned bit;
+};
+
+constexpr Artifact Depth{"depth", L"depth", 1};
+constexpr Artifact SceneCopy{"scene-copy", L"scene-copy", 2};
+constexpr Artifact Final{"final", L"final", 4};
+constexpr DWORD MaxLogBytes = 1024 * 1024;
+constexpr DWORD MaxSnapshotBytes = 4096u * 4096 * 4 + 54;
+constexpr unsigned MaxReadBytes = 256;
+
+inline std::atomic<CaptureState> captureState = CaptureState::Idle;
+inline std::atomic<std::uint64_t> latestCapture = 0;
+inline std::atomic<DWORD> lastFrame = 0;
+inline HMODULE pluginModule = nullptr;
+inline const unsigned char* imageBase = nullptr;
+inline unsigned imageSize = 0;
+inline wchar_t renderLog[MAX_PATH]{};
+inline wchar_t dxvkLog[MAX_PATH]{};
+
+inline bool SiblingPath(HMODULE module, const wchar_t* name, wchar_t (&path)[MAX_PATH])
+{
+    const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+    if (!length || length >= MAX_PATH) return false;
+    wchar_t* separator = std::wcsrchr(path, L'\\');
+    if (!separator || size_t(separator - path + 1) + std::wcslen(name) >= MAX_PATH) return false;
+    std::wcscpy(separator + 1, name);
+    return true;
+}
+
+inline bool SnapshotPath(HMODULE module, unsigned id, const Artifact& artifact, wchar_t (&path)[MAX_PATH])
+{
+    wchar_t fileName[96];
+    const int length = std::swprintf(fileName, 96, L"FEAR.RenderDiagnostics.capture-%u-%u-%ls.bmp",
+        unsigned(GetCurrentProcessId()), id, artifact.fileSuffix);
+    return length > 0 && length < 96 && SiblingPath(module, fileName, path);
+}
+
+inline void PublishCapture(unsigned id, unsigned artifacts)
+{
+    latestCapture.store((std::uint64_t(id) << 32) | artifacts, std::memory_order_release);
+    captureState.store(CaptureState::Idle, std::memory_order_release);
+}
+
+inline bool Send(SOCKET client, const void* bytes, DWORD size)
+{
+    const auto* buffer = static_cast<const char*>(bytes);
+    while (size > 0) {
+        const int sent = send(client, buffer, static_cast<int>(size), 0);
+        if (sent <= 0) return false;
+        size -= static_cast<DWORD>(sent);
+        buffer += sent;
+    }
+    return true;
+}
+
+inline void Error(SOCKET client, std::string_view message)
+{
+    if (Send(client, "ERR ", 4) && Send(client, message.data(), static_cast<DWORD>(message.size()))) {
+        Send(client, "\n", 1);
+    }
+}
+
+inline bool SendHeader(SOCKET client, DWORD bytes)
+{
+    char header[32];
+    const int length = std::snprintf(header, sizeof(header), "OK %lu\n", static_cast<unsigned long>(bytes));
+    return length > 0 && length < int(sizeof(header)) && Send(client, header, static_cast<DWORD>(length));
+}
+
+inline void SendFile(SOCKET client, const wchar_t* path, DWORD limit, bool tail)
+{
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        Error(client, "file unavailable");
+        return;
+    }
+
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || (!tail && size.QuadPart > limit)) {
+        Error(client, "unexpected file size");
+        CloseHandle(file);
+        return;
+    }
+
+    LARGE_INTEGER offset{};
+    if (size.QuadPart > limit) offset.QuadPart = size.QuadPart - limit;
+    DWORD remaining = static_cast<DWORD>(size.QuadPart - offset.QuadPart);
+    if (!SetFilePointerEx(file, offset, nullptr, FILE_BEGIN)) {
+        Error(client, "could not seek in file");
+    } else if (SendHeader(client, remaining)) {
+        char buffer[32 * 1024];
+        while (remaining) {
+            DWORD read = 0;
+            const DWORD count = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+            if (!ReadFile(file, buffer, count, &read, nullptr) || !read || !Send(client, buffer, read)) break;
+            remaining -= read;
+        }
+    }
+    CloseHandle(file);
+}
+
+inline bool ParseUnsigned(std::string_view value, unsigned& result, int radix = 10)
+{
+    if (value.empty()) return false;
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, result, radix);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+inline void ReadMemory(SOCKET client, std::string_view arguments)
+{
+    const auto split = arguments.find(' ');
+    unsigned rva = 0;
+    unsigned size = 0;
+    if (split == std::string_view::npos || !ParseUnsigned(arguments.substr(0, split), rva, 16) ||
+        !ParseUnsigned(arguments.substr(split + 1), size) || !size || size > MaxReadBytes ||
+        rva >= imageSize || size > imageSize - rva) {
+        Error(client, "expected a readable FEAR.exe RVA and 1-256 bytes");
+        return;
+    }
+
+    unsigned char bytes[MaxReadBytes];
+    SIZE_T read = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), imageBase + rva, bytes, size, &read) || read != size) {
+        Error(client, "memory range unreadable");
+    } else if (SendHeader(client, size)) {
+        Send(client, bytes, size);
+    }
+}
+
+inline void ReadSnapshot(SOCKET client, std::string_view arguments)
+{
+    const auto split = arguments.find(' ');
+    unsigned id = 0;
+    const auto capture = latestCapture.load(std::memory_order_acquire);
+    if (split == std::string_view::npos || !ParseUnsigned(arguments.substr(0, split), id) ||
+        !id || id != (capture >> 32)) {
+        Error(client, "snapshot is unavailable for that capture");
+        return;
+    }
+
+    const auto role = arguments.substr(split + 1);
+    for (const auto& artifact : {Depth, SceneCopy, Final}) {
+        wchar_t path[MAX_PATH];
+        if (role == artifact.name && (capture & artifact.bit) && SnapshotPath(pluginModule, id, artifact, path)) {
+            SendFile(client, path, MaxSnapshotBytes, false);
+            return;
+        }
+    }
+    Error(client, "snapshot unavailable");
+}
+
+inline void SendStatus(SOCKET client, bool accepted)
+{
+    const auto state = captureState.load(std::memory_order_acquire);
+    const auto capture = latestCapture.load(std::memory_order_acquire);
+    const auto tick = lastFrame.load(std::memory_order_relaxed);
+    const char* phase = state == CaptureState::Queued ? "queued" : state == CaptureState::Capturing ? "capturing" : "idle";
+    char json[384];
+    const int bytes = std::snprintf(json, sizeof(json),
+        "{\"process_id\":%u,\"capture_state\":\"%s\",\"capture_id\":%u,\"snapshots\":%u,"
+        "\"accepted\":%s,\"last_frame_ms\":%lld,\"image_base\":\"0x%08X\",\"image_size\":%u}",
+        unsigned(GetCurrentProcessId()), phase, unsigned(capture >> 32), unsigned(capture), accepted ? "true" : "false",
+        tick ? static_cast<long long>(GetTickCount() - tick) : -1ll,
+        static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(imageBase)), imageSize);
+    if (bytes > 0 && bytes < int(sizeof(json)) && SendHeader(client, static_cast<DWORD>(bytes))) {
+        Send(client, json, static_cast<DWORD>(bytes));
+    }
+}
+
+inline void Serve(SOCKET client)
+{
+    DWORD timeout = 2500;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    char buffer[128];
+    for (size_t i = 0; i < sizeof(buffer); ++i) {
+        if (recv(client, buffer + i, 1, 0) != 1) return;
+        if (buffer[i] != '\n') continue;
+        const std::string_view command(buffer, i);
+        if (command == "status") {
+            SendStatus(client, false);
+        } else if (command == "capture") {
+            auto expected = CaptureState::Idle;
+            SendStatus(client, captureState.compare_exchange_strong(expected, CaptureState::Queued));
+        } else if (command == "log render") {
+            SendFile(client, renderLog, MaxLogBytes, true);
+        } else if (command == "log dxvk") {
+            SendFile(client, dxvkLog, MaxLogBytes, true);
+        } else if (command.starts_with("snapshot ")) {
+            ReadSnapshot(client, command.substr(9));
+        } else if (command.starts_with("memory ")) {
+            ReadMemory(client, command.substr(7));
+        } else {
+            Error(client, "unknown command");
+        }
+        return;
+    }
+    Error(client, "request too long");
+}
+
+inline DWORD WINAPI AcceptClients(void* state)
+{
+    const auto listener = reinterpret_cast<SOCKET>(state);
+    for (;;) {
+        const SOCKET client = accept(listener, nullptr, nullptr);
+        if (client == INVALID_SOCKET) break;
+        Serve(client);
+        closesocket(client);
+    }
+    closesocket(listener);
+    WSACleanup();
+    return 0;
+}
+
+inline bool Start(HMODULE module, unsigned port)
+{
+    pluginModule = module;
+    if (!SiblingPath(module, L"FEAR.RenderDiagnostics.log", renderLog) ||
+        !SiblingPath(nullptr, L"FEAR_d3d9.log", dxvkLog)) return false;
+
+    imageBase = reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr));
+    if (imageBase) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(imageBase);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 &&
+            dos->e_lfanew <= 0x1000 - static_cast<LONG>(sizeof(IMAGE_NT_HEADERS))) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(imageBase + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) imageSize = nt->OptionalHeader.SizeOfImage;
+        }
+    }
+
+    WSADATA data{};
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
+    const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener != INVALID_SOCKET) {
+        const BOOL exclusive = TRUE;
+        setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+        sockaddr_in local{};
+        local.sin_family = AF_INET;
+        local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        local.sin_port = htons(static_cast<u_short>(port));
+        if (bind(listener, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) == 0 && listen(listener, 2) == 0) {
+            HANDLE worker = CreateThread(nullptr, 0, AcceptClients, reinterpret_cast<void*>(listener), 0, nullptr);
+            if (worker) {
+                CloseHandle(worker);
+                return true;
+            }
+        }
+        closesocket(listener);
+    }
+    WSACleanup();
+    return false;
+}
+
+} // namespace live_server

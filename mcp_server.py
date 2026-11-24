@@ -4,13 +4,19 @@
 # ///
 
 import argparse
+import json
+import socket
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
+
+LIVE_LOG_BYTES = 1024 * 1024
+LIVE_BMP_BYTES = 4096 * 4096 * 4 + 54
+LIVE_ARTIFACTS = ((1, "depth"), (2, "scene-copy"), (4, "final"))
 
 
 def decode_format(value: str) -> str:
@@ -103,7 +109,44 @@ def summarize_capture(capture: dict) -> dict:
     }
 
 
-def create_server(log_path: Path) -> FastMCP:
+def live_exchange(port: int, command: str, limit: int) -> bytes:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+            connection.settimeout(15)
+            connection.sendall((command + "\n").encode("ascii"))
+            with connection.makefile("rb") as stream:
+                header = stream.readline(129)
+                if header.startswith(b"ERR ") and header.endswith(b"\n"):
+                    raise ToolError(header[4:-1].decode("ascii", errors="replace"))
+                if not header.startswith(b"OK ") or not header.endswith(b"\n") or not header[3:-1].isdigit():
+                    raise ToolError("Invalid reply from the F.E.A.R. live bridge")
+                size = int(header[3:-1])
+                if size > limit:
+                    raise ToolError("F.E.A.R. returned more data than requested")
+                data = stream.read(size)
+                if len(data) != size:
+                    raise ToolError("Incomplete reply from the F.E.A.R. live bridge")
+                return data
+    except OSError as error:
+        raise ToolError(f"F.E.A.R. live bridge unreachable at 127.0.0.1:{port}: {error}") from error
+
+
+def live_state(port: int, command: Literal["status", "capture"] = "status") -> dict:
+    try:
+        state = json.loads(live_exchange(port, command, 512))
+        if not isinstance(state, dict):
+            raise ValueError("expected an object")
+        for key in ("process_id", "capture_id", "snapshots", "image_size"):
+            if type(state[key]) is not int or state[key] < 0:
+                raise ValueError(f"invalid {key}")
+        if state["capture_state"] not in ("idle", "queued", "capturing") or state["snapshots"] > 7:
+            raise ValueError("invalid capture state")
+    except (KeyError, ValueError) as error:
+        raise ToolError(f"Invalid F.E.A.R. live status: {error}") from error
+    return state
+
+
+def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
     server = FastMCP("fear-render-diagnostics")
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False), structured_output=True)
@@ -131,11 +174,81 @@ def create_server(log_path: Path) -> FastMCP:
         return {"id": capture["id"], "events": events[offset:next_offset],
                 "next_offset": next_offset if next_offset < len(events) else None}
 
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False), structured_output=True)
+    def live_status() -> dict[str, Any]:
+        """Read game process, frame heartbeat, capture state and FEAR.exe image bounds through the SSH tunnel."""
+        return live_state(live_port)
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
+    def live_request_capture() -> dict[str, Any]:
+        """Queue one render capture in the running game and return immediately. Use live_status to check completion."""
+        return live_state(live_port, "capture")
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False), structured_output=True)
+    def live_log(source: Literal["render", "dxvk"] = "render", lines: int = 80) -> dict[str, Any]:
+        """Read the last lines of the current render diagnostics or DXVK log from the game machine."""
+        if not 1 <= lines <= 300:
+            raise ToolError("Use 1 to 300 lines")
+        payload = live_exchange(live_port, f"log {source}", LIVE_LOG_BYTES)
+        return {"source": source, "lines": payload.decode("utf-8", errors="replace").splitlines()[-lines:]}
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False), structured_output=True)
+    def live_read_memory(rva: str, size: int = 32) -> dict[str, Any]:
+        """Read up to 256 bytes at a hex RVA within the loaded FEAR.exe image and return them as hex."""
+        try:
+            address = int(rva, 16)
+        except ValueError as error:
+            raise ToolError("Use a hexadecimal FEAR.exe RVA, for example 0x1000") from error
+        if not 0 <= address <= 0xFFFFFFFF or not 1 <= size <= 256:
+            raise ToolError("Use a 32-bit RVA and a size between 1 and 256")
+        data = live_exchange(live_port, f"memory {address:x} {size}", size)
+        if len(data) != size:
+            raise ToolError("Unexpected memory read length")
+        return {"module": "FEAR.exe", "rva": f"0x{address:X}", "size": size, "hex": data.hex()}
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
+    def live_collect() -> dict[str, Any]:
+        """Download the latest completed capture, BMPs and DXVK log into a session folder beside the configured local log."""
+        state = live_state(live_port)
+        process_id = state["process_id"]
+        capture_id = state["capture_id"]
+        if not capture_id:
+            raise ToolError("The game has not completed a capture yet")
+
+        directory = log_path.parent / f"live-{process_id}-{capture_id}"
+        dxvk_error = None
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            render_path = directory / "FEAR.RenderDiagnostics.log"
+            render_path.write_bytes(live_exchange(live_port, "log render", LIVE_LOG_BYTES))
+            _, captures = read_log(render_path)
+            capture = select_capture(captures, capture_id)
+            saved = [str(render_path)]
+            for bit, role in LIVE_ARTIFACTS:
+                if state["snapshots"] & bit:
+                    path = directory / f"FEAR.RenderDiagnostics.capture-{process_id}-{capture_id}-{role}.bmp"
+                    path.write_bytes(live_exchange(live_port, f"snapshot {capture_id} {role}", LIVE_BMP_BYTES))
+                    saved.append(str(path))
+            try:
+                dxvk = live_exchange(live_port, "log dxvk", LIVE_LOG_BYTES)
+            except ToolError as error:
+                dxvk_error = str(error)
+            else:
+                path = directory / "FEAR_d3d9.log"
+                path.write_bytes(dxvk)
+                saved.append(str(path))
+        except OSError as error:
+            raise ToolError(f"Could not save the F.E.A.R. capture in {directory}: {error}") from error
+        return {"files": saved, "capture": summarize_capture(capture), "dxvk_error": dxvk_error}
+
     return server
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Read F.E.A.R. render captures over MCP stdio")
+    parser = argparse.ArgumentParser(description="Diagnose the live F.E.A.R. renderer and read captures over MCP stdio")
     parser.add_argument("--log", type=Path, default=Path(__file__).with_name("log") / "FEAR.RenderDiagnostics.log")
+    parser.add_argument("--live-port", type=int, default=5052, help="Local SSH reverse-forward port")
     args = parser.parse_args()
-    create_server(args.log.resolve()).run(transport="stdio")
+    if not 1 <= args.live_port <= 65535:
+        parser.error("--live-port must be between 1 and 65535")
+    create_server(args.log.resolve(), args.live_port).run(transport="stdio")

@@ -28,3 +28,19 @@ Use `uv` as the executable and `run /absolute/path/to/fear-render-fix/mcp_server
 
 - `capture_summary` reports startup status, capture IDs, buffer types, the depth match and any snapshots.
 - `capture_events` returns frame events in order. Use the returned `next_offset` for the next page.
+
+### Live game connection
+
+The package enables a TCP listener on `127.0.0.1:5052` inside F.E.A.R. Set `[Live] Port = 0` in `plugins/FEAR.RenderDiagnostics.ini` to disable it. From the Windows machine running the game, open a reverse SSH tunnel to the machine running MCP. Substitute your SSH account and host.
+
+```powershell
+ssh -NT -o ExitOnForwardFailure=yes -R 127.0.0.1:5052:127.0.0.1:5052 alexey@YOUR_SERVER
+```
+
+The MCP server uses local port `5052` by default. Pass `--live-port` if the Linux end of the tunnel has a different port. Check `status stage=live-server` in the game log for the listener result.
+
+- `live_status` reports the last render boundary, capture state and the loaded `FEAR.exe` base and size.
+- `live_request_capture` queues a capture for the next render boundary.
+- `live_log` reads the render or DXVK log directly from the game.
+- `live_read_memory` reads 1–256 bytes at an RVA inside the readable `FEAR.exe` image.
+- `live_collect` saves the latest completed render log, BMPs and the DXVK log when available in a `live-<pid>-<capture>` folder beside the configured local log.

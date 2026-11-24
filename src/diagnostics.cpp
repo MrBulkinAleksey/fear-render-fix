@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define CINTERFACE
 #define COBJMACROS
+#include "live_server.hpp"
 #include <windows.h>
 #include <d3d9.h>
 
@@ -78,7 +79,7 @@ bool presentObserved = false;
 bool keyWasDown = false;
 bool requestSeen = false;
 
-bool SiblingPath(HMODULE module, const wchar_t* name, wchar_t (&path)[MAX_PATH]);
+using live_server::SiblingPath;
 
 void Log(const char* format, ...)
 {
@@ -349,6 +350,7 @@ void StartCapture(IDirect3DDevice9* device, const char* source)
     droppedEvents = 0;
     ++captureId;
     capturedDevice = device;
+    live_server::captureState.store(live_server::CaptureState::Capturing, std::memory_order_release);
     capturing.store(true, std::memory_order_relaxed);
     Log("status stage=capture-start id=%u source=%s", captureId, source);
 
@@ -373,14 +375,14 @@ void StartCapture(IDirect3DDevice9* device, const char* source)
     }
 }
 
-void SaveSnapshot(surface_dump::Snapshot& snapshot, const char* role, const wchar_t* wideRole)
+bool SaveSnapshot(surface_dump::Snapshot& snapshot, const live_server::Artifact& artifact)
 {
-    if (!snapshot.queued) return;
-    wchar_t fileName[96];
+    if (!snapshot.queued) return false;
     wchar_t path[MAX_PATH];
     const unsigned process = GetCurrentProcessId();
-    std::swprintf(fileName, 96, L"FEAR.RenderDiagnostics.capture-%u-%u-%ls.bmp", process, captureId, wideRole);
-    const HRESULT saved = SiblingPath(pluginModule, fileName, path) ? surface_dump::WriteBitmap(snapshot, path) : E_FAIL;
+    const auto* role = artifact.name.data();
+    const HRESULT saved = live_server::SnapshotPath(pluginModule, captureId, artifact, path)
+        ? surface_dump::WriteBitmap(snapshot, path) : E_FAIL;
     if (SUCCEEDED(saved)) {
         Log("snapshot role=%s width=%u height=%u format=0x%08X file=FEAR.RenderDiagnostics.capture-%u-%u-%s.bmp",
             role, snapshot.desc.Width, snapshot.desc.Height, unsigned(snapshot.desc.Format), process, captureId, role);
@@ -389,6 +391,7 @@ void SaveSnapshot(surface_dump::Snapshot& snapshot, const char* role, const wcha
             role, snapshot.desc.Width, snapshot.desc.Height, unsigned(snapshot.desc.Format), unsigned(saved));
     }
     surface_dump::Release(snapshot);
+    return SUCCEEDED(saved);
 }
 
 template <size_t Registers>
@@ -445,9 +448,10 @@ void FinishCapture(IDirect3DDevice9* device, const char* boundary)
         LogTransform("object-to-clip", shader.hash, shader.objectToClip, geometryTransforms.objectToClip);
         LogTransform("object-to-world", shader.hash, shader.objectToWorld, geometryTransforms.objectToWorld);
     }
-    SaveSnapshot(depthSample.snapshot, "depth", L"depth");
-    SaveSnapshot(sceneCopy, "scene-copy", L"scene-copy");
-    SaveSnapshot(finalColor, "final", L"final");
+    unsigned artifacts = 0;
+    if (SaveSnapshot(depthSample.snapshot, live_server::Depth)) artifacts |= live_server::Depth.bit;
+    if (SaveSnapshot(sceneCopy, live_server::SceneCopy)) artifacts |= live_server::SceneCopy.bit;
+    if (SaveSnapshot(finalColor, live_server::Final)) artifacts |= live_server::Final.bit;
     Log("capture-end id=%u events=%u dropped=%u", captureId, eventCount, droppedEvents);
 
     depthSample = {};
@@ -459,6 +463,7 @@ void FinishCapture(IDirect3DDevice9* device, const char* boundary)
         entry = {};
     }
     nextShader = 0;
+    live_server::PublishCapture(captureId, artifacts);
 }
 
 bool PollCaptureRequest()
@@ -487,6 +492,7 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
         return;
     }
     if (!present && endSceneCount == 30) Log("status stage=endscene-fallback");
+    live_server::lastFrame.store(GetTickCount(), std::memory_order_relaxed);
 
     const bool keyDown = (GetAsyncKeyState(VK_F8) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
         (GetAsyncKeyState(VK_SHIFT) & 0x8000);
@@ -495,7 +501,9 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     }
     const bool keyPressed = keyDown && !keyWasDown;
     const bool fileRequested = PollCaptureRequest();
-    if (keyPressed || fileRequested) {
+    if (live_server::captureState.load(std::memory_order_acquire) == live_server::CaptureState::Queued) {
+        StartCapture(device, "live");
+    } else if (keyPressed || fileRequested) {
         DWORD foregroundProcess = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &foregroundProcess);
         if (foregroundProcess == GetCurrentProcessId()) {
@@ -573,16 +581,6 @@ IDirect3DDevice9Vtbl* GetDeviceTable(HMODULE d3d9)
     return table;
 }
 
-bool SiblingPath(HMODULE module, const wchar_t* name, wchar_t (&path)[MAX_PATH])
-{
-    const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
-    if (!length || length >= MAX_PATH) return false;
-    wchar_t* separator = std::wcsrchr(path, L'\\');
-    if (!separator || size_t(separator - path + 1) + std::wcslen(name) >= MAX_PATH) return false;
-    std::wcscpy(separator + 1, name);
-    return true;
-}
-
 DWORD WINAPI Initialize(void* self)
 {
     wchar_t path[MAX_PATH];
@@ -637,6 +635,14 @@ DWORD WINAPI Initialize(void* self)
         rt, depth, texture, copy, present, end);
     Log("status stage=draw-hooks draw=%d indexed=%d up=%d indexed_up=%d", draw, indexed, up, indexedUp);
     ReleaseSRWLockExclusive(&captureLock);
+
+    if (SiblingPath(pluginModule, L"FEAR.RenderDiagnostics.ini", path)) {
+        const unsigned port = GetPrivateProfileIntW(L"Live", L"Port", 0, path);
+        if (port > 0 && port <= 65535) {
+            const bool listening = live_server::Start(pluginModule, port);
+            Log("%s stage=live-server port=%u listening=%d", listening ? "status" : "error", port, listening);
+        }
+    }
     return 0;
 }
 
