@@ -109,7 +109,7 @@ def create_server(log_path: Path) -> FastMCP:
         _, captures = read_log(log_path)
         capture = select_capture(captures, capture_id)
         if capture is None:
-            raise ToolError("No completed capture found. Press Ctrl+Shift+F8 in F.E.A.R.")
+            raise ToolError("No completed capture found. Press Ctrl+Shift+F8 in F.E.A.R. or run Capture-Next-Frame.cmd and return to the game.")
         events = capture["events"]
         next_offset = offset + limit
         return {"id": capture["id"], "events": events[offset:next_offset],

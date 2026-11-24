@@ -6,10 +6,11 @@ The first build records Direct3D 9 resource metadata. The target is the original
 
 1. Install EchoPatch and put the x86 DXVK `d3d9.dll` beside `FEAR.exe`.
 2. Close F.E.A.R. and extract the release ZIP beside `FEAR.exe`. The plugin goes into `plugins/FEAR.RenderDiagnostics.asi`.
-3. Start the campaign. Press `Ctrl+Shift+F8` during gameplay to capture one frame. Wait for the frame to complete and retrieve `plugins/FEAR.RenderDiagnostics.log`.
-4. The log starts fresh on each launch. Retain a separate copy when comparing two runs. To uninstall, remove `plugins/FEAR.RenderDiagnostics.asi` after exiting the game.
+3. Start the campaign and press `Ctrl+Shift+F8` during gameplay. You can also switch to the desktop, run `Capture-Next-Frame.cmd` from the game directory and return to the game. The script queues one capture. The plugin takes it once F.E.A.R. is in the foreground.
+4. Retrieve `plugins/FEAR.RenderDiagnostics.log` after the capture completes.
+5. The log starts fresh on each launch. Retain a separate copy when comparing two runs. To uninstall, remove `plugins/FEAR.RenderDiagnostics.asi` and `Capture-Next-Frame.cmd` after exiting the game.
 
-Look for `status stage=hooks`, followed by `status stage=present` or `status stage=endscene-fallback`. `capture-end` indicates a completed capture. Samples of render-target textures use the level-zero surface identity so they can be compared with render-target bindings in the same capture. A sampled color surface can be an RGB-packed depth buffer. Confirm its meaning from the active shader and validate its contents before wiring it to FSR.
+Look for `status stage=hooks`, followed by `status stage=present` or `status stage=endscene-fallback`. `status stage=capture-start` identifies the trigger, and `capture-end` indicates a completed capture. Samples of render-target textures use the level-zero surface identity so they can be compared with render-target bindings in the same capture. A sampled color surface can be an RGB-packed depth buffer. Confirm its meaning from the active shader and validate its contents before wiring it to FSR.
 
 ## Build and package
 

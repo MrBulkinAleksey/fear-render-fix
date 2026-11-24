@@ -12,6 +12,7 @@
 namespace {
 
 constexpr wchar_t LogName[] = L"FEAR.RenderDiagnostics.log";
+constexpr wchar_t CaptureRequestName[] = L"FEAR.RenderDiagnostics.request";
 constexpr unsigned MaxEvents = 512;
 
 enum class EventKind { BackBuffer, RenderTarget, DepthStencil, Texture, CopySource, CopyDestination };
@@ -24,6 +25,7 @@ struct Event {
 };
 
 HANDLE logFile = INVALID_HANDLE_VALUE;
+wchar_t captureRequestPath[MAX_PATH]{};
 IDirect3DDevice9Vtbl original;
 SRWLOCK captureLock = SRWLOCK_INIT;
 std::atomic<bool> capturing = false;
@@ -33,8 +35,10 @@ unsigned captureId = 0;
 unsigned eventCount = 0;
 unsigned droppedEvents = 0;
 unsigned endSceneCount = 0;
+ULONGLONG nextRequestCheck = 0;
 bool presentObserved = false;
 bool keyWasDown = false;
+bool requestSeen = false;
 
 void Log(const char* format, ...)
 {
@@ -156,13 +160,14 @@ HRESULT WINAPI ObserveCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, 
     return result;
 }
 
-void StartCapture(IDirect3DDevice9* device)
+void StartCapture(IDirect3DDevice9* device, const char* source)
 {
     eventCount = 0;
     droppedEvents = 0;
     ++captureId;
     capturedDevice = device;
     capturing.store(true, std::memory_order_relaxed);
+    Log("status stage=capture-start id=%u source=%s", captureId, source);
 
     IDirect3DSurface9* surface;
     if (SUCCEEDED(IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &surface))) {
@@ -193,6 +198,19 @@ void FinishCapture(const char* boundary)
     Log("capture-end id=%u events=%u dropped=%u", captureId, eventCount, droppedEvents);
 }
 
+bool PollCaptureRequest()
+{
+    const ULONGLONG now = GetTickCount64();
+    if (now < nextRequestCheck) return false;
+    nextRequestCheck = now + 250;
+
+    const DWORD attributes = GetFileAttributesW(captureRequestPath);
+    const bool exists = attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+    if (exists && !requestSeen) Log("status stage=capture-request source=file");
+    requestSeen = exists;
+    return exists;
+}
+
 void FrameBoundary(IDirect3DDevice9* device, bool present)
 {
     if (!TryAcquireSRWLockExclusive(&captureLock)) return;
@@ -212,10 +230,21 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     if (capturedDevice) {
         FinishCapture(capturedDevice == device ? (present ? "present" : "endscene") : "device-changed");
     }
-    if (keyDown && !keyWasDown && !capturedDevice) {
+    const bool keyPressed = keyDown && !keyWasDown;
+    const bool fileRequested = PollCaptureRequest();
+    if (keyPressed || fileRequested) {
         DWORD foregroundProcess = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &foregroundProcess);
-        if (foregroundProcess == GetCurrentProcessId()) StartCapture(device);
+        if (foregroundProcess == GetCurrentProcessId()) {
+            if (fileRequested && DeleteFileW(captureRequestPath)) {
+                requestSeen = false;
+                StartCapture(device, "file");
+            } else if (keyPressed) {
+                StartCapture(device, "hotkey");
+            }
+        } else if (keyPressed) {
+            Log("status stage=hotkey-ignored reason=game-not-foreground");
+        }
     }
     keyWasDown = keyDown;
     ReleaseSRWLockExclusive(&captureLock);
@@ -299,11 +328,12 @@ DWORD WINAPI Initialize(void* self)
     const wchar_t* separator = std::wcsrchr(path, L'\\');
     if (!separator || _wcsicmp(separator + 1, L"FEAR.exe") != 0) return 0;
 
-    if (!SiblingPath(static_cast<HMODULE>(self), LogName, path)) return 0;
+    const auto module = static_cast<HMODULE>(self);
+    if (!SiblingPath(module, CaptureRequestName, captureRequestPath) || !SiblingPath(module, LogName, path)) return 0;
     logFile = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (logFile == INVALID_HANDLE_VALUE) return 0;
-    Log("status stage=loaded schema=1 hotkey=Ctrl+Shift+F8");
+    Log("status stage=loaded schema=1 hotkey=Ctrl+Shift+F8 request_file=FEAR.RenderDiagnostics.request");
 
     if (!SiblingPath(nullptr, L"d3d9.dll", path)) return 0;
     HMODULE d3d9 = nullptr;
