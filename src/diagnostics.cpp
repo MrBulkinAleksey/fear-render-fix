@@ -271,7 +271,7 @@ bool occlusionEnabled = false;
 float occlusionStrength = 1.0f;
 float occlusionRadius = 200.0f;  // game units (FusionFix uses 1.125 m)
 float occlusionThin = 0.5f;      // thin occluder compensation, FusionFix's default
-float indirectLightStrength = 3.0f;
+float indirectLightStrength = 8.0f;
 bool reflectionFilterEnabled = false;
 reflection_filter::SceneCopy reflectionScene;
 
@@ -3667,10 +3667,10 @@ DWORD WINAPI Initialize(void* self)
         Log("status stage=contact-shadow-settings strength=%.2f length=%.1f", contactStrength, contactLength);
         live_server::contactShadowStatus.store(unsigned(contactEnabled), std::memory_order_relaxed);
         Log("status stage=contact-shadows enabled=%d toggle=Ctrl+Shift+F7", contactEnabled);
-        GetPrivateProfileStringW(L"Lighting", L"IndirectLight", L"3", sharpness, 32, path);
+        GetPrivateProfileStringW(L"Lighting", L"IndirectLight", L"8", sharpness, 32, path);
         const float indirect = std::wcstof(sharpness, nullptr);
         indirectLightEnabled = std::isfinite(indirect) && indirect > 0.0f;
-        if (indirectLightEnabled) indirectLightStrength = std::min(indirect, 8.0f);
+        if (indirectLightEnabled) indirectLightStrength = std::min(indirect, 16.0f);
         GetPrivateProfileStringW(L"Lighting", L"AmbientOcclusion", L"1", sharpness, 32, path);
         const float occlusion = std::wcstof(sharpness, nullptr);
         occlusionEnabled = std::isfinite(occlusion) && occlusion > 0.0f;

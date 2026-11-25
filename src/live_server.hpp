@@ -403,12 +403,12 @@ inline void Serve(SOCKET client)
                 SendStatus(client, true);
             }
         } else if (command.starts_with("indirect-strength ") || command.starts_with("occlusion-strength ")) {
-            // A strength from 0 to 8 for the indirect light, 0 to 1 for the occlusion
+            // A strength from 0 to 16 for the indirect light, 0 to 1 for the occlusion
             const bool occlusion = command[0] == 'o';
             const auto text = std::string(command.substr(occlusion ? 19 : 18));
             char* end = nullptr;
             const double value = std::strtod(text.c_str(), &end);
-            if (text.empty() || *end || !(value >= 0) || value > (occlusion ? 1.0 : 8.0)) {
+            if (text.empty() || *end || !(value >= 0) || value > (occlusion ? 1.0 : 16.0)) {
                 Error(client, "expected a strength in range");
             } else {
                 (occlusion ? occlusionStrengthRequest : indirectStrengthRequest).store(int(value * 1000 + 0.5), std::memory_order_relaxed);
