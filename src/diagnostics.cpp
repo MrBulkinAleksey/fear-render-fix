@@ -1501,6 +1501,7 @@ void LiveBeforeDraw(IDirect3DDevice9* device);
 struct PickEntry {
     IDirect3DQuery9* query = nullptr;
     DetailTrace trace;
+    DWORD blend = 0, source = 0, destination = 0;
 };
 std::vector<PickEntry> pickEntries;
 bool pickFrame = false;
@@ -1511,9 +1512,11 @@ void Pick(IDirect3DDevice9* device, Redraw redraw)
 {
     UINT width = 0, height = 0;
     if (!pickFrame || !detailTrace.valid || pickEntries.size() >= 512 || !SceneSize(width, height)) return;
-    DWORD blend = 0;
+    // Every pass of a surface: the ambient pass, the lights and any blended layers (decals, dirt) over it
+    DWORD blend = 0, source = 0, destination = 0;
     IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend);
-    if (blend) return;
+    IDirect3DDevice9_GetRenderState(device, D3DRS_SRCBLEND, &source);
+    IDirect3DDevice9_GetRenderState(device, D3DRS_DESTBLEND, &destination);
     IDirect3DQuery9* query = nullptr;
     if (FAILED(IDirect3DDevice9_CreateQuery(device, D3DQUERYTYPE_OCCLUSION, &query)) || !query) return;
     constexpr D3DRENDERSTATETYPE States[] = {D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1, D3DRS_COLORWRITEENABLE2,
@@ -1532,7 +1535,7 @@ void Pick(IDirect3DDevice9* device, Redraw redraw)
     IDirect3DQuery9_Issue(query, D3DISSUE_END);
     IDirect3DDevice9_SetScissorRect(device, &scissor);
     for (std::size_t i = 0; i < std::size(States); ++i) IDirect3DDevice9_SetRenderState(device, States[i], saved[i]);
-    pickEntries.push_back({query, detailTrace});
+    pickEntries.push_back({query, detailTrace, blend, source, destination});
 }
 
 void FinishPick()
@@ -1550,9 +1553,10 @@ void FinishPick()
         if (pixels) {
             ++seen;
             const auto& t = entry.trace;
-            Log("status stage=detail-pick pixels=%lu shader=0x%016llX colour=%.4f lean=%.4f gloss=%.4f light=%.4f strength=%.3f relief=%.3f",
-                static_cast<unsigned long>(pixels), static_cast<unsigned long long>(t.shader), t.colour, t.bumps, t.gloss, t.shine,
-                t.strength, t.relief);
+            Log("status stage=detail-pick pixels=%lu blend=%lu:%lu:%lu shader=0x%016llX colour=%.4f lean=%.4f gloss=%.4f light=%.4f "
+                "strength=%.3f relief=%.3f", static_cast<unsigned long>(pixels), static_cast<unsigned long>(entry.blend),
+                static_cast<unsigned long>(entry.source), static_cast<unsigned long>(entry.destination),
+                static_cast<unsigned long long>(t.shader), t.colour, t.bumps, t.gloss, t.shine, t.strength, t.relief);
         }
         IDirect3DQuery9_Release(entry.query);
     }
