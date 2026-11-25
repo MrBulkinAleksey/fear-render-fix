@@ -1329,7 +1329,27 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
     const float colour = score(metadata.diffuseSampler, false), bumps = score(metadata.normalSampler, true);
     // Unread or unreadable (the scope's view): none; any readable surface keeps the floor
     if (colour < 0.0f && bumps < 0.0f) return 0.0f;
-    return std::max({detailSettings.floor, colour, bumps});
+    float strength = std::max({detailSettings.floor, colour, bumps});
+    // A shiny material (plastic, paint, metal) takes none: its specular map's gloss or level is high
+    if (metadata.specularSampler >= 0) {
+        IDirect3DBaseTexture9* texture = nullptr;
+        if (SUCCEEDED(IDirect3DDevice9_GetTexture(device, metadata.specularSampler, &texture)) && texture) {
+            bool fresh = false;
+            if (const auto* measured = detailScores.Get(texture, fresh); measured && measured->readable) {
+                const auto& s = detailSettings;
+                const float shiny = std::max(detail_texture::Smoothstep(s.glossLow, s.glossHigh, measured->gloss),
+                    detail_texture::Smoothstep(s.shineLow, s.shineHigh, measured->shine));
+                strength *= 1.0f - shiny;
+                if (fresh && detailScoresLogged < 64) {
+                    ++detailScoresLogged;
+                    Log("status stage=detail-texture-score map=specular gloss=%.4f shine=%.4f shiny=%.2f", measured->gloss,
+                        measured->shine, shiny);
+                }
+            }
+            IDirect3DBaseTexture9_Release(texture);
+        }
+    }
+    return strength;
 }
 
 // Sikkmod's GTAO, SSR and shadow-blur noise moved every frame while FSR accumulates frames, see temporal_noise.hpp
@@ -2280,7 +2300,7 @@ DetailDraw::DetailDraw(IDirect3DDevice9* device)
     const auto& metadata = LookupShader(shader);
     if (metadata.diffuseSampler < 0 || metadata.depthEncodeRG || !metadata.hash || !LiveBackBuffer(device)) return;
     // Sikkmod's sky and skybox (rigid/solid/sky.fxo, skybox.fxo) are not surfaces
-    if (metadata.hash == 0xd27b55c3ff8cc1d2 || metadata.hash == 0xe86cb595fcd5831f) return;
+    if (metadata.hash == 0xd27b55c3ff8cc1d2 || metadata.hash == 0xe86cb595fcd5831f || detail_texture::Glass(metadata.hash)) return;
     // The world only: characters' faces, skin and clothes, and the arms and weapon in hand, are skinned models,
     // which share Sikkmod's pixel shaders with the world but not its vertex shaders
     IDirect3DVertexShader9* vertex = nullptr;
@@ -3061,6 +3081,14 @@ void EndLightingFrame()
         specularAntialias = milli / 1000.0f;
         Log("status stage=specular-aa strength=%.3f", specularAntialias);
     }
+    if (live_server::detailGlossReady.exchange(false, std::memory_order_acquire)) {
+        const auto& g = live_server::detailGloss;
+        detailSettings.glossLow = g[0];
+        detailSettings.glossHigh = std::max(g[1], g[0] + 1e-4f);
+        detailSettings.shineLow = g[2];
+        detailSettings.shineHigh = std::max(g[3], g[2] + 1e-4f);
+        Log("status stage=detail-textures gloss=%.3f-%.3f shine=%.3f-%.3f", g[0], g[1], g[2], g[3]);
+    }
     if (live_server::detailTuneReady.exchange(false, std::memory_order_acquire)) {
         const auto& t = live_server::detailTune;
         detailSettings.colourLow = t[0];
@@ -3071,6 +3099,8 @@ void EndLightingFrame()
         detailSettings.albedo = t[5];
         detailSettings.bumps = t[6];
         detailSettings.tiling = t[7];
+        detailScores.Clear();
+        detailScoresLogged = 0;
         Log("status stage=detail-textures tune colour=%.4f-%.4f bumps=%.4f-%.4f floor=%.2f albedo=%.2f grain_bumps=%.2f tiling=%.1f",
             t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
     }

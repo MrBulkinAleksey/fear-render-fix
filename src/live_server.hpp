@@ -52,6 +52,9 @@ inline std::atomic<int> specularAntialiasRequest = -1; // thousandths
 // detail-tune: colour low, high, bumps low, high, floor, albedo, bumps, tiling; read by the render thread once ready
 inline std::array<float, 8> detailTune{};
 inline std::atomic<bool> detailTuneReady = false;
+// detail-gloss: gloss low, high, shine low, high
+inline std::array<float, 4> detailGloss{};
+inline std::atomic<bool> detailGlossReady = false;
 // Strengths in thousandths, -1 for no request
 inline std::atomic<int> indirectStrengthRequest = -1;
 inline std::atomic<int> occlusionStrengthRequest = -1;
@@ -332,6 +335,28 @@ inline void Serve(SOCKET client)
                 Error(client, "expected a specular AA strength from 0 to 8");
             } else {
                 specularAntialiasRequest.store(int(value * 1000 + 0.5), std::memory_order_relaxed);
+                SendStatus(client, true);
+            }
+        } else if (command.starts_with("detail-gloss ")) {
+            std::array<float, 4> values{};
+            const std::string text(command.substr(13));
+            const char* cursor = text.c_str();
+            bool ok = true;
+            for (auto& value : values) {
+                char* end = nullptr;
+                const double parsed = std::strtod(cursor, &end);
+                if (end == cursor || !(parsed >= 0) || parsed > 1) {
+                    ok = false;
+                    break;
+                }
+                value = float(parsed);
+                cursor = end;
+            }
+            if (!ok || *cursor || detailGlossReady.load(std::memory_order_acquire)) {
+                Error(client, "expected 4 numbers from 0 to 1: gloss low high, shine low high");
+            } else {
+                detailGloss = values;
+                detailGlossReady.store(true, std::memory_order_release);
                 SendStatus(client, true);
             }
         } else if (command.starts_with("detail-tune ")) {

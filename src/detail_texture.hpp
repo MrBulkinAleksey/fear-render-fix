@@ -123,7 +123,22 @@ struct Settings {
     float colourLow = 0.015f, colourHigh = 0.06f;
     float bumpsLow = 0.03f, bumpsHigh = 0.15f;
     float floor = 0.5f;
+    // A shiny material (plastic, paint, metal) takes none: from the specular map's gloss (mean alpha) and its level
+    // (mean light), the grain falls off between the low and high ends of either
+    float glossLow = 0.35f, glossHigh = 0.65f;
+    float shineLow = 0.25f, shineHigh = 0.5f;
 };
+
+// Sikkmod's glass shaders (rigid and skeletal glass*.fxo) read the diffuse map as roughness: no grain on glass
+inline bool Glass(std::uint64_t hash)
+{
+    constexpr std::uint64_t glass[] = {0x04fa916ab65cb7c0, 0x0af1e20142d37bbe, 0x238db7f2847973b4, 0x4dc5fb85cb26dcde,
+        0x4fd94f3245ee0f62, 0x5451cf51ea70471c, 0x5938c5e88baa401d, 0x702aeb93ac07a7ce, 0x72a3f18c8a8dcc13,
+        0x8116e4d19eb9bdc2, 0x83b52a42316d0ada, 0x8a67b8d27404cfbe, 0x8b68ae3188696484, 0x8f2edf11fee5eb61,
+        0x9458869a3d4a7c34, 0xa5ad5225e4d757d7, 0xaf09dc1629bebc3d, 0xc01b669cfd93c245, 0xda6a89284e33208c,
+        0xe20a88f5fad08da4, 0xe481449ad64e3151, 0xf342543977c31a43, 0xfde0b9ccf4d777c5, 0xffa5acd5f044c358};
+    return std::find(std::begin(glass), std::end(glass), hash) != std::end(glass);
+}
 
 struct Patched {
     std::vector<DWORD> tokens;
@@ -362,15 +377,21 @@ inline Patched Link(std::span<const DWORD> source, int diffuse, int normal, int 
         const unsigned needed = !site ? 0 : site->kind == Kind::Diffuse ? 2 + bicubicTemps :
             site->kind == Kind::Normal ? 1 : 1 + antialiasTemps;
         // No room for the bicubic filter (heavy ambient shaders): the grain alone; no room at all: the site stays
-        bool bicubic = site && site->kind == Kind::Diffuse;
+        // With a single free temporary the grain's coordinates are scaled before the texld, without a copy
+        bool bicubic = site && site->kind == Kind::Diffuse, single = false;
         if (site && !freeAt(site->offset, needed, chosen)) {
             bicubic = false;
-            if (site->kind != Kind::Diffuse || !freeAt(site->offset, 2, chosen)) site = nullptr;
+            if (site->kind != Kind::Diffuse || !freeAt(site->offset, 2, chosen)) {
+                single = site->kind == Kind::Diffuse && freeAt(site->offset, 1, chosen);
+                if (!single) site = nullptr;
+            }
         }
         const DWORD target = source[offset + 1] & 0x7ff;
         if (site) {
             // The texture coordinates first: the texld may overwrite its own coordinate register
-            out.insert(out.end(), {0x02000001, Register(D3DSPR_TEMP, chosen[0]) | (0x3 << 16), source[offset + 2]});
+            if (single) out.insert(out.end(), {0x03000005, Register(D3DSPR_TEMP, chosen[0]) | (0x3 << 16), source[offset + 2],
+                Register(D3DSPR_CONST, tiles) | X});
+            else out.insert(out.end(), {0x02000001, Register(D3DSPR_TEMP, chosen[0]) | (0x3 << 16), source[offset + 2]});
         }
         out.insert(out.end(), source.begin() + offset, source.begin() + offset + length);
         if (site) {
@@ -390,10 +411,11 @@ inline Patched Link(std::span<const DWORD> source, int diffuse, int normal, int 
                 ++result.specularSites;
             }
             if (site->kind != Kind::Specular) {
-                const DWORD t = Register(D3DSPR_TEMP, site->kind == Kind::Diffuse ? chosen[1] : chosen[0]);
+                const DWORD t = Register(D3DSPR_TEMP, site->kind == Kind::Diffuse && !single ? chosen[1] : chosen[0]);
                 const DWORD source2 = site->kind == Kind::Diffuse ? coordinates : Register(D3DSPR_TEMP, chosen[0]);
-                // Normal sites keep the coordinates in their only temporary until the fetch overwrites it
-                out.insert(out.end(), {0x03000005, t | (0x3 << 16), source2 | Identity, Register(D3DSPR_CONST, tiles) | X});
+                // Normal sites keep the coordinates in their only temporary until the fetch overwrites it; a single
+                // temporary already holds the scaled coordinates
+                if (!single) out.insert(out.end(), {0x03000005, t | (0x3 << 16), source2 | Identity, Register(D3DSPR_CONST, tiles) | X});
                 out.insert(out.end(), {0x03000042, t | (0xf << 16), t | Identity, Register(D3DSPR_SAMPLER, sampler) | Identity});
                 if (site->kind == Kind::Diffuse) {
                     out.insert(out.end(), {
@@ -502,9 +524,11 @@ struct Score {
     bool readable = false;
     float colour = 0.0f; // fine contrast of a diffuse map
     float bumps = 0.0f;  // mean lean of a normal map
+    float gloss = 0.0f;  // mean alpha, a specular map's gloss
+    float shine = 0.0f;  // mean light, a specular map's level
 };
 
-inline bool ReadLevel(IDirect3DTexture9* texture, UINT level, std::vector<float>& rgb, UINT& width, UINT& height)
+inline bool ReadLevel(IDirect3DTexture9* texture, UINT level, std::vector<float>& rgba, UINT& width, UINT& height)
 {
     D3DSURFACE_DESC desc{};
     if (FAILED(IDirect3DTexture9_GetLevelDesc(texture, level, &desc)) || !desc.Width || !desc.Height) return false;
@@ -517,13 +541,16 @@ inline bool ReadLevel(IDirect3DTexture9* texture, UINT level, std::vector<float>
     if (FAILED(IDirect3DTexture9_LockRect(texture, level, &locked, nullptr, D3DLOCK_READONLY)) || !locked.pBits) return false;
     width = desc.Width;
     height = desc.Height;
-    rgb.assign(std::size_t(width) * height * 3, 0.0f);
+    rgba.assign(std::size_t(width) * height * 4, 1.0f);
     const auto put = [&](UINT x, UINT y, float r, float g, float b) {
         if (x >= width || y >= height) return;
-        auto* t = &rgb[(std::size_t(y) * width + x) * 3];
+        auto* t = &rgba[(std::size_t(y) * width + x) * 4];
         t[0] = r;
         t[1] = g;
         t[2] = b;
+    };
+    const auto alpha = [&](UINT x, UINT y, float a) {
+        if (x < width && y < height) rgba[(std::size_t(y) * width + x) * 4 + 3] = a;
     };
     const auto* bits = static_cast<const std::uint8_t*>(locked.pBits);
     if (argb) {
@@ -531,12 +558,28 @@ inline bool ReadLevel(IDirect3DTexture9* texture, UINT level, std::vector<float>
             for (UINT x = 0; x < width; ++x) {
                 const std::uint8_t* p = bits + y * locked.Pitch + x * 4;
                 put(x, y, p[2] / 255.0f, p[1] / 255.0f, p[0] / 255.0f);
+                if (desc.Format == D3DFMT_A8R8G8B8) alpha(x, y, p[3] / 255.0f);
             }
     } else {
         // Only the colour block: DXT1 has it alone, DXT2-5 after an 8 byte alpha block (as FusionFix's ReadLevel)
         const UINT blockSize = dxt1 ? 8 : 16;
         for (UINT by = 0; by < (height + 3) / 4; ++by)
             for (UINT bx = 0; bx < (width + 3) / 4; ++bx) {
+                const std::uint8_t* alphaBlock = bits + by * locked.Pitch + bx * blockSize;
+                if (desc.Format == D3DFMT_DXT2 || desc.Format == D3DFMT_DXT3) {
+                    for (UINT i = 0; i < 16; ++i) alpha(bx * 4 + (i & 3), by * 4 + (i >> 2), ((alphaBlock[i / 2] >> (4 * (i & 1))) & 15) / 15.0f);
+                } else if (desc.Format == D3DFMT_DXT4 || desc.Format == D3DFMT_DXT5) {
+                    float table[8];
+                    table[0] = alphaBlock[0] / 255.0f;
+                    table[1] = alphaBlock[1] / 255.0f;
+                    for (int k = 2; k < 8; ++k) {
+                        table[k] = alphaBlock[0] > alphaBlock[1] ? ((8 - k) * table[0] + (k - 1) * table[1]) / 7
+                            : k < 6 ? ((6 - k) * table[0] + (k - 1) * table[1]) / 5 : k == 6 ? 0.0f : 1.0f;
+                    }
+                    std::uint64_t indices = 0;
+                    for (int k = 0; k < 6; ++k) indices |= std::uint64_t(alphaBlock[2 + k]) << (8 * k);
+                    for (UINT i = 0; i < 16; ++i) alpha(bx * 4 + (i & 3), by * 4 + (i >> 2), table[(indices >> (3 * i)) & 7]);
+                }
                 const std::uint8_t* block = bits + by * locked.Pitch + bx * blockSize + (dxt1 ? 0 : 8);
                 const auto c0 = std::uint16_t(block[0] | (block[1] << 8)), c1 = std::uint16_t(block[2] | (block[3] << 8));
                 float palette[4][3];
@@ -577,26 +620,29 @@ inline Score Measure(IDirect3DBaseTexture9* base)
     UINT level = 0;
     const UINT levels = IDirect3DTexture9_GetLevelCount(texture);
     while (level + 1 < levels && std::max(desc.Width >> level, desc.Height >> level) > 256) ++level;
-    std::vector<float> rgb;
+    std::vector<float> rgba;
     UINT width = 0, height = 0;
-    if (!ReadLevel(texture, level, rgb, width, height) || width < 8 || height < 8) return score;
+    if (!ReadLevel(texture, level, rgba, width, height) || width < 8 || height < 8) return score;
     const auto luma = [&](UINT x, UINT y) {
-        const float* t = &rgb[(std::size_t(y % height) * width + x % width) * 3];
+        const float* t = &rgba[(std::size_t(y % height) * width + x % width) * 4];
         return 0.2126f * t[0] + 0.7152f * t[1] + 0.0722f * t[2];
     };
-    double mean = 0, contrast = 0, lean = 0;
+    double mean = 0, contrast = 0, lean = 0, gloss = 0;
     for (UINT y = 0; y < height; ++y)
         for (UINT x = 0; x < width; ++x) {
             const float l = luma(x, y);
             mean += l;
             contrast += std::abs(l - 0.25f * (luma(x + 1, y) + luma(x + width - 1, y) + luma(x, y + 1) + luma(x, y + height - 1)));
-            const float* t = &rgb[(std::size_t(y) * width + x) * 3];
+            const float* t = &rgba[(std::size_t(y) * width + x) * 4];
             lean += std::sqrt((t[0] * 2 - 1) * (t[0] * 2 - 1) + (t[1] * 2 - 1) * (t[1] * 2 - 1));
+            gloss += t[3];
         }
     const double texels = double(width) * height;
     score.readable = true;
     score.colour = float(contrast / texels / std::max(mean / texels, 0.05));
     score.bumps = float(lean / texels);
+    score.gloss = float(gloss / texels);
+    score.shine = float(mean / texels);
     return score;
 }
 
