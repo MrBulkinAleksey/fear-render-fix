@@ -1420,12 +1420,13 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
     // A diffuse map not read yet or unreadable (the scope's view through its lens): none, whatever the normal map;
     // any readable surface keeps the floor
     if (colour < 0.0f) return 0.0f;
-    float strength = std::max({detailSettings.floor, colour, bumps});
-    // The relief only on proof of a matte rough surface: a rough diffuse pattern (concrete, plaster) and a specular map
-    // that was read and shows a dim highlight. Without a readable specular map (the painted cabinet) the colour grain
-    // stays and the bumps, which catch any highlight, do not.
-    const float rough = std::max(colour, 0.0f);
-    detailRelief = 0.0f;
+    // The grain adds the fine detail a material's own textures lack. Picked in game: a concrete wall has a soft diffuse
+    // map and a flat normal map (scores 0.14 and 0.03), a painted metal cabinet a mottled diffuse map and a dented
+    // normal map (1 and 1), with the same specular gloss and light. So the more detail its own maps have, the less
+    // grain a material takes, down to the detailed share; relief alike.
+    const float detailed = std::max({colour, bumps, 0.0f});
+    float strength = 1.0f - detailed * (1.0f - detailSettings.detailedKeep);
+    detailRelief = 1.0f;
     // A shiny material (plastic, paint, metal) keeps only a little: its specular map's gloss or level is high
     if (metadata.specularSampler >= 0) {
         IDirect3DBaseTexture9* texture = nullptr;
@@ -1439,7 +1440,7 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
                 strength *= 1.0f - shiny * (1.0f - detailSettings.shiny);
                 detailTrace.gloss = measured->gloss;
                 detailTrace.shine = measured->shine;
-                detailRelief = rough * (1.0f - detail_texture::Smoothstep(s.reliefLow, s.reliefHigh, measured->shine));
+                detailRelief = 1.0f - detail_texture::Smoothstep(s.reliefLow, s.reliefHigh, measured->shine);
                 if (fresh && detailScoresLogged < 64) {
                     ++detailScoresLogged;
                     Log("status stage=detail-texture-score map=specular gloss=%.4f shine=%.4f shiny=%.2f", measured->gloss,
@@ -3391,13 +3392,13 @@ void EndLightingFrame()
         detailSettings.colourHigh = std::max(t[1], t[0] + 1e-4f);
         detailSettings.bumpsLow = t[2];
         detailSettings.bumpsHigh = std::max(t[3], t[2] + 1e-4f);
-        detailSettings.floor = t[4];
+        detailSettings.detailedKeep = t[4];
         detailSettings.albedo = t[5];
         detailSettings.bumps = t[6];
         detailSettings.tiling = t[7];
         detailScores.Clear();
         detailScoresLogged = 0;
-        Log("status stage=detail-textures tune colour=%.4f-%.4f bumps=%.4f-%.4f floor=%.2f albedo=%.2f grain_bumps=%.2f tiling=%.1f",
+        Log("status stage=detail-textures tune colour=%.4f-%.4f bumps=%.4f-%.4f on_detailed=%.2f albedo=%.2f grain_bumps=%.2f tiling=%.1f",
             t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
     }
     if (const int milli = live_server::indirectStrengthRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
@@ -3678,7 +3679,7 @@ DWORD WINAPI Initialize(void* self)
         detailSettings.tiling = readFloat(L"DetailTiling", 8.0f, 1.0f, 64.0f);
         detailSettings.albedo = readFloat(L"DetailAlbedo", 0.3f, 0.0f, 1.0f);
         detailSettings.bumps = readFloat(L"DetailBumps", 0.75f, 0.0f, 2.0f);
-        detailSettings.floor = readFloat(L"DetailFloor", 0.5f, 0.0f, 1.0f);
+        detailSettings.detailedKeep = readFloat(L"DetailOnDetailed", 0.15f, 0.0f, 1.0f);
         detailSettings.shiny = readFloat(L"DetailShiny", 0.15f, 0.0f, 1.0f);
         detailSettings.reliefMin = readFloat(L"DetailReliefMin", 0.1f, 0.0f, 1.0f);
         bicubicEnabled = GetPrivateProfileIntW(L"TextureQuality", L"Bicubic", 1, path) != 0;

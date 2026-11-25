@@ -379,7 +379,7 @@ inline void Serve(SOCKET client)
                 cursor = end;
             }
             if (!ok || *cursor) {
-                Error(client, "expected 8 numbers: colour low high, bumps low high, floor, albedo, bumps, tiling");
+                Error(client, "expected 8 numbers: colour low high, bumps low high, share on detailed maps, albedo, bumps, tiling");
             } else if (!detailTuneReady.load(std::memory_order_acquire)) {
                 detailTune = values;
                 detailTuneReady.store(true, std::memory_order_release);

@@ -134,6 +134,7 @@ struct Settings {
     // than the colour's (FEAR's concrete has 0.07-0.14, a glossy painted cabinet 0.23)
     float reliefLow = 0.12f, reliefHigh = 0.25f;
     float reliefMin = 0.1f; // the share of the relief every surface keeps: metal and paint just slightly rough
+    float detailedKeep = 0.15f; // the share of the grain a material with fully detailed maps of its own keeps
 };
 
 // Sikkmod's glass shaders (rigid and skeletal glass*.fxo) read the diffuse map as roughness: no grain on glass
