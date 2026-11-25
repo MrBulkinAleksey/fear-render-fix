@@ -25,6 +25,8 @@ struct Metadata {
     int inverseLightRadius = -1;
     int reflectionSceneSampler = -1;
     std::uint16_t materialSamplers = 0;
+    std::uint16_t textureSamplers = 0; // every material texture, the mip bias's slots
+
     bool depthEncodeRG = false;
     bool depthEncodeBA = false;
 };
@@ -73,9 +75,21 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
                 "sFabricNormalMapSampler", "sTerrainNormalMapSampler", "sTerrainDetailNormalMapSampler",
                 "sSpecularMapSampler", "sSpecularMapDetailSampler", "sTerrainSpecularMapSampler"
             };
+            constexpr const char* textureSamplers[] = {
+                "sDiffuseMapSampler", "sTerrainDiffuseMapSampler", "sEmissiveMapSampler", "sEnvironmentMapMaskSampler",
+                "sReflectionMapMaskSampler", "sBlendMapSampler", "sAnisotropyMapSampler", "sRoughnessMapSampler",
+                "sRimMapSampler", "sTintMapSampler"
+            };
+            for (const char* texture : textureSamplers) {
+                if (!std::strcmp(name, texture)) {
+                    result.textureSamplers |= std::uint16_t(1u << slot);
+                    break;
+                }
+            }
             for (const char* material : materialSamplers) {
                 if (!std::strcmp(name, material)) {
                     result.materialSamplers |= std::uint16_t(1u << slot);
+                    result.textureSamplers |= std::uint16_t(1u << slot);
                     break;
                 }
             }

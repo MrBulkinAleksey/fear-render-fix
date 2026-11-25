@@ -111,6 +111,10 @@ Sikkmod v3 seeds its GTAO slices, SSR ray starts and soft-shadow blur with inter
 
 Regular captures include `material-sampler` records with the game's original minification filter, mip filter and anisotropy level. `local-light` records identify the main scene's point or projector shader pairs, project the lights to capture pixels, and report whether Sikkmod's shadow blur had already exposed the packed depth.
 
+### Sharp textures
+
+While FSR runs, the material textures (diffuse, normal, specular, detail and terrain layers, emissive and mask maps named in the pixel shader's constant table) get a negative mip bias: `log2(render width / output width)`, which gives them the mips of the output size, plus `[TextureQuality] UpscalerLodBias = -1`, the extra detail FSR resolves over its jittered frames. `[TextureQuality] LodBias` (0 to -2) is added always, with or without FSR. A bias the game set itself is kept and added to. As in FusionFix's texture LOD bias.
+
 ### Contrast Adaptive Sharpening
 
 `[TextureQuality] CAS = 0.25` sets the strength of FusionFix's FidelityFX CAS pass on gameplay frames where FSR does not produce output. The pass runs before the HUD. Set `CAS = 0` to disable it or `CAS = 1` for full strength. With FSR active, `[FSR] Sharpness` controls FSR's RCAS instead.

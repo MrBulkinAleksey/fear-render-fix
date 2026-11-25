@@ -34,8 +34,22 @@ inline DWORD AnisotropyLimit(IDirect3DDevice9* device)
 // the game's sampler cache can reuse the same slots for packed depth or screen-space textures.
 class Draw {
 public:
-    Draw(IDirect3DDevice9* device, std::uint16_t slots, DWORD anisotropy) : device_(device)
+    // anisotropy on the normal and specular maps; lodBias (negative, 0 for none) on every material texture
+    Draw(IDirect3DDevice9* device, std::uint16_t slots, DWORD anisotropy, std::uint16_t textures = 0, float lodBias = 0.0f)
+        : device_(device)
     {
+        if (lodBias < 0.0f) {
+            for (; textures; textures &= textures - 1) {
+                const DWORD slot = std::countr_zero(textures);
+                DWORD mip = D3DTEXF_NONE, bias = 0;
+                if (FAILED(IDirect3DDevice9_GetSamplerState(device, slot, D3DSAMP_MIPFILTER, &mip)) || mip == D3DTEXF_NONE ||
+                    FAILED(IDirect3DDevice9_GetSamplerState(device, slot, D3DSAMP_MIPMAPLODBIAS, &bias))) continue;
+                // On top of a bias the game set itself
+                const float value = std::bit_cast<float>(bias) + lodBias;
+                if (FAILED(IDirect3DDevice9_SetSamplerState(device, slot, D3DSAMP_MIPMAPLODBIAS, std::bit_cast<DWORD>(value)))) continue;
+                biased_[biasCount_++] = {slot, bias};
+            }
+        }
         if (anisotropy <= 1) return;
         for (; slots; slots &= slots - 1) {
             const DWORD slot = std::countr_zero(slots);
@@ -59,6 +73,8 @@ public:
 
     ~Draw()
     {
+        for (unsigned i = 0; i < biasCount_; ++i)
+            IDirect3DDevice9_SetSamplerState(device_, biased_[i].slot, D3DSAMP_MIPMAPLODBIAS, biased_[i].bias);
         for (unsigned i = 0; i < count_; ++i) {
             const auto& restore = restore_[i];
             if (restore.minFilter)
@@ -78,9 +94,15 @@ private:
         bool maxAnisotropy;
         bool minFilter;
     };
+    struct Bias {
+        DWORD slot;
+        DWORD bias;
+    };
     IDirect3DDevice9* device_;
     std::array<Restore, 16> restore_;
     unsigned count_ = 0;
+    std::array<Bias, 16> biased_;
+    unsigned biasCount_ = 0;
 };
 
 } // namespace material_filtering

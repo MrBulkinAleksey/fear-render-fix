@@ -1144,6 +1144,8 @@ void SampleMaterialSamplers(IDirect3DDevice9* device, const shader_bytecode::Met
 
 void SampleLocalLight(IDirect3DDevice9* device, const shader_bytecode::Metadata& pixel);
 std::uint16_t ActiveMaterialSamplers(IDirect3DDevice9* device);
+std::uint16_t TextureSamplers(IDirect3DDevice9* device);
+float TextureLodBias();
 
 DWORD MaterialAnisotropy(IDirect3DDevice9* device)
 {
@@ -1284,7 +1286,8 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
     const MotionDraw motionDraw(device, (std::uint64_t(type) << 56) ^ (std::uint64_t(start) << 24) ^ count);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
-    const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
+    const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device),
+        TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
@@ -1299,7 +1302,8 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     const MotionDraw motionDraw(device, (std::uint64_t(type) << 56) ^ (std::uint64_t(std::uint32_t(base)) << 40) ^ (std::uint64_t(minIndex) << 28) ^ (std::uint64_t(vertices) << 16) ^ (std::uint64_t(start) * 0x10001) ^ (std::uint64_t(count) << 4) ^ 1);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
-    const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
+    const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device),
+        TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
@@ -1314,7 +1318,8 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
     const MotionDraw motionDraw(device, 0);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
-    const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
+    const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device),
+        TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
@@ -1329,7 +1334,8 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
     const MotionDraw motionDraw(device, 0);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
-    const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
+    const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device),
+        TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
@@ -1709,6 +1715,16 @@ std::uint16_t ActiveMaterialSamplers(IDirect3DDevice9* device)
     return LookupShader(shader).materialSamplers;
 }
 
+// The material textures of the scene's draws, for the mip bias while FSR accumulates frames
+std::uint16_t TextureSamplers(IDirect3DDevice9* device)
+{
+    if (TextureLodBias() >= 0.0f) return 0;
+    IDirect3DPixelShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return 0;
+    UseShaderTable(device);
+    return LookupShader(shader).textureSamplers;
+}
+
 struct LocalLightTransforms {
     fsr_live::CameraConstants matrices{};
     std::array<float, 3> world{};
@@ -1855,6 +1871,21 @@ bool LiveActive()
 bool ScenePostProcessing()
 {
     return LiveActive() || indirectLightEnabled || casStrength > 0.0f;
+}
+
+// FusionFix's sharp textures: while FSR runs, the mips the render scale would give at the output size, and
+// UpscalerLodBias further (AMD's advice: FSR resolves the detail over the jittered frames); LodBias on top always
+float textureLodBias = 0.0f;
+float upscalerLodBias = -1.0f;
+
+float TextureLodBias()
+{
+    float bias = textureLodBias;
+    if (live.jitter && !live.evaluated && live.width) {
+        const float ratio = scale.active && scale.renderWidth ? float(scale.renderWidth) / float(scale.outputWidth) : 1.0f;
+        bias += std::log2(ratio) + upscalerLodBias;
+    }
+    return bias;
 }
 
 bool LiveWroteOutput()
@@ -3059,6 +3090,14 @@ DWORD WINAPI Initialize(void* self)
         const auto level = static_cast<int>(GetPrivateProfileIntW(L"TextureQuality", L"Anisotropy", 0, path));
         if (level >= 2) anisotropy = anisotropyOn = static_cast<DWORD>(std::min(level, 16));
         Log("status stage=material-anisotropy level=%lu toggle=Ctrl+Shift+F11", static_cast<unsigned long>(anisotropy));
+        wchar_t bias[32]{};
+        GetPrivateProfileStringW(L"TextureQuality", L"LodBias", L"0", bias, 32, path);
+        const float lod = std::wcstof(bias, nullptr);
+        textureLodBias = std::isfinite(lod) ? std::clamp(lod, -2.0f, 0.0f) : 0.0f;
+        GetPrivateProfileStringW(L"TextureQuality", L"UpscalerLodBias", L"-1", bias, 32, path);
+        const float upscaler = std::wcstof(bias, nullptr);
+        upscalerLodBias = std::isfinite(upscaler) ? std::clamp(upscaler, -2.0f, 0.0f) : -1.0f;
+        Log("status stage=texture-lod-bias base=%.2f upscaler=%.2f", textureLodBias, upscalerLodBias);
         GetPrivateProfileStringW(L"TextureQuality", L"CAS", L"0", sharpness, 32, path);
         const float casValue = std::wcstof(sharpness, nullptr);
         casStrength = std::isfinite(casValue) ? std::clamp(casValue, 0.0f, 1.0f) : 0.0f;
