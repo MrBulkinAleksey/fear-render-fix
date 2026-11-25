@@ -1333,7 +1333,9 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
     // Unread or unreadable (the scope's view): none; any readable surface keeps the floor
     if (colour < 0.0f && bumps < 0.0f) return 0.0f;
     float strength = std::max({detailSettings.floor, colour, bumps});
-    detailRelief = 1.0f;
+    // The relief only where the diffuse map's own pattern is rough (concrete, plaster): a smooth painted or plastic
+    // surface gets the colour grain at the floor but no bumps, whether or not its specular map can be read
+    detailRelief = std::max(colour, 0.0f);
     // A shiny material (plastic, paint, metal) keeps only a little: its specular map's gloss or level is high
     if (metadata.specularSampler >= 0) {
         IDirect3DBaseTexture9* texture = nullptr;
@@ -1345,7 +1347,7 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
                         detail_texture::Smoothstep(s.levelLow, s.levelHigh, measured->shine),
                     detail_texture::Smoothstep(s.shineLow, s.shineHigh, measured->shine));
                 strength *= 1.0f - shiny * (1.0f - detailSettings.shiny);
-                detailRelief = 1.0f - detail_texture::Smoothstep(s.reliefLow, s.reliefHigh, measured->shine);
+                detailRelief *= 1.0f - detail_texture::Smoothstep(s.reliefLow, s.reliefHigh, measured->shine);
                 if (fresh && detailScoresLogged < 64) {
                     ++detailScoresLogged;
                     Log("status stage=detail-texture-score map=specular gloss=%.4f shine=%.4f shiny=%.2f", measured->gloss,
