@@ -45,7 +45,7 @@ def main() -> None:
     if not fxc:
         raise FileNotFoundError("fxc.exe from the Windows SDK is not on PATH")
     shaders = []
-    for entry in ("Prepare", "Finish"):
+    for entry in ("Prepare", "Finish", "Stretch"):
         header = output / f"{entry}.h"
         subprocess.run([fxc, "/nologo", "/T", "cs_5_0", "/E", entry, "/O3", "/WX", "/Vn", f"{entry}Shader",
                         "/Fh", str(header), str(repo / "src/fsr_prepare.hlsl")], check=True)

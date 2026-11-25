@@ -121,6 +121,7 @@ private:
     ComPtr<ID3D12RootSignature> rootSignature_;
     ComPtr<ID3D12PipelineState> prepare_;
     ComPtr<ID3D12PipelineState> finish_;
+    ComPtr<ID3D12PipelineState> stretch_;
     ComPtr<ID3D12DescriptorHeap> heap_;
     UINT descriptorSize_ = 0;
     ComPtr<ID3D12QueryHeap> timestamps_;
@@ -258,7 +259,12 @@ private:
             parameters[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             parameters[1 + i].DescriptorTable = {1, &ranges[i]};
         }
-        const D3D12_ROOT_SIGNATURE_DESC desc{3, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        D3D12_STATIC_SAMPLER_DESC sampler{};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MaxLOD = D3D12_FLOAT32_MAX;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        const D3D12_ROOT_SIGNATURE_DESC desc{3, parameters, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
         ComPtr<ID3DBlob> blob, error;
         Check(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, blob.GetAddressOf(), error.GetAddressOf()),
             "Serialize root signature");
@@ -271,6 +277,8 @@ private:
         Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(prepare_.GetAddressOf())), "Create prepare pipeline");
         pipeline.CS = {FinishShader, sizeof(FinishShader)};
         Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(finish_.GetAddressOf())), "Create finish pipeline");
+        pipeline.CS = {StretchShader, sizeof(StretchShader)};
+        Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(stretch_.GetAddressOf())), "Create stretch pipeline");
 
         D3D12_DESCRIPTOR_HEAP_DESC heap{};
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -448,15 +456,28 @@ private:
         hasPrevious_ = false;
         ++statsPassthrough_;
         auto* list = BeginList();
+        ID3D12Resource* sharedColor = sharedTextures_[fsr_link::Color].Get();
+        ID3D12Resource* sharedOutput = sharedTextures_[fsr_link::Output].Get();
+        D3D12_RESOURCE_BARRIER barriers[2];
         if (outputWidth_ == width_ && outputHeight_ == height_) {
-            D3D12_RESOURCE_BARRIER barriers[2];
-            Transition(barriers[0], sharedTextures_[fsr_link::Color].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            Transition(barriers[1], sharedTextures_[fsr_link::Output].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            Transition(barriers[0], sharedColor, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            Transition(barriers[1], sharedOutput, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
             list->ResourceBarrier(2, barriers);
-            list->CopyResource(sharedTextures_[fsr_link::Output].Get(), sharedTextures_[fsr_link::Color].Get());
-            for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            list->CopyResource(sharedOutput, sharedColor);
+        } else {
+            Transition(barriers[0], sharedColor, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Transition(barriers[1], sharedOutput, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             list->ResourceBarrier(2, barriers);
+            ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
+            list->SetDescriptorHeaps(1, heaps);
+            list->SetComputeRootSignature(rootSignature_.Get());
+            list->SetComputeRootDescriptorTable(1, Gpu(SharedColorRead));
+            list->SetComputeRootDescriptorTable(2, Gpu(SharedOutputWrite));
+            list->SetPipelineState(stretch_.Get());
+            list->Dispatch((outputWidth_ + 7) / 8, (outputHeight_ + 7) / 8, 1);
         }
+        for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        list->ResourceBarrier(2, barriers);
         SubmitList(value);
     }
 

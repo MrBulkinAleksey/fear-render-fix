@@ -65,3 +65,16 @@ void Finish(uint3 id : SV_DispatchThreadID)
     const float4 color = upscaled[id.xy];
     outputBgra[id.xy] = float4(color.b, color.g, color.r, 1);
 }
+
+SamplerState linearClamp : register(s0);
+
+// The scene itself stretched to the output, when FSR can't run on a frame. Bytes stay in the back buffer's order.
+[numthreads(8, 8, 1)]
+void Stretch(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    outputBgra.GetDimensions(width, height);
+    if (id.x >= width || id.y >= height) return;
+    const float2 uv = (float2(id.xy) + 0.5) / float2(width, height);
+    outputBgra[id.xy] = float4(sceneBgra.SampleLevel(linearClamp, uv, 0).rgb, 1);
+}

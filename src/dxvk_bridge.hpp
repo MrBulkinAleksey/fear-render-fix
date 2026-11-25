@@ -215,6 +215,8 @@ public:
     bool Ready() const { return images_[fsr_link::Output].image != VK_NULL_HANDLE; }
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
+    uint32_t OutputWidth() const { return outputWidth_; }
+    uint32_t OutputHeight() const { return outputHeight_; }
 
     // The textures and fences of a Configure answer. The game owns the handles and closes them, imported or not.
     bool Import(fsr_link::Shared& shared, uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight)

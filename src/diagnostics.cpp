@@ -131,6 +131,349 @@ void Log(const char* format, ...)
     WriteFile(logFile, line, static_cast<DWORD>(length), &written, nullptr);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Upscaling to the screen. The swap chain gets the output size while the game renders at the resolution it chose into a
+// stand-in back buffer and depth buffer of that size, which it gets in place of the real ones. FSR fills the real back
+// buffer at the copy of the finished scene; what the game draws after it (the HUD) goes to a transparent layer that is
+// laid over FSR's output at Present. A frame without FSR is stretched from the stand-in.
+
+struct RenderScale {
+    bool wanted = false;                       // ini [FSR] Upscale
+    UINT requestedWidth = 0;                   // ini, 0 = the screen (fullscreen) or the window's client area
+    UINT requestedHeight = 0;
+    bool createSeen = false;                   // the game's CreateDevice came through the hook
+    bool active = false;
+    IDirect3DDevice9* device = nullptr;
+    UINT renderWidth = 0, renderHeight = 0, outputWidth = 0, outputHeight = 0;
+    IDirect3DSurface9* standIn = nullptr;      // the game's back buffer
+    IDirect3DSurface9* standInDepth = nullptr; // the game's automatic depth buffer
+    IDirect3DTexture9* hud = nullptr;          // what is drawn after FSR, premultiplied over transparent black
+    IDirect3DSurface9* hudSurface = nullptr;
+    IDirect3DStateBlock9* state = nullptr;     // the game's state around the HUD composite
+    bool hudPhase = false;
+    unsigned hudFailures = 0;
+};
+
+RenderScale scale;
+IDirect3D9Vtbl originalD3d;
+
+bool LiveWroteOutput();
+
+// The real swap chain for the game's parameters, when there is a larger output to upscale to
+bool ScaledParameters(IDirect3D9* d3d, UINT adapter, HWND focus, const D3DPRESENT_PARAMETERS& game, D3DPRESENT_PARAMETERS& real)
+{
+    real = game;
+    if (!scale.wanted) return false;
+    D3DDISPLAYMODE mode{};
+    const bool haveMode = SUCCEEDED(IDirect3D9_GetAdapterDisplayMode(d3d, adapter, &mode));
+    UINT width = scale.requestedWidth, height = scale.requestedHeight;
+    if (!width || !height) {
+        width = height = 0;
+        if (!game.Windowed && haveMode) {
+            width = mode.Width;
+            height = mode.Height;
+        } else if (game.Windowed) {
+            RECT client{};
+            const HWND window = game.hDeviceWindow ? game.hDeviceWindow : focus;
+            if (window && GetClientRect(window, &client)) {
+                width = static_cast<UINT>(client.right);
+                height = static_cast<UINT>(client.bottom);
+            }
+        }
+    }
+    const char* skip = nullptr;
+    if (game.MultiSampleType != D3DMULTISAMPLE_NONE) skip = "multisampling";
+    else if (!game.BackBufferWidth || !game.BackBufferHeight) skip = "default-size";
+    else if (width <= game.BackBufferWidth || height <= game.BackBufferHeight) skip = "output-not-larger";
+    else if (!fsr_live::ValidSize(game.BackBufferWidth, game.BackBufferHeight) || width > fsr_live::MaxOutputExtent ||
+        height > fsr_live::MaxOutputExtent || width > 3 * game.BackBufferWidth || height > 3 * game.BackBufferHeight) skip = "ratio";
+    Log("status stage=render-scale game=%ux%u windowed=%d format=%u auto_depth=%d:%u refresh=%u output=%ux%u%s%s",
+        game.BackBufferWidth, game.BackBufferHeight, game.Windowed, unsigned(game.BackBufferFormat), game.EnableAutoDepthStencil,
+        unsigned(game.AutoDepthStencilFormat), game.FullScreen_RefreshRateInHz, width, height, skip ? " skip=" : "", skip ? skip : "");
+    if (skip) return false;
+    real.BackBufferWidth = width;
+    real.BackBufferHeight = height;
+    real.EnableAutoDepthStencil = FALSE;
+    real.Flags &= ~DWORD(D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL);
+    if (!real.Windowed) real.FullScreen_RefreshRateInHz = haveMode && width == mode.Width && height == mode.Height ? mode.RefreshRate : 0;
+    return true;
+}
+
+void EndScale()
+{
+    for (auto** surface : {&scale.standIn, &scale.standInDepth, &scale.hudSurface}) {
+        if (*surface) IDirect3DSurface9_Release(*surface);
+        *surface = nullptr;
+    }
+    if (scale.hud) IDirect3DTexture9_Release(scale.hud);
+    scale.hud = nullptr;
+    if (scale.state) IDirect3DStateBlock9_Release(scale.state);
+    scale.state = nullptr;
+    scale.active = false;
+    scale.hudPhase = false;
+}
+
+// The stand-ins of a device whose swap chain was made with ScaledParameters, bound in place of the real ones
+bool BeginScale(IDirect3DDevice9* device, const D3DPRESENT_PARAMETERS& game, const D3DPRESENT_PARAMETERS& real)
+{
+    EndScale();
+    scale.device = device;
+    IDirect3DSurface9* backBuffer = nullptr;
+    D3DSURFACE_DESC desc{};
+    if (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) || !backBuffer) return false;
+    const HRESULT described = IDirect3DSurface9_GetDesc(backBuffer, &desc);
+    IDirect3DSurface9_Release(backBuffer);
+    if (FAILED(described)) return false;
+
+    const UINT width = game.BackBufferWidth, height = game.BackBufferHeight;
+    HRESULT result = IDirect3DDevice9_CreateRenderTarget(device, width, height, desc.Format, D3DMULTISAMPLE_NONE, 0,
+        (game.Flags & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER) != 0, &scale.standIn, nullptr);
+    if (SUCCEEDED(result) && game.EnableAutoDepthStencil) {
+        result = IDirect3DDevice9_CreateDepthStencilSurface(device, width, height, game.AutoDepthStencilFormat, D3DMULTISAMPLE_NONE,
+            0, (game.Flags & D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL) != 0, &scale.standInDepth, nullptr);
+    }
+    if (SUCCEEDED(result)) {
+        result = IDirect3DDevice9_CreateTexture(device, width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+            &scale.hud, nullptr);
+    }
+    if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(scale.hud, 0, &scale.hudSurface);
+    if (SUCCEEDED(result)) result = original.SetRenderTarget(device, 0, scale.standIn);
+    if (SUCCEEDED(result)) result = original.SetDepthStencilSurface(device, scale.standInDepth);
+    if (FAILED(result)) {
+        Log("error stage=render-scale-stand-ins hresult=0x%08X", unsigned(result));
+        EndScale();
+        return false;
+    }
+    scale.renderWidth = width;
+    scale.renderHeight = height;
+    scale.outputWidth = real.BackBufferWidth;
+    scale.outputHeight = real.BackBufferHeight;
+    scale.active = true;
+    Log("status stage=render-scale-on render=%ux%u output=%ux%u format=%u", width, height, scale.outputWidth, scale.outputHeight,
+        unsigned(desc.Format));
+    return true;
+}
+
+// The game's view of its parameters after the real swap chain was made
+void GameParameters(D3DPRESENT_PARAMETERS* params, const D3DPRESENT_PARAMETERS& game, const D3DPRESENT_PARAMETERS& real)
+{
+    *params = game;
+    params->BackBufferCount = real.BackBufferCount;
+    if (params->BackBufferFormat == D3DFMT_UNKNOWN) params->BackBufferFormat = real.BackBufferFormat;
+}
+
+HRESULT WINAPI ObserveCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
+    D3DPRESENT_PARAMETERS* params, IDirect3DDevice9** result)
+{
+    scale.createSeen = true;
+    D3DPRESENT_PARAMETERS real{};
+    if (params && result && ScaledParameters(d3d, adapter, focus, *params, real)) {
+        const D3DPRESENT_PARAMETERS game = *params;
+        HRESULT created = originalD3d.CreateDevice(d3d, adapter, type, focus, flags, &real, result);
+        if (SUCCEEDED(created) && *result) {
+            if (BeginScale(*result, game, real)) {
+                GameParameters(params, game, real);
+                return created;
+            }
+            IDirect3DDevice9_Release(*result);
+            *result = nullptr;
+        }
+        Log("error stage=render-scale-create hresult=0x%08X", unsigned(created));
+        *params = game;
+    }
+    return originalD3d.CreateDevice(d3d, adapter, type, focus, flags, params, result);
+}
+
+HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params)
+{
+    // Reset fails while a default pool resource or a state block of the device lives
+    if (device == scale.device) EndScale();
+    D3DPRESENT_PARAMETERS real{};
+    IDirect3D9* d3d = nullptr;
+    D3DDEVICE_CREATION_PARAMETERS creation{};
+    if (params && SUCCEEDED(IDirect3DDevice9_GetDirect3D(device, &d3d)) && d3d) {
+        const bool scaled = SUCCEEDED(IDirect3DDevice9_GetCreationParameters(device, &creation)) &&
+            ScaledParameters(d3d, creation.AdapterOrdinal, creation.hFocusWindow, *params, real);
+        IDirect3D9_Release(d3d);
+        if (scaled) {
+            const D3DPRESENT_PARAMETERS game = *params;
+            const HRESULT reset = original.Reset(device, &real);
+            if (SUCCEEDED(reset) && BeginScale(device, game, real)) {
+                GameParameters(params, game, real);
+                return reset;
+            }
+            EndScale();
+            Log("error stage=render-scale-reset hresult=0x%08X", unsigned(reset));
+            *params = game;
+        }
+    }
+    return original.Reset(device, params);
+}
+
+HRESULT WINAPI ObserveGetBackBuffer(IDirect3DDevice9* device, UINT swapChain, UINT index, D3DBACKBUFFER_TYPE type,
+    IDirect3DSurface9** surface)
+{
+    if (scale.active && device == scale.device && swapChain == 0 && index == 0 && surface) {
+        IDirect3DSurface9_AddRef(scale.standIn);
+        *surface = scale.standIn;
+        return D3D_OK;
+    }
+    return original.GetBackBuffer(device, swapChain, index, type, surface);
+}
+
+HRESULT WINAPI ObserveGetRenderTarget(IDirect3DDevice9* device, DWORD slot, IDirect3DSurface9** surface)
+{
+    const HRESULT result = original.GetRenderTarget(device, slot, surface);
+    if (SUCCEEDED(result) && slot == 0 && scale.hudPhase && device == scale.device && *surface == scale.hudSurface) {
+        IDirect3DSurface9_Release(*surface);
+        IDirect3DSurface9_AddRef(scale.standIn);
+        *surface = scale.standIn;
+    }
+    return result;
+}
+
+// The scene is final: the game's back buffer becomes the transparent HUD layer
+void ScaleAfterCopy(IDirect3DDevice9* device, IDirect3DSurface9* source)
+{
+    if (!scale.active || device != scale.device || scale.hudPhase || source != scale.standIn || !LiveWroteOutput()) return;
+    scale.hudPhase = true;
+    IDirect3DSurface9* current = nullptr;
+    if (FAILED(original.GetRenderTarget(device, 0, &current)) || !current) return;
+    const bool bound = current == scale.standIn;
+    D3DVIEWPORT9 viewport{};
+    DWORD scissor = FALSE;
+    IDirect3DDevice9_GetViewport(device, &viewport);
+    IDirect3DDevice9_GetRenderState(device, D3DRS_SCISSORTESTENABLE, &scissor);
+    original.SetRenderTarget(device, 0, scale.hudSurface);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, FALSE);
+    IDirect3DDevice9_Clear(device, 0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, scissor);
+    // When the game has another target bound, the layer takes the back buffer's place once the game binds it
+    if (!bound) original.SetRenderTarget(device, 0, current);
+    IDirect3DSurface9_Release(current);
+    IDirect3DDevice9_SetViewport(device, &viewport);
+}
+
+// Coverage for the HUD layer: alpha accumulates as "over" for blended draws, stays for additive ones, is 1 for opaque
+// ones; the colour blend stays the game's
+class HudDraw {
+public:
+    explicit HudDraw(IDirect3DDevice9* device)
+    {
+        if (!scale.hudPhase || device != scale.device) return;
+        device_ = device;
+        for (unsigned i = 0; i < Count; ++i) IDirect3DDevice9_GetRenderState(device, States[i], &saved_[i]);
+        const DWORD blend = saved_[0], destination = saved_[2];
+        if (!blend) {
+            Set(D3DRS_ALPHABLENDENABLE, TRUE);
+            Set(D3DRS_SRCBLEND, D3DBLEND_ONE);
+            Set(D3DRS_DESTBLEND, D3DBLEND_ZERO);
+            Set(D3DRS_SRCBLENDALPHA, D3DBLEND_BLENDFACTOR);
+            Set(D3DRS_DESTBLENDALPHA, D3DBLEND_ZERO);
+            Set(D3DRS_BLENDFACTOR, 0xffffffff);
+        } else if (destination == D3DBLEND_ONE) {
+            Set(D3DRS_SRCBLENDALPHA, D3DBLEND_ZERO);
+            Set(D3DRS_DESTBLENDALPHA, D3DBLEND_ONE);
+        } else {
+            Set(D3DRS_SRCBLENDALPHA, D3DBLEND_ONE);
+            Set(D3DRS_DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
+        }
+        Set(D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
+        Set(D3DRS_COLORWRITEENABLE, saved_[3] | D3DCOLORWRITEENABLE_ALPHA);
+    }
+
+    ~HudDraw()
+    {
+        if (!device_) return;
+        for (unsigned i = 0; i < Count; ++i) IDirect3DDevice9_SetRenderState(device_, States[i], saved_[i]);
+    }
+
+    HudDraw(const HudDraw&) = delete;
+    HudDraw& operator=(const HudDraw&) = delete;
+
+private:
+    static constexpr unsigned Count = 8;
+    static constexpr D3DRENDERSTATETYPE States[Count] = {D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND,
+        D3DRS_COLORWRITEENABLE, D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_SRCBLENDALPHA, D3DRS_DESTBLENDALPHA, D3DRS_BLENDFACTOR};
+    IDirect3DDevice9* device_ = nullptr;
+    DWORD saved_[Count]{};
+
+    void Set(D3DRENDERSTATETYPE state, DWORD value) { IDirect3DDevice9_SetRenderState(device_, state, value); }
+};
+
+// The HUD layer, premultiplied, over FSR's output in the real back buffer
+bool DrawHud(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer)
+{
+    if (!scale.state && FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_ALL, &scale.state))) {
+        scale.state = nullptr;
+        return false;
+    }
+    if (FAILED(IDirect3DStateBlock9_Capture(scale.state))) return false;
+    D3DVIEWPORT9 viewport{};
+    IDirect3DDevice9_GetViewport(device, &viewport);
+    IDirect3DSurface9* depth = nullptr;
+    IDirect3DDevice9_GetDepthStencilSurface(device, &depth);
+
+    original.SetRenderTarget(device, 0, backBuffer);
+    original.SetDepthStencilSurface(device, nullptr);
+    IDirect3DDevice9_SetVertexShader(device, nullptr);
+    IDirect3DDevice9_SetPixelShader(device, nullptr);
+    IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_TEX1);
+    IDirect3DDevice9_SetTexture(device, 0, reinterpret_cast<IDirect3DBaseTexture9*>(scale.hud));
+    const std::pair<D3DTEXTURESTAGESTATETYPE, DWORD> stages[] = {
+        {D3DTSS_COLOROP, D3DTOP_SELECTARG1}, {D3DTSS_COLORARG1, D3DTA_TEXTURE}, {D3DTSS_ALPHAOP, D3DTOP_SELECTARG1},
+        {D3DTSS_ALPHAARG1, D3DTA_TEXTURE}, {D3DTSS_TEXCOORDINDEX, 0}, {D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE}};
+    for (const auto& [state, value] : stages) IDirect3DDevice9_SetTextureStageState(device, 0, state, value);
+    IDirect3DDevice9_SetTextureStageState(device, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    IDirect3DDevice9_SetTextureStageState(device, 1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    const std::pair<D3DSAMPLERSTATETYPE, DWORD> samplers[] = {
+        {D3DSAMP_MINFILTER, D3DTEXF_LINEAR}, {D3DSAMP_MAGFILTER, D3DTEXF_LINEAR}, {D3DSAMP_MIPFILTER, D3DTEXF_NONE},
+        {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP}, {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}, {D3DSAMP_SRGBTEXTURE, FALSE}};
+    for (const auto& [state, value] : samplers) IDirect3DDevice9_SetSamplerState(device, 0, state, value);
+    const std::pair<D3DRENDERSTATETYPE, DWORD> states[] = {
+        {D3DRS_ZENABLE, FALSE}, {D3DRS_ZWRITEENABLE, FALSE}, {D3DRS_ALPHATESTENABLE, FALSE}, {D3DRS_ALPHABLENDENABLE, TRUE},
+        {D3DRS_SRCBLEND, D3DBLEND_ONE}, {D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA}, {D3DRS_BLENDOP, D3DBLENDOP_ADD},
+        {D3DRS_SEPARATEALPHABLENDENABLE, FALSE}, {D3DRS_CULLMODE, D3DCULL_NONE}, {D3DRS_STENCILENABLE, FALSE},
+        {D3DRS_FOGENABLE, FALSE}, {D3DRS_LIGHTING, FALSE}, {D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_COLORWRITEENABLE, 0xf},
+        {D3DRS_SRGBWRITEENABLE, FALSE}, {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_CLIPPLANEENABLE, 0}};
+    for (const auto& [state, value] : states) IDirect3DDevice9_SetRenderState(device, state, value);
+
+    struct Vertex {
+        float x, y, z, rhw, u, v;
+    };
+    const float right = float(scale.outputWidth) - 0.5f, bottom = float(scale.outputHeight) - 0.5f;
+    const Vertex quad[4] = {
+        {-0.5f, -0.5f, 0, 1, 0, 0}, {right, -0.5f, 0, 1, 1, 0}, {-0.5f, bottom, 0, 1, 0, 1}, {right, bottom, 0, 1, 1, 1}};
+    const HRESULT drawn = original.DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vertex));
+
+    IDirect3DStateBlock9_Apply(scale.state);
+    original.SetRenderTarget(device, 0, scale.standIn);
+    original.SetDepthStencilSurface(device, depth);
+    if (depth) IDirect3DSurface9_Release(depth);
+    IDirect3DDevice9_SetViewport(device, &viewport);
+    return SUCCEEDED(drawn);
+}
+
+// At Present: the real back buffer gets the frame
+void ScalePresent(IDirect3DDevice9* device)
+{
+    static bool missedReported = false;
+    if (scale.wanted && !scale.createSeen && !missedReported) {
+        missedReported = true;
+        Log("error stage=render-scale reason=device-created-before-hooks");
+    }
+    if (!scale.active || device != scale.device) return;
+    IDirect3DSurface9* backBuffer = nullptr;
+    if (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) || !backBuffer) return;
+    if (scale.hudPhase) {
+        scale.hudPhase = false;
+        if (!DrawHud(device, backBuffer) && scale.hudFailures++ < 3) Log("error stage=render-scale-hud");
+    } else {
+        original.StretchRect(device, scale.standIn, nullptr, backBuffer, nullptr, D3DTEXF_LINEAR);
+    }
+    IDirect3DSurface9_Release(backBuffer);
+}
+
 const char* EventName(EventKind kind)
 {
     switch (kind) {
@@ -171,6 +514,8 @@ bool BeginObservation(IDirect3DDevice9* device)
 
 HRESULT WINAPI ObserveRenderTarget(IDirect3DDevice9* device, DWORD slot, IDirect3DSurface9* surface)
 {
+    // After the scene the game's back buffer is the HUD layer
+    if (slot == 0 && scale.hudPhase && device == scale.device && surface == scale.standIn) surface = scale.hudSurface;
     const HRESULT result = original.SetRenderTarget(device, slot, surface);
     if (SUCCEEDED(result) && BeginObservation(device)) {
         RecordSurface(EventKind::RenderTarget, surface, slot);
@@ -227,6 +572,7 @@ HRESULT WINAPI ObserveCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, 
 {
     LiveBeforeCopy(device, source, sourceRect, destination);
     const HRESULT result = original.StretchRect(device, source, sourceRect, destination, destinationRect, filter);
+    if (SUCCEEDED(result)) ScaleAfterCopy(device, source);
     if (SUCCEEDED(result) && BeginObservation(device)) {
         RecordSurface(EventKind::CopySource, source);
         RecordSurface(EventKind::CopyDestination, destination);
@@ -371,6 +717,7 @@ void ProbeDraw(IDirect3DDevice9* device)
 HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
 {
     ProbeDraw(device);
+    const HudDraw hud(device);
     return original.DrawPrimitive(device, type, start, count);
 }
 
@@ -378,6 +725,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     UINT minIndex, UINT vertices, UINT start, UINT count)
 {
     ProbeDraw(device);
+    const HudDraw hud(device);
     return original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
 }
 
@@ -385,6 +733,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
     const void* vertices, UINT stride)
 {
     ProbeDraw(device);
+    const HudDraw hud(device);
     return original.DrawPrimitiveUP(device, type, count, vertices, stride);
 }
 
@@ -392,6 +741,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
     UINT vertices, UINT count, const void* indices, D3DFORMAT format, const void* data, UINT stride)
 {
     ProbeDraw(device);
+    const HudDraw hud(device);
     return original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
 }
 
@@ -745,6 +1095,7 @@ struct LiveFsr {
     fsr_live::CameraConstants camera{};
     bool cameraSeen = false;
     bool evaluated = false;
+    bool wroteOutput = false;      // FSR's output goes into the back buffer this frame
     bool backBufferChecked = false;
 
     // Since the last statistics line
@@ -757,6 +1108,11 @@ LiveFsr& live = *new LiveFsr; // never destroyed: the helper outlives nothing at
 bool LiveActive()
 {
     return live.enabled && !live.failed;
+}
+
+bool LiveWroteOutput()
+{
+    return live.wroteOutput;
 }
 
 // This frame's back buffer, looked up at its first use: with several buffers each frame renders into the next one
@@ -833,7 +1189,7 @@ void LiveFail(const char* stage, const char* reason, long code, const char* mess
     live.helper.Stop();
 }
 
-bool LiveReady(IDirect3DDevice9* device)
+bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
 {
     if (live.device != device) {
         // A new device: the bridge of the old one is abandoned, its Vulkan device may be gone
@@ -861,24 +1217,27 @@ bool LiveReady(IDirect3DDevice9* device)
         live.helperStarted = true;
         Log("status stage=fsr-helper-ready adapter=\"%s\"", live.helper.Message());
     }
-    if (live.bridge->Width() != live.width || live.bridge->Height() != live.height) {
+    if (live.bridge->Width() != live.width || live.bridge->Height() != live.height ||
+        live.bridge->OutputWidth() != outputWidth || live.bridge->OutputHeight() != outputHeight) {
         if (!live.helper.Collect(2000)) {
             LiveFail("configure", live.helper.failure, static_cast<long>(live.helper.error), live.helper.Message());
             return false;
         }
         auto& shared = *live.helper.shared;
-        shared.width = shared.outputWidth = live.width;
-        shared.height = shared.outputHeight = live.height;
+        shared.width = live.width;
+        shared.height = live.height;
+        shared.outputWidth = outputWidth;
+        shared.outputHeight = outputHeight;
         if (!live.helper.Call(fsr_link::Command::Configure, 10000)) {
             LiveFail("configure", live.helper.failure, static_cast<long>(live.helper.error), live.helper.Message());
             return false;
         }
-        if (!live.bridge->Import(shared, live.width, live.height, live.width, live.height)) {
+        if (!live.bridge->Import(shared, live.width, live.height, outputWidth, outputHeight)) {
             LiveFail("import", live.bridge->failure, live.bridge->result);
             return false;
         }
         live.reset = true;
-        Log("status stage=fsr-configured width=%u height=%u", live.width, live.height);
+        Log("status stage=fsr-configured width=%u height=%u output=%ux%u", live.width, live.height, outputWidth, outputHeight);
     }
     return true;
 }
@@ -899,7 +1258,11 @@ void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const R
 
     LARGE_INTEGER start{};
     QueryPerformanceCounter(&start);
-    if (!LiveReady(device)) return;
+    // Upscaling: FSR writes the real back buffer, the game's is the stand-in it rendered into
+    const bool scaled = scale.active && device == scale.device && source == scale.standIn;
+    const UINT outputWidth = scaled ? scale.outputWidth : live.width;
+    const UINT outputHeight = scaled ? scale.outputHeight : live.height;
+    if (!LiveReady(device, outputWidth, outputHeight)) return;
     // The helper took the request before; it answers once its GPU work for it is queued
     if (!live.helper.Collect(2000)) {
         LiveFail("evaluate", live.helper.failure, static_cast<long>(live.helper.error), live.helper.Message());
@@ -907,8 +1270,12 @@ void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const R
     }
 
     const std::uint64_t value = live.value + 1;
+    IDirect3DSurface9* target = source;
+    if (scaled && (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target)) || !target)) return;
     live.bridge->Flush();
-    if (!live.bridge->SubmitFrame(source, live.packedDepth, source, value)) {
+    const bool submitted = live.bridge->SubmitFrame(source, live.packedDepth, target, value);
+    if (scaled) IDirect3DSurface9_Release(target);
+    if (!submitted) {
         static unsigned reported = 0;
         if (reported++ < 5) Log("error stage=fsr-submit reason=%s code=%d", live.bridge->failure, live.bridge->result);
         live.reset = true;
@@ -932,6 +1299,7 @@ void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const R
         return;
     }
     live.reset = false;
+    live.wroteOutput = true;
     ++live.evaluatedFrames;
 
     LARGE_INTEGER end{};
@@ -970,6 +1338,7 @@ void LiveEndFrame(bool togglePressed)
         }
     }
     live.evaluated = false;
+    live.wroteOutput = false;
     live.cameraSeen = false;
     live.backBuffer = nullptr;
     live.width = live.height = 0;
@@ -1057,6 +1426,7 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
 HRESULT WINAPI ObservePresent(IDirect3DDevice9* device, const RECT* source, const RECT* destination,
     HWND window, const RGNDATA* dirtyRegion)
 {
+    ScalePresent(device);
     FrameBoundary(device, true);
     return original.Present(device, source, destination, window, dirtyRegion);
 }
@@ -1079,12 +1449,13 @@ bool InstallHook(Method& slot, Method expected, Method hook)
     return previous == reinterpret_cast<void*>(expected);
 }
 
-IDirect3DDevice9Vtbl* GetDeviceTable(HMODULE d3d9)
+IDirect3DDevice9Vtbl* GetDeviceTable(HMODULE d3d9, IDirect3D9Vtbl*& d3dTable)
 {
     auto createD3d = reinterpret_cast<IDirect3D9* (WINAPI*)(UINT)>(GetProcAddress(d3d9, "Direct3DCreate9"));
     if (!createD3d) return nullptr;
     IDirect3D9* d3d = createD3d(D3D_SDK_VERSION);
     if (!d3d) return nullptr;
+    d3dTable = d3d->lpVtbl;
 
     // DXVK shares the COM table between devices. A hidden device finds it even if FEAR has already created its device.
     HWND window = CreateWindowExW(0, L"STATIC", L"FEAR Render Diagnostics", WS_POPUP,
@@ -1139,7 +1510,8 @@ DWORD WINAPI Initialize(void* self)
         return 0;
     }
 
-    IDirect3DDevice9Vtbl* table = GetDeviceTable(d3d9);
+    IDirect3D9Vtbl* d3dTable = nullptr;
+    IDirect3DDevice9Vtbl* table = GetDeviceTable(d3d9, d3dTable);
     if (!table) {
         FreeLibrary(d3d9);
         return 0;
@@ -1152,8 +1524,28 @@ DWORD WINAPI Initialize(void* self)
         return 0;
     }
 
+    if (SiblingPath(pluginModule, L"FEAR.RenderDiagnostics.ini", path)) {
+        QueryPerformanceFrequency(&live.frequency);
+        wchar_t sharpness[32]{};
+        GetPrivateProfileStringW(L"FSR", L"Sharpness", L"0", sharpness, 32, path);
+        const float value = std::wcstof(sharpness, nullptr);
+        live.sharpness = std::isfinite(value) ? std::fmin(std::fmax(value, 0.0f), 1.0f) : 0.0f;
+        live.enabled = GetPrivateProfileIntW(L"FSR", L"Enabled", 0, path) != 0;
+        scale.wanted = GetPrivateProfileIntW(L"FSR", L"Upscale", 0, path) != 0;
+        scale.requestedWidth = GetPrivateProfileIntW(L"FSR", L"OutputWidth", 0, path);
+        scale.requestedHeight = GetPrivateProfileIntW(L"FSR", L"OutputHeight", 0, path);
+        Log("status stage=fsr-settings enabled=%d sharpness=%.2f upscale=%d output=%ux%u", live.enabled, live.sharpness,
+            scale.wanted, scale.requestedWidth, scale.requestedHeight);
+    }
+
     AcquireSRWLockExclusive(&captureLock);
     original = *table;
+    originalD3d = *d3dTable;
+    const bool reset = InstallHook(table->Reset, original.Reset, ObserveReset);
+    const bool backBuffer = InstallHook(table->GetBackBuffer, original.GetBackBuffer, ObserveGetBackBuffer);
+    const bool getTarget = InstallHook(table->GetRenderTarget, original.GetRenderTarget, ObserveGetRenderTarget);
+    const bool create = InstallHook(d3dTable->CreateDevice, originalD3d.CreateDevice, ObserveCreateDevice);
+    Log("status stage=scale-hooks create_device=%d reset=%d get_back_buffer=%d get_render_target=%d", create, reset, backBuffer, getTarget);
     const bool rt = InstallHook(table->SetRenderTarget, original.SetRenderTarget, ObserveRenderTarget);
     const bool depth = InstallHook(table->SetDepthStencilSurface, original.SetDepthStencilSurface, ObserveDepthStencil);
     const bool texture = InstallHook(table->SetTexture, original.SetTexture, ObserveTexture);
@@ -1170,13 +1562,6 @@ DWORD WINAPI Initialize(void* self)
     ReleaseSRWLockExclusive(&captureLock);
 
     if (SiblingPath(pluginModule, L"FEAR.RenderDiagnostics.ini", path)) {
-        QueryPerformanceFrequency(&live.frequency);
-        wchar_t sharpness[32]{};
-        GetPrivateProfileStringW(L"FSR", L"Sharpness", L"0", sharpness, 32, path);
-        const float value = std::wcstof(sharpness, nullptr);
-        live.sharpness = std::isfinite(value) ? std::fmin(std::fmax(value, 0.0f), 1.0f) : 0.0f;
-        live.enabled = GetPrivateProfileIntW(L"FSR", L"Enabled", 0, path) != 0;
-        Log("status stage=fsr-settings enabled=%d sharpness=%.2f", live.enabled, live.sharpness);
         const unsigned port = GetPrivateProfileIntW(L"Live", L"Port", 0, path);
         if (port > 0 && port <= 65535) {
             const bool listening = live_server::Start(pluginModule, port);

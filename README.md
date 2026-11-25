@@ -81,7 +81,9 @@ The replay reads back two gameplay frames and saves a separate BMP preview. The 
 
 ### FSR on every frame
 
-With `[FSR] Enabled = 1` in `FEAR.RenderDiagnostics.ini` and the helper in `plugins/fsr/`, the plugin runs FSR 3.1 on each frame at the game's resolution (native anti-aliasing; no camera jitter yet, so it mostly smooths over time). `Ctrl+Shift+F10` turns it on and off. It needs DXVK on Windows and Sikkmod's soft shadows, whose packed depth it decodes.
+With `[FSR] Enabled = 1` in `FEAR.RenderDiagnostics.ini` and the helper in `plugins/fsr/`, the plugin runs FSR 3.1 on each frame. `Ctrl+Shift+F10` turns it on and off. It needs DXVK on Windows and Sikkmod's soft shadows, whose packed depth it decodes. Camera jitter is not there yet, so FSR reconstructs less detail than it could.
+
+With `Upscale = 1` the swap chain gets the screen's size (or `OutputWidth` × `OutputHeight`) while the game renders at the resolution chosen in its options into a stand-in back buffer and depth buffer of that size. FSR writes the upscaled scene into the real back buffer. The HUD, drawn after the scene, goes to a transparent layer of the game's size, which is stretched over FSR's output at Present. Frames without FSR (menus, loading, FSR off) are stretched. The render log's `render-scale` lines show the sizes, or why the game's resolution was kept.
 
 At the copy of the finished scene, before the HUD, the plugin copies the scene and the packed depth into textures it shares with `FEAR.FsrReplay.exe --serve` on DXVK's own Vulkan queue. The helper decodes depth and camera motion on the GPU, runs FSR and hands the result back through a shared fence. The game copies it into the back buffer. The CPU of neither process waits for the GPU.
 
