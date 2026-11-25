@@ -1360,6 +1360,7 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
             IDirect3DBaseTexture9_Release(texture);
         }
     }
+    detailRelief = std::max(detailRelief, detailSettings.reliefMin);
     return strength;
 }
 
@@ -3401,6 +3402,7 @@ DWORD WINAPI Initialize(void* self)
         detailSettings.bumps = readFloat(L"DetailBumps", 0.75f, 0.0f, 2.0f);
         detailSettings.floor = readFloat(L"DetailFloor", 0.5f, 0.0f, 1.0f);
         detailSettings.shiny = readFloat(L"DetailShiny", 0.15f, 0.0f, 1.0f);
+        detailSettings.reliefMin = readFloat(L"DetailReliefMin", 0.1f, 0.0f, 1.0f);
         bicubicEnabled = GetPrivateProfileIntW(L"TextureQuality", L"Bicubic", 1, path) != 0;
         specularAntialias = readFloat(L"SpecularAntialiasing", 1.0f, 0.0f, 8.0f);
         specularAntialiasLimit = readFloat(L"SpecularAntialiasingMax", 0.3f, 0.0f, 1.0f);

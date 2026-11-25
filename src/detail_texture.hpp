@@ -133,6 +133,7 @@ struct Settings {
     // The grain's relief catches any highlight: it fades out by the specular map's mean light alone, from much lower
     // than the colour's (FEAR's concrete has 0.07-0.14, a glossy painted cabinet 0.23)
     float reliefLow = 0.12f, reliefHigh = 0.25f;
+    float reliefMin = 0.1f; // the share of the relief every surface keeps: metal and paint just slightly rough
 };
 
 // Sikkmod's glass shaders (rigid and skeletal glass*.fxo) read the diffuse map as roughness: no grain on glass
