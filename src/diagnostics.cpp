@@ -2280,6 +2280,7 @@ bool PrepareContactConstants(const LocalLightTransforms& light, IDirect3DTexture
     contactConstants[5] = {24.0f, 2.8f, 0.65f, 1.25f};
     // The trace's step noise turns every frame while FSR accumulates frames, as Sikkmod's noise does
     contactConstants[2][3] = temporalNoiseEnabled && live.jitter ? temporal_noise::Offset(live.jitterIndex) : 0.0f;
+    contactConstants[3][3] = live.jitter ? 1.0f / 1.5f : 1.0f / 3.0f;
     return true;
 }
 

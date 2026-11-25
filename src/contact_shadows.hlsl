@@ -2,7 +2,8 @@
 sampler2D PackedDepth : register(s15);
 float4 FrameDepth : register(c210);   // inverse render size, clip depth scale, clip Z intercept
 float4 Light : register(c211);        // light clip X, Y, W, and the slope of clip Z from W
-float4 ClipToWorld[3] : register(c212); // maps clip X/Y/W differences to game units; [0].w: the frame's noise turn
+float4 ClipToWorld[3] : register(c212); // maps clip X/Y/W differences to game units; [0].w: the frame's noise turn,
+                                        // [1].w: 1 / the steps that make a full shadow
 float4 Contact : register(c215);      // length, thickness, strength, surface offset in game units
 
 float ClipW(float2 uv)
@@ -80,6 +81,7 @@ float4 ContactVisibility(float2 pixel : VPOS) : COLOR0
             occlusion += thicknessFade * (1 - 0.65 * t / reach);
         }
     }
-    // Several steps must agree for a full shadow: one step hitting by chance gave a hatched pattern on lit walls
-    return 1 - Contact.z * saturate(occlusion / 3) * sourceFade;
+    // Several steps must agree for a full shadow: one step hitting by chance gave a hatched pattern on lit walls.
+    // FSR averages the moving phase, so two are enough there; three without it.
+    return 1 - Contact.z * saturate(occlusion * ClipToWorld[1].w) * sourceFade;
 }
