@@ -123,10 +123,11 @@ struct Settings {
     float colourLow = 0.015f, colourHigh = 0.06f;
     float bumpsLow = 0.03f, bumpsHigh = 0.15f;
     float floor = 0.5f;
-    // A shiny material (plastic, paint, metal) takes none: from the specular map's gloss (mean alpha) and its level
-    // (mean light), the grain falls off between the low and high ends of either
+    // A shiny material (plastic, paint, metal) keeps only a little: from the specular map's gloss (mean alpha) and its
+    // level (mean light), the grain falls off between the low and high ends of either, down to the shiny share
     float glossLow = 0.35f, glossHigh = 0.65f;
     float shineLow = 0.25f, shineHigh = 0.5f;
+    float shiny = 0.15f; // the share of the grain a fully shiny material keeps: metal just slightly rough
 };
 
 // Sikkmod's glass shaders (rigid and skeletal glass*.fxo) read the diffuse map as roughness: no grain on glass

@@ -1330,7 +1330,7 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
     // Unread or unreadable (the scope's view): none; any readable surface keeps the floor
     if (colour < 0.0f && bumps < 0.0f) return 0.0f;
     float strength = std::max({detailSettings.floor, colour, bumps});
-    // A shiny material (plastic, paint, metal) takes none: its specular map's gloss or level is high
+    // A shiny material (plastic, paint, metal) keeps only a little: its specular map's gloss or level is high
     if (metadata.specularSampler >= 0) {
         IDirect3DBaseTexture9* texture = nullptr;
         if (SUCCEEDED(IDirect3DDevice9_GetTexture(device, metadata.specularSampler, &texture)) && texture) {
@@ -1339,7 +1339,7 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
                 const auto& s = detailSettings;
                 const float shiny = std::max(detail_texture::Smoothstep(s.glossLow, s.glossHigh, measured->gloss),
                     detail_texture::Smoothstep(s.shineLow, s.shineHigh, measured->shine));
-                strength *= 1.0f - shiny;
+                strength *= 1.0f - shiny * (1.0f - detailSettings.shiny);
                 if (fresh && detailScoresLogged < 64) {
                     ++detailScoresLogged;
                     Log("status stage=detail-texture-score map=specular gloss=%.4f shine=%.4f shiny=%.2f", measured->gloss,
@@ -3383,6 +3383,7 @@ DWORD WINAPI Initialize(void* self)
         detailSettings.albedo = readFloat(L"DetailAlbedo", 0.3f, 0.0f, 1.0f);
         detailSettings.bumps = readFloat(L"DetailBumps", 0.75f, 0.0f, 2.0f);
         detailSettings.floor = readFloat(L"DetailFloor", 0.5f, 0.0f, 1.0f);
+        detailSettings.shiny = readFloat(L"DetailShiny", 0.15f, 0.0f, 1.0f);
         bicubicEnabled = GetPrivateProfileIntW(L"TextureQuality", L"Bicubic", 1, path) != 0;
         specularAntialias = readFloat(L"SpecularAntialiasing", 1.0f, 0.0f, 8.0f);
         specularAntialiasLimit = readFloat(L"SpecularAntialiasingMax", 0.3f, 0.0f, 1.0f);
