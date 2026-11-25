@@ -730,6 +730,7 @@ private:
     D3DMATRIX projection_{};
 
     static void Unjittered(IDirect3DDevice9* device, std::uint64_t shader);
+    static void AfterCopy(IDirect3DDevice9* device);
 };
 
 HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
@@ -1127,8 +1128,9 @@ struct LiveFsr {
 
     // Since the last statistics line
     unsigned frames = 0, evaluatedFrames = 0, noDepth = 0, noCamera = 0, noCopy = 0;
-    unsigned jitteredDraws = 0, unjitteredDraws = 0;
+    unsigned jitteredDraws = 0, unjitteredDraws = 0, afterCopyDraws = 0;
     std::array<std::uint64_t, 8> unjitteredShaders{}; // vertex shaders drawing the scene without the shift, logged once
+    std::array<std::uint64_t, 8> afterCopyShaders{};  // vertex shaders of depth-tested draws after FSR's input, logged once
     double cpuMs = 0.0, cpuMaxMs = 0.0;
 };
 
@@ -1241,7 +1243,11 @@ void LiveProbe(IDirect3DDevice9* device)
 // perspective fixed-function projection, and taken back after the draw
 JitterDraw::JitterDraw(IDirect3DDevice9* device)
 {
-    if (!live.jitter || live.evaluated || !live.width || !LiveActive()) return;
+    if (!live.jitter || !live.width || !LiveActive()) return;
+    if (live.evaluated) {
+        AfterCopy(device);
+        return;
+    }
     IDirect3DSurface9* target = nullptr;
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
     D3DSURFACE_DESC desc{};
@@ -1307,10 +1313,38 @@ JitterDraw::~JitterDraw()
     else IDirect3DDevice9_SetVertexShaderConstantF(device_, register_, &saved_[0][0], 4);
 }
 
+void DescribeDraw(IDirect3DDevice9* device, std::uint64_t shader, std::array<std::uint64_t, 8>& logged, const char* stage);
+
 void JitterDraw::Unjittered(IDirect3DDevice9* device, std::uint64_t shader)
 {
     ++live.unjitteredDraws;
-    for (auto& known : live.unjitteredShaders) {
+    DescribeDraw(device, shader, live.unjitteredShaders, "fsr-unjittered");
+}
+
+// A depth-tested draw after FSR took the scene: it tests against this frame's shifted depth while the picture under it
+// is FSR's, which stays in place
+void JitterDraw::AfterCopy(IDirect3DDevice9* device)
+{
+    DWORD depth = 0;
+    if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ZENABLE, &depth)) || !depth) return;
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    D3DSURFACE_DESC desc{};
+    const HRESULT described = IDirect3DSurface9_GetDesc(target, &desc);
+    IDirect3DSurface9_Release(target);
+    if (FAILED(described) || desc.Width != live.width || desc.Height != live.height) return;
+    std::uint64_t hash = 0;
+    IDirect3DVertexShader9* vertexShader = nullptr;
+    if (SUCCEEDED(IDirect3DDevice9_GetVertexShader(device, &vertexShader)) && vertexShader) {
+        hash = LookupShader(vertexShader).hash;
+    }
+    ++live.afterCopyDraws;
+    DescribeDraw(device, hash, live.afterCopyShaders, "fsr-after-copy");
+}
+
+void DescribeDraw(IDirect3DDevice9* device, std::uint64_t shader, std::array<std::uint64_t, 8>& logged, const char* stage)
+{
+    for (auto& known : logged) {
         if (known == shader + 1) return;
         if (known) continue;
         known = shader + 1;
@@ -1345,9 +1379,9 @@ void JitterDraw::Unjittered(IDirect3DDevice9* device, std::uint64_t shader)
             }
             IDirect3DVertexShader9_Release(vertexShader);
         }
-        Log("status stage=fsr-unjittered vertex_shader=0x%016llX%s pixel_shader=0x%016llX blend=%lu src=%lu dst=%lu "
+        Log("status stage=%s vertex_shader=0x%016llX%s pixel_shader=0x%016llX blend=%lu src=%lu dst=%lu "
             "z=%lu zwrite=%lu zfunc=%lu stencil=%lu colorwrite=0x%lX alphatest=%lu constants=%s",
-            static_cast<unsigned long long>(shader), shader ? "" : " fixed_function_orthographic=1",
+            stage, static_cast<unsigned long long>(shader), shader ? "" : " fixed_function=1",
             static_cast<unsigned long long>(pixelHash), state[0], state[1], state[2], state[3], state[4], state[5], state[6],
             state[7], state[8], constants[0] ? constants : "-");
         return;
@@ -1508,11 +1542,12 @@ void LiveEndFrame(bool togglePressed)
         }
         if (live.frames >= 600) {
             Log("status stage=fsr-stats frames=%u evaluated=%u no_scene_copy=%u no_depth=%u no_camera=%u game_cpu_ms=%.3f "
-                "game_cpu_max_ms=%.3f jittered_draws=%u unjittered_draws=%u",
+                "game_cpu_max_ms=%.3f jittered_draws=%u unjittered_draws=%u after_copy_depth_draws=%u",
                 live.frames, live.evaluatedFrames, live.noCopy, live.noDepth, live.noCamera,
-                live.evaluatedFrames ? live.cpuMs / live.evaluatedFrames : 0.0, live.cpuMaxMs, live.jitteredDraws, live.unjitteredDraws);
+                live.evaluatedFrames ? live.cpuMs / live.evaluatedFrames : 0.0, live.cpuMaxMs, live.jitteredDraws, live.unjitteredDraws,
+                live.afterCopyDraws);
             live.frames = live.evaluatedFrames = live.noCopy = live.noDepth = live.noCamera = 0;
-            live.jitteredDraws = live.unjitteredDraws = 0;
+            live.jitteredDraws = live.unjitteredDraws = live.afterCopyDraws = 0;
             live.cpuMs = live.cpuMaxMs = 0.0;
         }
     }
