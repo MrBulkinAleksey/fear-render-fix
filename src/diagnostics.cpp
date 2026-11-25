@@ -208,6 +208,7 @@ void ReleaseMotion()
     motion.cleared = motion.written = false;
 }
 bool indirectLightEnabled = false;
+unsigned indirectFrame = 0;
 float indirectLightStrength = 0.26f;
 bool reflectionFilterEnabled = false;
 reflection_filter::SceneCopy reflectionScene;
@@ -270,7 +271,7 @@ struct SceneFilterResources {
     IDirect3DSurface9* surface = nullptr;
     IDirect3DStateBlock9* state = nullptr;
     IDirect3DPixelShader9* shader = nullptr;
-    IDirect3DPixelShader9* indirect = nullptr;
+    IDirect3DPixelShader9* indirect[3]{}; // trace, temporal, composite
     bool ready = false;
     bool reported = false;
     bool indirectReported = false;
@@ -283,7 +284,8 @@ void ReleaseCas()
 {
     if (cas.state) IDirect3DStateBlock9_Release(cas.state);
     if (cas.shader) IDirect3DPixelShader9_Release(cas.shader);
-    if (cas.indirect) IDirect3DPixelShader9_Release(cas.indirect);
+    for (auto* shader : cas.indirect)
+        if (shader) IDirect3DPixelShader9_Release(shader);
     if (cas.surface) IDirect3DSurface9_Release(cas.surface);
     if (cas.input) IDirect3DTexture9_Release(cas.input);
     cas = {};
@@ -417,12 +419,14 @@ HRESULT WINAPI ObserveCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE typ
 }
 
 void ReleaseLiveDepth();
+void ReleaseIndirect();
 
 HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params)
 {
     // Reset fails while a default pool resource or a state block of the device lives
     if (device == scale.device) EndScale();
     if (device == cas.device) ReleaseCas();
+    ReleaseIndirect();
     ReleaseLiveDepth();
     contactShaders.Reset();
     vertexJitterShaders.Reset();
@@ -622,8 +626,7 @@ bool PrepareSceneFilter(IDirect3DDevice9* device, const D3DSURFACE_DESC& desc)
 
 // The scene target is already bound before the HUD. Keep the same target and depth attachment,
 // and sample a scratch copy so the pixel shader never reads the surface it writes to.
-void ApplySceneFilter(IDirect3DDevice9* device, IDirect3DSurface9* source,
-    IDirect3DTexture9* depth = nullptr, const float* indirectConstants = nullptr)
+void ApplySceneFilter(IDirect3DDevice9* device, IDirect3DSurface9* source)
 {
     IDirect3DSurface9* target = nullptr;
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
@@ -633,11 +636,11 @@ void ApplySceneFilter(IDirect3DDevice9* device, IDirect3DSurface9* source,
 
     D3DSURFACE_DESC desc{};
     if (FAILED(IDirect3DSurface9_GetDesc(source, &desc)) || !PrepareSceneFilter(device, desc)) return;
-    auto*& shader = depth ? cas.indirect : cas.shader;
-    bool& reported = depth ? cas.indirectReported : cas.reported;
-    const char* name = depth ? "indirect-light" : "cas";
+    auto*& shader = cas.shader;
+    bool& reported = cas.reported;
+    const char* name = "cas";
     if (!shader) {
-        const HRESULT created = IDirect3DDevice9_CreatePixelShader(device, depth ? IndirectLightPixelShader : CasPixelShader, &shader);
+        const HRESULT created = IDirect3DDevice9_CreatePixelShader(device, CasPixelShader, &shader);
         if (FAILED(created)) {
             if (!reported) Log("error stage=%s-shader hresult=0x%08X", name, unsigned(created));
             reported = true;
@@ -672,22 +675,152 @@ void ApplySceneFilter(IDirect3DDevice9* device, IDirect3DSurface9* source,
     IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, 0);
     IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
     original.SetTexture(device, 0, reinterpret_cast<IDirect3DBaseTexture9*>(cas.input));
-    if (depth) original.SetTexture(device, 1, reinterpret_cast<IDirect3DBaseTexture9*>(depth));
-    IDirect3DDevice9_SetPixelShaderConstantF(device, 0, depth ? indirectConstants : params, depth ? 3 : 1);
-    for (const auto& [state, value] : samplers) {
-        IDirect3DDevice9_SetSamplerState(device, 0, state, value);
-        if (depth) IDirect3DDevice9_SetSamplerState(device, 1, state, value);
-    }
+    IDirect3DDevice9_SetPixelShaderConstantF(device, 0, params, 1);
+    for (const auto& [state, value] : samplers) IDirect3DDevice9_SetSamplerState(device, 0, state, value);
     for (const auto& [state, value] : states) IDirect3DDevice9_SetRenderState(device, state, value);
     result = DrawFullscreenQuad(device, desc.Width, desc.Height);
 
     IDirect3DStateBlock9_Apply(cas.state);
     IDirect3DDevice9_SetViewport(device, &previous);
     if (!reported) {
-        if (SUCCEEDED(result)) Log("status stage=%s-active strength=%.3f size=%ux%u", name,
-            depth ? indirectLightStrength : casStrength, desc.Width, desc.Height);
+        if (SUCCEEDED(result)) Log("status stage=%s-active strength=%.3f size=%ux%u", name, casStrength, desc.Width, desc.Height);
         else Log("error stage=%s-draw hresult=0x%08X", name, unsigned(result));
         reported = true;
+    }
+}
+
+// The indirect light's half-resolution targets: this frame's trace and two histories, one read while the other is written
+struct IndirectTargets {
+    IDirect3DDevice9* device = nullptr;
+    UINT width = 0, height = 0;    // half of the render size
+    IDirect3DTexture9* textures[3]{};
+    IDirect3DSurface9* surfaces[3]{};
+    unsigned history = 1;          // the one holding the last frame's result; the other is written
+    bool historyValid = false;
+    bool failed = false;
+};
+IndirectTargets indirect;
+
+void ReleaseIndirect()
+{
+    for (unsigned i = 0; i < 3; ++i) {
+        if (indirect.surfaces[i]) IDirect3DSurface9_Release(indirect.surfaces[i]);
+        if (indirect.textures[i]) IDirect3DTexture9_Release(indirect.textures[i]);
+    }
+    indirect = {};
+}
+
+bool PrepareIndirect(IDirect3DDevice9* device, UINT width, UINT height)
+{
+    if (indirect.device == device && indirect.width == width && indirect.height == height) return !indirect.failed;
+    ReleaseIndirect();
+    indirect.device = device;
+    indirect.width = width;
+    indirect.height = height;
+    HRESULT result = S_OK;
+    for (unsigned i = 0; i < 3 && SUCCEEDED(result); ++i) {
+        result = IDirect3DDevice9_CreateTexture(device, width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F,
+            D3DPOOL_DEFAULT, &indirect.textures[i], nullptr);
+        if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(indirect.textures[i], 0, &indirect.surfaces[i]);
+    }
+    if (FAILED(result)) {
+        Log("error stage=indirect-light-targets hresult=0x%08X", unsigned(result));
+        ReleaseIndirect();
+        indirect.device = device;
+        indirect.width = width;
+        indirect.height = height;
+        indirect.failed = true;
+    }
+    return !indirect.failed;
+}
+
+// Trace and accumulate at half resolution, then add the bounce to the scene, which stays bound with its depth buffer
+void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* depth,
+    const float (&constants)[9][4], IDirect3DTexture9* objectMotion)
+{
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    const bool sceneStillBound = target == source;
+    IDirect3DSurface9_Release(target);
+    D3DSURFACE_DESC desc{};
+    if (!sceneStillBound || FAILED(IDirect3DSurface9_GetDesc(source, &desc)) || !PrepareSceneFilter(device, desc) ||
+        !PrepareIndirect(device, (desc.Width + 1) / 2, (desc.Height + 1) / 2)) return;
+    static const DWORD* const code[3] = {IndirectTracePixelShader, IndirectTemporalPixelShader, IndirectLightPixelShader};
+    for (unsigned i = 0; i < 3; ++i) {
+        if (cas.indirect[i]) continue;
+        const HRESULT created = IDirect3DDevice9_CreatePixelShader(device, code[i], &cas.indirect[i]);
+        if (FAILED(created)) {
+            if (!cas.indirectReported) Log("error stage=indirect-light-shader pass=%u hresult=0x%08X", i, unsigned(created));
+            cas.indirectReported = true;
+            return;
+        }
+    }
+    D3DVIEWPORT9 previous{};
+    HRESULT result = IDirect3DDevice9_GetViewport(device, &previous);
+    if (SUCCEEDED(result)) result = original.StretchRect(device, source, nullptr, cas.surface, nullptr, D3DTEXF_NONE);
+    if (SUCCEEDED(result)) result = IDirect3DStateBlock9_Capture(cas.state);
+    if (FAILED(result)) {
+        if (!cas.indirectReported) Log("error stage=indirect-light-input hresult=0x%08X", unsigned(result));
+        cas.indirectReported = true;
+        return;
+    }
+
+    const std::pair<D3DRENDERSTATETYPE, DWORD> states[] = {
+        {D3DRS_ZENABLE, FALSE}, {D3DRS_ZWRITEENABLE, FALSE}, {D3DRS_STENCILENABLE, FALSE}, {D3DRS_ALPHATESTENABLE, FALSE},
+        {D3DRS_ALPHABLENDENABLE, FALSE}, {D3DRS_CULLMODE, D3DCULL_NONE}, {D3DRS_FOGENABLE, FALSE}, {D3DRS_LIGHTING, FALSE},
+        {D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_COLORWRITEENABLE, 0xf}, {D3DRS_SRGBWRITEENABLE, FALSE},
+        {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_CLIPPLANEENABLE, 0}};
+    for (const auto& [state, value] : states) IDirect3DDevice9_SetRenderState(device, state, value);
+    IDirect3DDevice9_SetVertexShader(device, nullptr);
+    IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_TEX1);
+    IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, 0);
+    IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    // s0 scene, s1 packed depth, s2 trace, s3 history (filtered), s4 object motion
+    IDirect3DBaseTexture9* textures[5] = {reinterpret_cast<IDirect3DBaseTexture9*>(cas.input),
+        reinterpret_cast<IDirect3DBaseTexture9*>(depth), nullptr, nullptr, reinterpret_cast<IDirect3DBaseTexture9*>(objectMotion)};
+    for (DWORD stage = 0; stage < 5; ++stage) {
+        const DWORD filter = stage == 3 ? D3DTEXF_LINEAR : D3DTEXF_POINT;
+        const std::pair<D3DSAMPLERSTATETYPE, DWORD> samplers[] = {
+            {D3DSAMP_MINFILTER, filter}, {D3DSAMP_MAGFILTER, filter}, {D3DSAMP_MIPFILTER, D3DTEXF_NONE},
+            {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP}, {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}, {D3DSAMP_SRGBTEXTURE, FALSE}};
+        for (const auto& [state, value] : samplers) IDirect3DDevice9_SetSamplerState(device, stage, state, value);
+        original.SetTexture(device, stage, textures[stage]);
+    }
+    IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 9);
+
+    const unsigned written = 3 - indirect.history; // 1 or 2
+    const auto pass = [&](unsigned shader, IDirect3DSurface9* output, UINT width, UINT height) {
+        if (FAILED(original.SetRenderTarget(device, 0, output))) return E_FAIL;
+        const D3DVIEWPORT9 viewport{0, 0, width, height, 0, 1};
+        IDirect3DDevice9_SetViewport(device, &viewport);
+        IDirect3DDevice9_SetPixelShader(device, cas.indirect[shader]);
+        return DrawFullscreenQuad(device, width, height);
+    };
+    result = pass(0, indirect.surfaces[0], indirect.width, indirect.height);
+    if (SUCCEEDED(result)) {
+        original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[0]));
+        original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[indirect.history]));
+        result = pass(1, indirect.surfaces[written], indirect.width, indirect.height);
+    }
+    if (SUCCEEDED(result)) {
+        original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[written]));
+        result = pass(2, source, desc.Width, desc.Height);
+    }
+    for (DWORD stage = 0; stage < 5; ++stage) original.SetTexture(device, stage, nullptr);
+    original.SetRenderTarget(device, 0, source);
+    IDirect3DStateBlock9_Apply(cas.state);
+    IDirect3DDevice9_SetViewport(device, &previous);
+    if (SUCCEEDED(result)) {
+        indirect.history = written;
+        indirect.historyValid = true;
+    } else {
+        indirect.historyValid = false;
+    }
+    if (!cas.indirectReported) {
+        if (SUCCEEDED(result)) Log("status stage=indirect-light-active strength=%.3f size=%ux%u half=%ux%u", indirectLightStrength,
+            desc.Width, desc.Height, indirect.width, indirect.height);
+        else Log("error stage=indirect-light-draw hresult=0x%08X", unsigned(result));
+        cas.indirectReported = true;
     }
 }
 
@@ -2038,6 +2171,11 @@ NoiseDraw::NoiseDraw(IDirect3DDevice9* device)
     }
 }
 
+// The camera of the frame the indirect light's history was made in, for its reprojection
+fsr_live::Matrix indirectPreviousViewProjection{};
+bool indirectPreviousValid = false;
+bool indirectAppliedThisFrame = false;
+
 void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
 {
     if (!indirectLightEnabled || !live.cameraSeen || !live.packedDepth || !std::isfinite(live.clipDepthScale) ||
@@ -2060,12 +2198,27 @@ void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
             inverseScale[i] = static_cast<float>(std::sqrt(forwardSquared / scale));
             center[i] = static_cast<float>(offset) + (live.jitter ? live.jitterNdc[i] : 0.0f);
         }
-        const float constants[3][4] = {
+        const bool historyValid = indirect.historyValid && indirectPreviousValid;
+        const auto reproject = historyValid ?
+            fsr_live::Multiply(indirectPreviousViewProjection, fsr_live::Inverse(camera.viewProjection)) : fsr_live::Matrix{};
+        const UINT halfWidth = (live.width + 1) / 2, halfHeight = (live.height + 1) / 2;
+        // Moving objects reproject by their own motion where the depth pass wrote it this frame
+        IDirect3DTexture9* objectMotion = motion.written && motion.texture && motion.width == live.width &&
+            motion.height == live.height ? motion.texture : nullptr;
+        float constants[9][4] = {
             {1.0f / live.width, 1.0f / live.height, live.clipDepthScale, float(camera.zIntercept)},
             {inverseScale[0], inverseScale[1], center[0], center[1]},
-            {float(camera.zFromW), indirectLightStrength, 120.0f, 2200.0f}
+            {float(camera.zFromW), indirectLightStrength, 120.0f, 2200.0f},
+            {temporal_noise::Offset(indirectFrame++), historyValid ? 1.0f : 0.0f, 1.0f / halfWidth, 1.0f / halfHeight},
+            {}, {}, {}, {},
+            {objectMotion ? 1.0f : 0.0f, 0.0f, 0.0f, 0.15f},
         };
-        ApplySceneFilter(device, source, live.packedDepth, &constants[0][0]);
+        for (unsigned row = 0; row < 4; ++row)
+            for (unsigned col = 0; col < 4; ++col) constants[4 + row][col] = static_cast<float>(reproject[row][col]);
+        ApplyIndirectPasses(device, source, live.packedDepth, constants, objectMotion);
+        indirectPreviousViewProjection = camera.viewProjection;
+        indirectPreviousValid = true;
+        indirectAppliedThisFrame = true;
     } catch (const std::runtime_error&) {
         return;
     }
@@ -2622,6 +2775,9 @@ void LiveEndFrame(bool togglePressed)
             live.cpuMs = live.cpuMaxMs = 0.0;
         }
     }
+    // A frame without the indirect light breaks its history's chain of cameras
+    if (!indirectAppliedThisFrame) indirectPreviousValid = false;
+    indirectAppliedThisFrame = false;
     if (LiveActive() && motion.enabled) motion.history.EndFrame();
     else motion.history.Clear();
     motion.cleared = motion.written = false;
