@@ -1299,6 +1299,9 @@ private:
 
 // The share of the grain's relief a material keeps (DetailStrength sets it): none where it has a visible highlight
 float detailRelief = 1.0f;
+// Through a scope the narrow view magnifies distant walls as if close up, and their grain reads as noise: the grain
+// fades out between a vertical field of view of 50 and 35 degrees (FEAR's normal view is 70), from the last frame's camera
+float detailZoomFade = 1.0f;
 
 // How much grain the material of a draw takes, from its diffuse and normal maps (detail_texture::Score): concrete and
 // plaster all of it, paint, metal and tiles little or none. A texture that cannot be read, such as the scope's view
@@ -2325,7 +2328,7 @@ DetailDraw::DetailDraw(IDirect3DDevice9* device)
     const auto& patched = detailShaders.Get(device, shader, metadata);
     auto* detail = detailShaders.Texture(device);
     if (!patched.shader || !detail) return;
-    const float strength = detailEnabled ? DetailStrength(device, metadata) : 0.0f;
+    const float strength = detailEnabled ? DetailStrength(device, metadata) * detailZoomFade : 0.0f;
     if (strength < 0.02f && !bicubicEnabled && specularAntialias <= 0.0f) return;
     // The diffuse map's size for the bicubic filter. A diffuse map the game renders into (the scope's view, which its
     // lens shows) is no material: the draw stays as it is
@@ -3005,6 +3008,13 @@ void LiveEndFrame(bool togglePressed)
             live.frames = live.evaluatedFrames = live.noCopy = live.noDepth = live.noCamera = 0;
             live.jitteredDraws = live.unjitteredDraws = live.afterCopyDraws = 0;
             live.cpuMs = live.cpuMaxMs = 0.0;
+        }
+    }
+    if (live.cameraSeen) {
+        try {
+            const double fov = fsr_live::RecoverCamera(live.camera).verticalFov * 57.29577951308232;
+            detailZoomFade = detail_texture::Smoothstep(35.0f, 50.0f, float(fov));
+        } catch (const std::runtime_error&) {
         }
     }
     // A frame without the indirect light breaks its history's chain of cameras
