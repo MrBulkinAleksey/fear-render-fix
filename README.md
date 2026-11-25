@@ -100,3 +100,7 @@ Regular captures include `material-sampler` records with the game's original min
 ### Contrast Adaptive Sharpening
 
 `[TextureQuality] CAS = 0.25` sets the strength of FusionFix's FidelityFX CAS pass on gameplay frames where FSR does not produce output. The pass runs before the HUD. Set `CAS = 0` to disable it or `CAS = 1` for full strength. With FSR active, `[FSR] Sharpness` controls FSR's RCAS instead.
+
+### Local contact shadows
+
+The test applies to the wall lamp by the pipes in the original campaign with Sikkmod v3 soft shadows. The lamp's opaque lighting shaders trace eight samples on a short ray through the current packed depth and apply the resulting visibility to their own RGB contribution. `Ctrl+Shift+F7` toggles it. Set `[ContactShadows] Enabled = 0` to start with it off. It works with or without FSR. The first affected draw logs `contact-shadow-active`.
