@@ -232,6 +232,7 @@ struct GBuffer {
     IDirect3DSurface9* surfaces[2]{};
     gbuffer::Shaders shaders;
     bool cleared = false, written = false; // this frame
+    bool srgb = false;                     // the ambient pass wrote through sRGB conversion: read the targets back with it
     bool failed = false, reported = false;
 };
 GBuffer gbufferTargets;
@@ -851,9 +852,10 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         gbuffer ? reinterpret_cast<IDirect3DBaseTexture9*>(gbufferTargets.textures[1]) : nullptr};
     for (DWORD stage = 0; stage < 8; ++stage) {
         const DWORD filter = stage == 3 ? D3DTEXF_LINEAR : D3DTEXF_POINT;
+        const DWORD srgbRead = stage >= 6 && gbuffer && gbufferTargets.srgb;
         const std::pair<D3DSAMPLERSTATETYPE, DWORD> samplers[] = {
             {D3DSAMP_MINFILTER, filter}, {D3DSAMP_MAGFILTER, filter}, {D3DSAMP_MIPFILTER, D3DTEXF_NONE},
-            {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP}, {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}, {D3DSAMP_SRGBTEXTURE, FALSE}};
+            {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP}, {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}, {D3DSAMP_SRGBTEXTURE, srgbRead}};
         for (const auto& [state, value] : samplers) IDirect3DDevice9_SetSamplerState(device, stage, state, value);
         original.SetTexture(device, stage, textures[stage]);
     }
@@ -2502,10 +2504,12 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return false;
     const bool mainScene = target == live.backBuffer;
     IDirect3DSurface9_Release(target);
+    // Sikkmod writes the scene through sRGB conversion, which D3D9 applies to every target alike: the targets are
+    // read back with the same conversion, so normals and colours come back as written
     DWORD blend = 0, srgb = 0;
     IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend);
     IDirect3DDevice9_GetRenderState(device, D3DRS_SRGBWRITEENABLE, &srgb);
-    if (!mainScene || blend || srgb) return false;
+    if (!mainScene || blend) return false;
 
     if (g.device != device || g.width != live.width || g.height != live.height) {
         UnbindMotion(device);
@@ -2528,7 +2532,17 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
     }
     // After the targets: making them anew forgets the shader copies too
     auto* patched = g.shaders.Get(device, shader, metadata);
-    if (!patched) return false;
+    if (!patched) {
+        static std::array<std::uint64_t, 8> logged{};
+        if (std::find(logged.begin(), logged.end(), metadata.hash) == logged.end()) {
+            if (auto free = std::find(logged.begin(), logged.end(), 0ull); free != logged.end()) {
+                *free = metadata.hash;
+                Log("status stage=gbuffer-skipped shader=0x%016llX reason=no-tangent-frame-or-diffuse-read",
+                    static_cast<unsigned long long>(metadata.hash));
+            }
+        }
+        return false;
+    }
     if (!g.cleared) {
         // Alpha 0: nothing drawn there, the effects fall back to what they reconstruct from depth
         UnbindMotion(device);
@@ -2557,8 +2571,10 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
     device_ = device;
     shader_ = shader;
     g.written = true;
+    g.srgb = srgb != 0;
     if (!g.reported) {
-        Log("status stage=gbuffer-active shader=0x%016llX size=%ux%u", static_cast<unsigned long long>(metadata.hash), g.width, g.height);
+        Log("status stage=gbuffer-active shader=0x%016llX size=%ux%u srgb=%d", static_cast<unsigned long long>(metadata.hash),
+            g.width, g.height, g.srgb);
         g.reported = true;
     }
     return true;
