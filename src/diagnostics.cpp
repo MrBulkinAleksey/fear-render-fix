@@ -2984,6 +2984,7 @@ void EndLightingFrame()
     toggle(live_server::occlusionRequest, occlusionEnabled, "ambient-occlusion");
     toggle(live_server::temporalNoiseRequest, temporalNoiseEnabled, "temporal-noise");
     toggle(live_server::objectMotionRequest, motion.enabled, "object-motion");
+    toggle(live_server::detailRequest, detailEnabled, "detail-textures");
     if (const int milli = live_server::indirectStrengthRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
         indirectLightStrength = milli / 1000.0f;
         Log("status stage=indirect-light strength=%.3f", indirectLightStrength);
@@ -3002,7 +3003,8 @@ void EndLightingFrame()
     }
     reflectionScene.NewFrame();
     live_server::lightingStatus.store(unsigned(indirectLightEnabled) | (unsigned(reflectionFilterEnabled) << 1) |
-        (unsigned(occlusionEnabled) << 2) | (unsigned(temporalNoiseEnabled) << 3) | (unsigned(motion.enabled) << 4),
+        (unsigned(occlusionEnabled) << 2) | (unsigned(temporalNoiseEnabled) << 3) | (unsigned(motion.enabled) << 4) |
+        (unsigned(detailEnabled) << 5),
         std::memory_order_relaxed);
 }
 

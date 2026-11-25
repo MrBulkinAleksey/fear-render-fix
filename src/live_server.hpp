@@ -46,6 +46,7 @@ inline std::atomic<int> reflectionFilterRequest = -1;
 inline std::atomic<int> occlusionRequest = -1;
 inline std::atomic<int> temporalNoiseRequest = -1;
 inline std::atomic<int> objectMotionRequest = -1;
+inline std::atomic<int> detailRequest = -1;
 // Strengths in thousandths, -1 for no request
 inline std::atomic<int> indirectStrengthRequest = -1;
 inline std::atomic<int> occlusionStrengthRequest = -1;
@@ -236,14 +237,14 @@ inline void SendStatus(SOCKET client, bool accepted)
         "\"accepted\":%s,\"last_frame_ms\":%lld,\"image_base\":\"0x%08X\",\"image_size\":%u,\"fsr\":\"%s\","
         "\"contact_shadows\":%s,\"contact_shadow_draws\":%u,\"contact_shadow_lights\":%u,\"contact_shadow_light\":%s,"
         "\"indirect_light\":%s,\"reflection_filter\":%s,\"ambient_occlusion\":%s,\"temporal_noise\":%s,"
-        "\"object_motion\":%s}",
+        "\"object_motion\":%s,\"detail_textures\":%s}",
         unsigned(GetCurrentProcessId()), phase, unsigned(capture >> 32), unsigned(capture), accepted ? "true" : "false",
         tick ? static_cast<long long>(GetTickCount() - tick) : -1ll,
         static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(imageBase)), imageSize,
         fsr == 2 ? "failed" : fsr == 1 ? "on" : "off", contactShadows & 1 ? "true" : "false",
         unsigned(contactShadows >> 1), unsigned(contactShadows >> 33), light,
         lighting & 1 ? "true" : "false", lighting & 2 ? "true" : "false", lighting & 4 ? "true" : "false",
-        lighting & 8 ? "true" : "false", lighting & 16 ? "true" : "false");
+        lighting & 8 ? "true" : "false", lighting & 16 ? "true" : "false", lighting & 32 ? "true" : "false");
     if (bytes > 0 && bytes < int(sizeof(json)) && SendHeader(client, static_cast<DWORD>(bytes))) {
         Send(client, json, static_cast<DWORD>(bytes));
     }
@@ -311,6 +312,9 @@ inline void Serve(SOCKET client)
             SendStatus(client, true);
         } else if (command == "temporal-noise on" || command == "temporal-noise off") {
             temporalNoiseRequest.store(command == "temporal-noise on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command == "detail-textures on" || command == "detail-textures off") {
+            detailRequest.store(command == "detail-textures on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);
         } else if (command == "object-motion on" || command == "object-motion off") {
             objectMotionRequest.store(command == "object-motion on" ? 1 : 0, std::memory_order_relaxed);
