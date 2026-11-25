@@ -87,7 +87,11 @@ With `[FSR] Enabled = 1` in `FEAR.RenderDiagnostics.ini` and the helper in `plug
 
 With `Upscale = 1` the swap chain gets the screen's size (or `OutputWidth` × `OutputHeight`) while the game renders at the resolution chosen in its options into a stand-in back buffer and depth buffer of that size. FSR writes the upscaled scene into the real back buffer. The HUD, drawn after the scene, goes to a transparent layer of the game's size, which is stretched over FSR's output at Present. Frames without FSR (menus, loading, FSR off) are stretched. The render log's `render-scale` lines show the sizes, or why the game's resolution was kept.
 
-The fixed-function multiply decal pass also follows the scene jitter during gameplay. The first matched draw logs `fsr-decal-jitter`.
+Fixed-function draws that test the scene's depth follow the jitter too, whatever their projection, so decals and blood on bodies stay on the surfaces they cover. The first one with a parallel projection logs `fsr-parallel-jitter`. Depth-free parallel passes stay in place. `fsr-unjittered` names each unshifted pair of vertex and pixel shaders once; `xyzrhw=1` marks screen-space vertices with depth testing, which a transform cannot shift.
+
+Pixels without valid depth, such as the sky, move with the camera's rotation as points at infinity, not with zero motion.
+
+Every capture logs `camera-candidate` lines: each distinct camera the scene's shader draws used, with its eye, near and far planes, field of view, first draw and number of draws. `probe=1` marks the camera FSR's motion vectors came from.
 
 At the end of the scene, before the HUD, the plugin copies the scene and the packed depth into textures it shares with `FEAR.FsrReplay.exe --serve` on DXVK's own Vulkan queue. The helper decodes depth and camera motion on the GPU, runs FSR and hands the result back through a shared fence. The game copies it into the back buffer. The CPU of neither process waits for the GPU.
 

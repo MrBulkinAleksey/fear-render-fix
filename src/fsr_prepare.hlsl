@@ -37,12 +37,15 @@ void Prepare(uint3 id : SV_DispatchThreadID)
     depthOut[id.xy] = valid ? z : 1;
 
     float2 motion = 0;
-    if (valid && hasPrevious > 0)
+    if (hasPrevious > 0)
     {
         // D3D9 pixel centres sit on integer coordinates, as in the captured frames
         const float2 ndc = float2(id.x * (2.0 / size.x) - 1, 1 - id.y * (2.0 / size.y));
-        // Clip space itself rather than NDC depth, which has little precision left near the far plane
-        const float4 old = mul(reproject, float4(ndc * clipW, clipZ, clipW));
+        // Clip space itself rather than NDC depth, which has little precision left near the far plane. A pixel
+        // without depth (sky, beyond the far plane) is a point at infinity on its view ray: clip (ndc, zFromW, 1)
+        // is the limit of the clip position as w grows, so only the camera's turn moves it, not its travel.
+        // Zero motion there smeared the sky and far edges along every turn.
+        const float4 old = mul(reproject, valid ? float4(ndc * clipW, clipZ, clipW) : float4(ndc, zFromW, 1));
         if (old.w > 1e-6)
         {
             const float2 oldPixel = float2((old.x / old.w + 1) * (size.x * 0.5), (1 - old.y / old.w) * (size.y * 0.5));

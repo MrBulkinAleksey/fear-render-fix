@@ -70,6 +70,22 @@ struct GeometryTransforms {
     float objectToWorld[3][4]{};
 };
 
+// Every distinct camera the scene's shader draws used during a capture: FSR's motion comes from the first one
+// read by a depth-sampling draw, and a sky or first-person camera there would move the whole frame wrongly.
+struct CameraCandidate {
+    double eye[3];
+    double nearPlane, farPlane, verticalFov;
+    std::uint64_t vertexShader;
+    unsigned firstDraw, draws, depthWriteDraws;
+    bool probe; // holds the draw whose camera the live FSR probe takes
+};
+
+struct CameraCensus {
+    std::array<CameraCandidate, 12> candidates{};
+    unsigned count = 0, draws = 0, failed = 0;
+    bool probed = false;
+};
+
 struct DepthEncoder {
     std::uint64_t shader = 0;
     float inverseScale = 0.0f;
@@ -854,6 +870,61 @@ void SampleGeometryTransforms(IDirect3DDevice9* device)
         SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, metadata.objectToWorld, &transforms.objectToWorld[0][0], 3));
 }
 
+CameraCensus cameraCensus;
+
+void SampleCamera(IDirect3DDevice9* device, const shader_bytecode::Metadata& pixel)
+{
+    const unsigned draw = cameraCensus.draws++;
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    D3DSURFACE_DESC desc{};
+    const HRESULT description = IDirect3DSurface9_GetDesc(target, &desc);
+    IDirect3DSurface9_Release(target);
+    if (FAILED(description) || desc.Width != backBufferWidth || desc.Height != backBufferHeight) return;
+
+    IDirect3DVertexShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &shader)) || !shader) return;
+    const auto metadata = GetBytecode(shader);
+    IDirect3DVertexShader9_Release(shader);
+    if (metadata.objectToClip < 0 || metadata.objectToWorld < 0) return;
+    fsr_live::CameraConstants constants{};
+    if (FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, metadata.objectToClip, &constants.objectToClip[0][0], 4)) ||
+        FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, metadata.objectToWorld, &constants.objectToWorld[0][0], 3))) return;
+    fsr_live::Camera camera{};
+    std::array<double, 3> eye{};
+    try {
+        camera = fsr_live::RecoverCamera(constants);
+        // The eye projects to clip (0, 0, zIntercept, 0)
+        const auto inverse = fsr_live::Inverse(camera.viewProjection);
+        const double w = inverse[3][2] * camera.zIntercept;
+        if (std::abs(w) <= 1e-12) throw std::runtime_error("eye at infinity");
+        for (unsigned i = 0; i < 3; ++i) eye[i] = inverse[i][2] * camera.zIntercept / w;
+    } catch (const std::runtime_error&) {
+        ++cameraCensus.failed;
+        return;
+    }
+    DWORD depthWrite = 0;
+    IDirect3DDevice9_GetRenderState(device, D3DRS_ZWRITEENABLE, &depthWrite);
+    const bool probe = !cameraCensus.probed && pixel.depthSampler >= 0 && pixel.hash != shader_bytecode::SikkmodShadowBlur;
+    cameraCensus.probed |= probe;
+
+    auto* const end = cameraCensus.candidates.data() + cameraCensus.count;
+    auto* match = std::find_if(cameraCensus.candidates.data(), end, [&](const CameraCandidate& known) {
+        const auto close = [](double a, double b) { return std::abs(a - b) <= 0.01 * std::max({1.0, std::abs(a), std::abs(b)}); };
+        return close(known.eye[0], eye[0]) && close(known.eye[1], eye[1]) && close(known.eye[2], eye[2]) &&
+            close(known.nearPlane, camera.nearPlane) && close(known.farPlane, camera.farPlane) &&
+            close(known.verticalFov, camera.verticalFov);
+    });
+    if (match == end) {
+        if (cameraCensus.count == cameraCensus.candidates.size()) return;
+        *match = {{eye[0], eye[1], eye[2]}, camera.nearPlane, camera.farPlane, camera.verticalFov, metadata.hash, draw, 0, 0, false};
+        ++cameraCensus.count;
+    }
+    ++match->draws;
+    match->depthWriteDraws += depthWrite != 0;
+    match->probe |= probe;
+}
+
 void SampleDepthEncoder(IDirect3DDevice9* device)
 {
     IDirect3DVertexShader9* shader = nullptr;
@@ -908,6 +979,7 @@ void ProbeDraw(IDirect3DDevice9* device)
     LiveProbe(device);
     if (!BeginObservation(device)) return;
     const bool needDepth = depthSample.shader.hash != shader_bytecode::SikkmodShadowBlur;
+    SampleCamera(device, GetPixelShaderMetadata(device));
     if (needDepth || !geometryTransforms.recorded || !depthEncoder.shader ||
         (!replayCapture.requested && (materialSampleCount < materialSamples.size() || lightSampleCount < lightSamples.size()))) {
         const auto metadata = GetPixelShaderMetadata(device);
@@ -939,7 +1011,7 @@ private:
     float saved_[4][4]{};
     D3DMATRIX projection_{};
 
-    static void Unjittered(IDirect3DDevice9* device, std::uint64_t shader);
+    static void Unjittered(IDirect3DDevice9* device, std::uint64_t shader, bool screenSpace = false);
     static void AfterCopy(IDirect3DDevice9* device);
 };
 
@@ -1068,6 +1140,7 @@ void ReleaseFrame(bool clearShaderCache = true)
     surface_dump::Release(sceneCopy);
     depthSample = {};
     geometryTransforms = {};
+    cameraCensus = {};
     depthEncoder = {};
     captureBackBuffer = nullptr;
     backBufferWidth = backBufferHeight = 0;
@@ -1175,6 +1248,15 @@ void FinishCapture(IDirect3DDevice9* device, const char* boundary)
             sample.clipW, sample.depthReady, sample.afterSceneCopy, static_cast<unsigned long>(sample.srcBlend),
             static_cast<unsigned long>(sample.dstBlend), static_cast<unsigned long>(sample.stencil));
     }
+    for (unsigned i = 0; i < cameraCensus.count; ++i) {
+        const auto& camera = cameraCensus.candidates[i];
+        Log("camera-candidate vertex_shader=0x%016llX eye=%.2f,%.2f,%.2f near=%.4g far=%.6g fov_deg=%.3f first_draw=%u "
+            "draws=%u depth_write_draws=%u probe=%d",
+            static_cast<unsigned long long>(camera.vertexShader), camera.eye[0], camera.eye[1], camera.eye[2], camera.nearPlane,
+            camera.farPlane, camera.verticalFov * 57.29577951308232, camera.firstDraw, camera.draws, camera.depthWriteDraws,
+            int(camera.probe));
+    }
+    Log("camera-census draws=%u cameras=%u unsupported=%u", cameraCensus.draws, cameraCensus.count, cameraCensus.failed);
     unsigned artifacts = 0;
     if (SaveSnapshot(depthSample.snapshot, live_server::Depth)) artifacts |= live_server::Depth.bit;
     if (SaveSnapshot(sceneCopy, live_server::SceneCopy)) artifacts |= live_server::SceneCopy.bit;
@@ -1498,7 +1580,7 @@ struct LiveFsr {
     unsigned jitteredDraws = 0, unjitteredDraws = 0, afterCopyDraws = 0;
     bool reportedDecalJitter = false;
     std::array<std::uint64_t, 8> sceneEndShaders{};   // vertex shaders of the draws that ended the scene, logged once
-    std::array<std::uint64_t, 8> unjitteredShaders{}; // vertex shaders drawing the scene without the shift, logged once
+    std::array<std::uint64_t, 32> unjitteredShaders{}; // shader pairs drawing the scene without the shift, logged once
     std::array<std::uint64_t, 8> afterCopyShaders{};  // vertex shaders of depth-tested draws after FSR's input, logged once
     double cpuMs = 0.0, cpuMaxMs = 0.0;
 };
@@ -1830,22 +1912,6 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
     }
 }
 
-bool IsProjectedMultiplyDecal(IDirect3DDevice9* device)
-{
-    IDirect3DPixelShader9* shader = nullptr;
-    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader ||
-        LookupShader(shader).hash != shader_bytecode::ProjectedMultiplyDecal) return false;
-
-    const std::pair<D3DRENDERSTATETYPE, DWORD> states[] = {
-        {D3DRS_ZENABLE, D3DZB_TRUE}, {D3DRS_ZWRITEENABLE, FALSE}, {D3DRS_ZFUNC, D3DCMP_LESSEQUAL},
-        {D3DRS_ALPHABLENDENABLE, TRUE}, {D3DRS_SRCBLEND, D3DBLEND_ZERO}, {D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR}};
-    for (const auto& [state, expected] : states) {
-        DWORD value = 0;
-        if (FAILED(IDirect3DDevice9_GetRenderState(device, state, &value)) || value != expected) return false;
-    }
-    return true;
-}
-
 // The sub-pixel shift on one scene draw into a target of the render size, before the scene ends: added to
 // the first two rows of a perspective mObjectToClip (so no full-screen pass) or to a
 // fixed-function scene projection, and taken back after the draw
@@ -1894,16 +1960,22 @@ JitterDraw::JitterDraw(IDirect3DDevice9* device)
         return;
     }
 
-    DWORD fvf = 0;
+    DWORD fvf = 0, depthTest = 0;
     D3DMATRIX projection{};
-    if (FAILED(IDirect3DDevice9_GetFVF(device, &fvf)) || (fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW ||
-        FAILED(IDirect3DDevice9_GetTransform(device, D3DTS_PROJECTION, &projection))) return;
-    // Projected multiply decals have a non-perspective fixed-function transform but still test against the
-    // scene's depth. Give them the same clip-space offset as the geometry they cover.
+    if (FAILED(IDirect3DDevice9_GetFVF(device, &fvf)) ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ZENABLE, &depthTest))) return;
+    if ((fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW) {
+        // Screen-space vertices cannot take the shift from a transform. Name the ones that test the scene's depth.
+        if (depthTest) Unjittered(device, 0, true);
+        return;
+    }
+    if (FAILED(IDirect3DDevice9_GetTransform(device, D3DTS_PROJECTION, &projection))) return;
+    // Every fixed-function draw that tests the scene's depth lies on the jittered geometry, whatever its projection:
+    // decals and blood on bodies are drawn with a parallel one over vertices already in clip space. Without the same
+    // shift they miss the depth they were made for on most frames. Only depth-free parallel draws are screen passes.
     const bool perspective = projection.m[3][3] == 0.0f && projection.m[2][3] != 0.0f;
-    const bool projectedDecal = !perspective && mainScene && IsProjectedMultiplyDecal(device);
-    if (!perspective && !projectedDecal) {
-        Unjittered(device, 0);
+    if (!perspective && !depthTest) {
+        Unjittered(device, 0, false);
         return;
     }
     projection_ = projection;
@@ -1915,9 +1987,9 @@ JitterDraw::JitterDraw(IDirect3DDevice9* device)
         device_ = device;
         fixedFunction_ = true;
         ++live.jitteredDraws;
-        if (projectedDecal && !live.reportedDecalJitter) {
+        if (!perspective && !live.reportedDecalJitter) {
             live.reportedDecalJitter = true;
-            Log("status stage=fsr-decal-jitter pixel_shader=0x%016llX", static_cast<unsigned long long>(shader_bytecode::ProjectedMultiplyDecal));
+            Log("status stage=fsr-parallel-jitter mainScene=%d", int(mainScene));
         }
     }
 }
@@ -1929,12 +2001,14 @@ JitterDraw::~JitterDraw()
     else IDirect3DDevice9_SetVertexShaderConstantF(device_, register_, &saved_[0][0], 4);
 }
 
-void DescribeDraw(IDirect3DDevice9* device, std::uint64_t shader, std::array<std::uint64_t, 8>& logged, const char* stage);
+template <std::size_t N>
+void DescribeDraw(IDirect3DDevice9* device, std::uint64_t shader, std::array<std::uint64_t, N>& logged, const char* stage,
+    bool screenSpace = false);
 
-void JitterDraw::Unjittered(IDirect3DDevice9* device, std::uint64_t shader)
+void JitterDraw::Unjittered(IDirect3DDevice9* device, std::uint64_t shader, bool screenSpace)
 {
     ++live.unjitteredDraws;
-    DescribeDraw(device, shader, live.unjitteredShaders, "fsr-unjittered");
+    DescribeDraw(device, shader, live.unjitteredShaders, "fsr-unjittered", screenSpace);
 }
 
 // A depth-tested draw after FSR took the scene: it tests against this frame's shifted depth while the picture under it
@@ -1958,19 +2032,23 @@ void JitterDraw::AfterCopy(IDirect3DDevice9* device)
     DescribeDraw(device, hash, live.afterCopyShaders, "fsr-after-copy");
 }
 
-void DescribeDraw(IDirect3DDevice9* device, std::uint64_t shader, std::array<std::uint64_t, 8>& logged, const char* stage)
+template <std::size_t N>
+void DescribeDraw(IDirect3DDevice9* device, std::uint64_t shader, std::array<std::uint64_t, N>& logged, const char* stage,
+    bool screenSpace)
 {
+    // Each pair of shaders once: fixed-function draws all have vertex shader 0 and differ in their pixel shaders
+    std::uint64_t pixelHash = 0;
+    IDirect3DPixelShader9* pixelShader = nullptr;
+    if (SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &pixelShader)) && pixelShader) {
+        pixelHash = LookupShader(pixelShader).hash;
+    }
+    const std::uint64_t key = (shader ^ (pixelHash * 0x9e3779b97f4a7c15ull) ^ std::uint64_t(screenSpace)) | 1;
     for (auto& known : logged) {
-        if (known == shader + 1) return;
+        if (known == key) return;
         if (known) continue;
-        known = shader + 1;
+        known = key;
 
         // What the draw is: its pixel shader, blending, depth and stencil, and the vertex shader's float constants
-        std::uint64_t pixelHash = 0;
-        IDirect3DPixelShader9* pixelShader = nullptr;
-        if (SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &pixelShader)) && pixelShader) {
-            pixelHash = LookupShader(pixelShader).hash;
-        }
         DWORD state[9]{};
         const D3DRENDERSTATETYPE states[9] = {D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_ZENABLE,
             D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_STENCILENABLE, D3DRS_COLORWRITEENABLE, D3DRS_ALPHATESTENABLE};
@@ -1995,9 +2073,9 @@ void DescribeDraw(IDirect3DDevice9* device, std::uint64_t shader, std::array<std
             }
             IDirect3DVertexShader9_Release(vertexShader);
         }
-        Log("status stage=%s vertex_shader=0x%016llX%s pixel_shader=0x%016llX blend=%lu src=%lu dst=%lu "
+        Log("status stage=%s vertex_shader=0x%016llX%s%s pixel_shader=0x%016llX blend=%lu src=%lu dst=%lu "
             "z=%lu zwrite=%lu zfunc=%lu stencil=%lu colorwrite=0x%lX alphatest=%lu constants=%s",
-            stage, static_cast<unsigned long long>(shader), shader ? "" : " fixed_function=1",
+            stage, static_cast<unsigned long long>(shader), shader ? "" : " fixed_function=1", screenSpace ? " xyzrhw=1" : "",
             static_cast<unsigned long long>(pixelHash), state[0], state[1], state[2], state[3], state[4], state[5], state[6],
             state[7], state[8], constants[0] ? constants : "-");
         return;
@@ -2118,7 +2196,7 @@ bool HudStarts(IDirect3DDevice9* device)
         (projection.m[3][3] != 0.0f || projection.m[2][3] == 0.0f);
 }
 
-void DescribeDraw(IDirect3DDevice9* device, std::uint64_t shader, std::array<std::uint64_t, 8>& logged, const char* stage);
+
 
 // Before every draw: the first HUD draw after the scene's copy ends the scene
 void LiveBeforeDraw(IDirect3DDevice9* device)

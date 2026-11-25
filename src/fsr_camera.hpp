@@ -141,13 +141,14 @@ struct DecodedFrame {
                 const bool valid = code && clipW > 0 && z >= 0 && z <= 1;
                 depth[i] = valid ? static_cast<float>(z) : 1.0f;
                 motion[i] = {};
-                if (!valid) continue;
-                ++validDepth;
+                validDepth += valid;
                 if (!previous) continue;
 
-                // Match the integer pixel centers and FLOAT depth of the captured D3D9 frame.
+                // Match the integer pixel centers and FLOAT depth of the captured D3D9 frame. A pixel without depth
+                // is the point at infinity on its ray, NDC z = zFromW, as in fsr_prepare.hlsl.
                 const double ndcX = x * (2 / width) - 1;
-                const auto project = [&](const Row& row) { return row[0] * ndcX + row[1] * ndcY + row[2] * depth[i] + row[3]; };
+                const double ndcZ = valid ? double(depth[i]) : camera.zFromW;
+                const auto project = [&](const Row& row) { return row[0] * ndcX + row[1] * ndcY + row[2] * ndcZ + row[3]; };
                 const double oldW = project(reproject[3]);
                 if (oldW <= 1e-6) continue;
                 const double oldX = (project(reproject[0]) / oldW + 1) * (width / 2);
