@@ -16,7 +16,7 @@
 namespace fsr_link {
 
 constexpr std::uint32_t Magic = 0x314b4c46; // FLK1, little endian
-constexpr std::uint32_t Version = 1;
+constexpr std::uint32_t Version = 2;
 
 enum class Command : std::uint32_t { None, Configure, Evaluate, Shutdown };
 enum class Status : std::uint32_t { Pending, Ok, Failed };
@@ -54,11 +54,15 @@ struct Shared {
     std::uint64_t inputFenceHandle;
     std::uint64_t outputFenceHandle;
     char message[256];
+
+    // Evaluate: how far the game shifted this frame's scene, in render pixels, x right and y down
+    float jitterX;
+    float jitterY;
 };
 
 // The same layout in the 32-bit plugin and the 64-bit helper
 static_assert(offsetof(Shared, fenceValue) == 56 && offsetof(Shared, camera) == 64);
 static_assert(offsetof(Shared, responseSerial) == 180 && offsetof(Shared, textureHandles) == 192);
-static_assert(offsetof(Shared, message) == 232 && sizeof(Shared) == 488);
+static_assert(offsetof(Shared, message) == 232 && offsetof(Shared, jitterX) == 488 && sizeof(Shared) == 496);
 
 } // namespace fsr_link

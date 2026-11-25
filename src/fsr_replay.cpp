@@ -360,6 +360,7 @@ struct Upscaler {
         std::uint32_t width, height, outputWidth, outputHeight;
         float cameraNear, cameraFar, verticalFov, frameTime, sharpness;
         bool reset;
+        float jitterX = 0, jitterY = 0; // render pixels the scene was shifted by, x right and y down
     };
 
     // Color, depth and motion in the compute read state, output in the unordered access state
@@ -376,6 +377,7 @@ struct Upscaler {
         dispatch.renderSize = {frame.width, frame.height};
         dispatch.upscaleSize = {frame.outputWidth, frame.outputHeight};
         dispatch.motionVectorScale = {1.0f, 1.0f};
+        dispatch.jitterOffset = {frame.jitterX, frame.jitterY};
         dispatch.enableSharpening = frame.sharpness > 0;
         dispatch.sharpness = frame.sharpness;
         dispatch.preExposure = 1.0f;

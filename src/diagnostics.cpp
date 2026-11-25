@@ -714,9 +714,28 @@ void ProbeDraw(IDirect3DDevice9* device)
     ReleaseSRWLockExclusive(&captureLock);
 }
 
+// The sub-pixel shift of FSR's camera jitter on one scene draw, see its constructor
+class JitterDraw {
+public:
+    explicit JitterDraw(IDirect3DDevice9* device);
+    ~JitterDraw();
+    JitterDraw(const JitterDraw&) = delete;
+    JitterDraw& operator=(const JitterDraw&) = delete;
+
+private:
+    IDirect3DDevice9* device_ = nullptr;
+    int register_ = 0;
+    bool fixedFunction_ = false;
+    float saved_[4][4]{};
+    D3DMATRIX projection_{};
+
+    static void Unjittered(std::uint64_t shader);
+};
+
 HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
 {
     ProbeDraw(device);
+    const JitterDraw jitter(device);
     const HudDraw hud(device);
     return original.DrawPrimitive(device, type, start, count);
 }
@@ -725,6 +744,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     UINT minIndex, UINT vertices, UINT start, UINT count)
 {
     ProbeDraw(device);
+    const JitterDraw jitter(device);
     const HudDraw hud(device);
     return original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
 }
@@ -733,6 +753,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
     const void* vertices, UINT stride)
 {
     ProbeDraw(device);
+    const JitterDraw jitter(device);
     const HudDraw hud(device);
     return original.DrawPrimitiveUP(device, type, count, vertices, stride);
 }
@@ -741,6 +762,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
     UINT vertices, UINT count, const void* indices, D3DFORMAT format, const void* data, UINT stride)
 {
     ProbeDraw(device);
+    const JitterDraw jitter(device);
     const HudDraw hud(device);
     return original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
 }
@@ -1097,9 +1119,16 @@ struct LiveFsr {
     bool evaluated = false;
     bool wroteOutput = false;      // FSR's output goes into the back buffer this frame
     bool backBufferChecked = false;
+    bool jitter = false;           // this frame's scene is shifted: FSR ran on the frame before
+    float jitterPixels[2]{};       // how far, in render pixels, x right and y down
+    float jitterNdc[2]{};
+    unsigned jitterIndex = 0;
+    bool previousWroteOutput = false;
 
     // Since the last statistics line
     unsigned frames = 0, evaluatedFrames = 0, noDepth = 0, noCamera = 0, noCopy = 0;
+    unsigned jitteredDraws = 0, unjitteredDraws = 0;
+    std::array<std::uint64_t, 8> unjitteredShaders{}; // vertex shaders drawing the scene without the shift, logged once
     double cpuMs = 0.0, cpuMaxMs = 0.0;
 };
 
@@ -1113,6 +1142,33 @@ bool LiveActive()
 bool LiveWroteOutput()
 {
     return live.wroteOutput;
+}
+
+float Halton(unsigned index, unsigned base)
+{
+    float fraction = 1.0f, result = 0.0f;
+    for (; index; index /= base) {
+        fraction /= float(base);
+        result += fraction * float(index % base);
+    }
+    return result;
+}
+
+// This frame's sub-pixel shift of the scene: Halton(2, 3), at least 16 phases and 8 per output pixel area of a render pixel
+void LiveJitter()
+{
+    live.jitter = LiveActive() && live.previousWroteOutput;
+    if (!live.jitter) {
+        live.jitterPixels[0] = live.jitterPixels[1] = live.jitterNdc[0] = live.jitterNdc[1] = 0.0f;
+        return;
+    }
+    const float ratio = scale.active && scale.renderWidth ? float(scale.outputWidth) / float(scale.renderWidth) : 1.0f;
+    const unsigned phases = std::max(16u, static_cast<unsigned>(std::ceil(8.0f * ratio * ratio)));
+    const unsigned index = live.jitterIndex++ % phases + 1;
+    live.jitterPixels[0] = Halton(index, 2) - 0.5f;
+    live.jitterPixels[1] = Halton(index, 3) - 0.5f;
+    live.jitterNdc[0] = 2.0f * live.jitterPixels[0] / float(live.width);
+    live.jitterNdc[1] = -2.0f * live.jitterPixels[1] / float(live.height);
 }
 
 // This frame's back buffer, looked up at its first use: with several buffers each frame renders into the next one
@@ -1133,6 +1189,7 @@ bool LiveBackBuffer(IDirect3DDevice9* device)
         live.backBuffer = surface;
         live.width = desc.Width;
         live.height = desc.Height;
+        LiveJitter();
     }
     IDirect3DSurface9_Release(surface);
     return live.width != 0;
@@ -1177,6 +1234,83 @@ void LiveProbe(IDirect3DDevice9* device)
     if (vertex.objectToClip < 0 || vertex.objectToWorld < 0) return;
     live.cameraSeen = SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToClip, &live.camera.objectToClip[0][0], 4)) &&
         SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToWorld, &live.camera.objectToWorld[0][0], 3));
+}
+
+// The sub-pixel shift on one scene draw into a target of the render size, before the copy of the finished scene: added to
+// the first two rows of mObjectToClip (shader geometry with an object-to-world transform, so no full-screen pass) or to a
+// perspective fixed-function projection, and taken back after the draw
+JitterDraw::JitterDraw(IDirect3DDevice9* device)
+{
+    if (!live.jitter || live.evaluated || !live.width || !LiveActive()) return;
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    D3DSURFACE_DESC desc{};
+    const HRESULT described = IDirect3DSurface9_GetDesc(target, &desc);
+    IDirect3DSurface9_Release(target);
+    if (FAILED(described) || desc.Width != live.width || desc.Height != live.height) return;
+
+    IDirect3DVertexShader9* vertexShader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertexShader))) return;
+    if (vertexShader) {
+        const auto& vertex = LookupShader(vertexShader);
+        if (vertex.objectToClip < 0 || vertex.objectToWorld < 0) {
+            Unjittered(vertex.hash);
+            return;
+        }
+        if (FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToClip, &saved_[0][0], 4))) return;
+        float shifted[4][4];
+        std::memcpy(shifted, saved_, sizeof(shifted));
+        for (unsigned i = 0; i < 4; ++i) {
+            shifted[0][i] += live.jitterNdc[0] * saved_[3][i];
+            shifted[1][i] += live.jitterNdc[1] * saved_[3][i];
+        }
+        if (SUCCEEDED(IDirect3DDevice9_SetVertexShaderConstantF(device, vertex.objectToClip, &shifted[0][0], 4))) {
+            device_ = device;
+            register_ = vertex.objectToClip;
+            ++live.jitteredDraws;
+        }
+        return;
+    }
+
+    DWORD fvf = 0;
+    D3DMATRIX projection{};
+    if (FAILED(IDirect3DDevice9_GetFVF(device, &fvf)) || (fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW ||
+        FAILED(IDirect3DDevice9_GetTransform(device, D3DTS_PROJECTION, &projection))) return;
+    // Perspective only: an orthographic projection draws in screen space
+    if (projection.m[3][3] != 0.0f || projection.m[2][3] == 0.0f) {
+        Unjittered(0);
+        return;
+    }
+    projection_ = projection;
+    for (unsigned row = 0; row < 4; ++row) {
+        projection.m[row][0] += live.jitterNdc[0] * projection.m[row][3];
+        projection.m[row][1] += live.jitterNdc[1] * projection.m[row][3];
+    }
+    if (SUCCEEDED(IDirect3DDevice9_SetTransform(device, D3DTS_PROJECTION, &projection))) {
+        device_ = device;
+        fixedFunction_ = true;
+        ++live.jitteredDraws;
+    }
+}
+
+JitterDraw::~JitterDraw()
+{
+    if (!device_) return;
+    if (fixedFunction_) IDirect3DDevice9_SetTransform(device_, D3DTS_PROJECTION, &projection_);
+    else IDirect3DDevice9_SetVertexShaderConstantF(device_, register_, &saved_[0][0], 4);
+}
+
+void JitterDraw::Unjittered(std::uint64_t shader)
+{
+    ++live.unjitteredDraws;
+    for (auto& known : live.unjitteredShaders) {
+        if (known == shader + 1) return;
+        if (known) continue;
+        known = shader + 1;
+        Log("status stage=fsr-unjittered vertex_shader=0x%016llX%s", static_cast<unsigned long long>(shader),
+            shader ? "" : " fixed_function_orthographic=1");
+        return;
+    }
 }
 
 void LiveFail(const char* stage, const char* reason, long code, const char* message = "")
@@ -1294,6 +1428,8 @@ void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const R
     shared.frameTimeMs = sinceLast > 0 && sinceLast <= 250 ? static_cast<float>(sinceLast) : 1000.0f / 60;
     shared.reset = live.reset;
     shared.sharpness = live.sharpness;
+    shared.jitterX = live.jitterPixels[0];
+    shared.jitterY = live.jitterPixels[1];
     if (!live.helper.Post(fsr_link::Command::Evaluate)) {
         LiveFail("evaluate", live.helper.failure, static_cast<long>(live.helper.error));
         return;
@@ -1330,15 +1466,19 @@ void LiveEndFrame(bool togglePressed)
             live.reset = true;
         }
         if (live.frames >= 600) {
-            Log("status stage=fsr-stats frames=%u evaluated=%u no_scene_copy=%u no_depth=%u no_camera=%u game_cpu_ms=%.3f game_cpu_max_ms=%.3f",
+            Log("status stage=fsr-stats frames=%u evaluated=%u no_scene_copy=%u no_depth=%u no_camera=%u game_cpu_ms=%.3f "
+                "game_cpu_max_ms=%.3f jittered_draws=%u unjittered_draws=%u",
                 live.frames, live.evaluatedFrames, live.noCopy, live.noDepth, live.noCamera,
-                live.evaluatedFrames ? live.cpuMs / live.evaluatedFrames : 0.0, live.cpuMaxMs);
+                live.evaluatedFrames ? live.cpuMs / live.evaluatedFrames : 0.0, live.cpuMaxMs, live.jitteredDraws, live.unjitteredDraws);
             live.frames = live.evaluatedFrames = live.noCopy = live.noDepth = live.noCamera = 0;
+            live.jitteredDraws = live.unjitteredDraws = 0;
             live.cpuMs = live.cpuMaxMs = 0.0;
         }
     }
     live.evaluated = false;
+    live.previousWroteOutput = live.wroteOutput;
     live.wroteOutput = false;
+    live.jitter = false;
     live.cameraSeen = false;
     live.backBuffer = nullptr;
     live.width = live.height = 0;

@@ -489,6 +489,8 @@ private:
         const bool requestedReset = shared_->reset != 0;
         const float frameTime = shared_->frameTimeMs;
         const float sharpness = std::clamp(shared_->sharpness, 0.0f, 1.0f);
+        const float jitterX = std::isfinite(shared_->jitterX) ? std::clamp(shared_->jitterX, -1.0f, 1.0f) : 0.0f;
+        const float jitterY = std::isfinite(shared_->jitterY) ? std::clamp(shared_->jitterY, -1.0f, 1.0f) : 0.0f;
         if (!width_ || !value) throw std::runtime_error("Evaluate before Configure");
 
         fsr_live::Camera camera{};
@@ -558,7 +560,8 @@ private:
 
         upscaler_.Dispatch(list, color_.Get(), depth_.Get(), motion_.Get(), upscaled_.Get(),
             {width_, height_, outputWidth_, outputHeight_, static_cast<float>(camera.nearPlane), static_cast<float>(camera.farPlane),
-                static_cast<float>(camera.verticalFov), frameTime > 0 && frameTime < 250 ? frameTime : 1000.0f / 60, sharpness, reset});
+                static_cast<float>(camera.verticalFov), frameTime > 0 && frameTime < 250 ? frameTime : 1000.0f / 60, sharpness, reset,
+                jitterX, jitterY});
 
         Transition(barriers[0], upscaled_.Get(), write, read);
         Transition(barriers[1], sharedOutput, common, write);
