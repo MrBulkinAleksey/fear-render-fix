@@ -134,7 +134,7 @@ void Log(const char* format, ...)
 // ---------------------------------------------------------------------------------------------
 // Upscaling to the screen. The swap chain gets the output size while the game renders at the resolution it chose into a
 // stand-in back buffer and depth buffer of that size, which it gets in place of the real ones. FSR fills the real back
-// buffer at the copy of the finished scene; what the game draws after it (the HUD) goes to a transparent layer that is
+// buffer at the end of the scene (LiveSceneEnd); what the game draws after it (the HUD) goes to a transparent layer that is
 // laid over FSR's output at Present. A frame without FSR is stretched from the stand-in.
 
 struct RenderScale {
@@ -572,7 +572,6 @@ HRESULT WINAPI ObserveCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, 
 {
     LiveBeforeCopy(device, source, sourceRect, destination);
     const HRESULT result = original.StretchRect(device, source, sourceRect, destination, destinationRect, filter);
-    if (SUCCEEDED(result)) ScaleAfterCopy(device, source);
     if (SUCCEEDED(result) && BeginObservation(device)) {
         RecordSurface(EventKind::CopySource, source);
         RecordSurface(EventKind::CopyDestination, destination);
@@ -733,8 +732,11 @@ private:
     static void AfterCopy(IDirect3DDevice9* device);
 };
 
+void LiveBeforeDraw(IDirect3DDevice9* device);
+
 HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
 {
+    LiveBeforeDraw(device);
     ProbeDraw(device);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
@@ -744,6 +746,7 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
 HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base,
     UINT minIndex, UINT vertices, UINT start, UINT count)
 {
+    LiveBeforeDraw(device);
     ProbeDraw(device);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
@@ -753,6 +756,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
 HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT count,
     const void* vertices, UINT stride)
 {
+    LiveBeforeDraw(device);
     ProbeDraw(device);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
@@ -762,6 +766,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
 HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT minIndex,
     UINT vertices, UINT count, const void* indices, D3DFORMAT format, const void* data, UINT stride)
 {
+    LiveBeforeDraw(device);
     ProbeDraw(device);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
@@ -1048,7 +1053,7 @@ void FinishReplayFrame(IDirect3DDevice9* device)
 
 
 // ---------------------------------------------------------------------------------------------
-// FSR on every frame (fsr_link.hpp): the scene and Sikkmod's packed depth at the copy of the finished scene, before the
+// FSR on every frame (fsr_link.hpp): the scene and Sikkmod's packed depth at the end of the scene, before the
 // HUD, go to FEAR.FsrReplay.exe --serve, and its output replaces the scene in the back buffer.
 
 struct ShaderEntry {
@@ -1128,7 +1133,9 @@ struct LiveFsr {
 
     // Since the last statistics line
     unsigned frames = 0, evaluatedFrames = 0, noDepth = 0, noCamera = 0, noCopy = 0;
+    bool sceneCopied = false;      // the game copied the scene; FSR runs at the first HUD draw after it
     unsigned jitteredDraws = 0, unjitteredDraws = 0, afterCopyDraws = 0;
+    std::array<std::uint64_t, 8> sceneEndShaders{};   // vertex shaders of the draws that ended the scene, logged once
     std::array<std::uint64_t, 8> unjitteredShaders{}; // vertex shaders drawing the scene without the shift, logged once
     std::array<std::uint64_t, 8> afterCopyShaders{};  // vertex shaders of depth-tested draws after FSR's input, logged once
     double cpuMs = 0.0, cpuMaxMs = 0.0;
@@ -1238,7 +1245,7 @@ void LiveProbe(IDirect3DDevice9* device)
         SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToWorld, &live.camera.objectToWorld[0][0], 3));
 }
 
-// The sub-pixel shift on one scene draw into a target of the render size, before the copy of the finished scene: added to
+// The sub-pixel shift on one scene draw into a target of the render size, before the scene ends: added to
 // the first two rows of a perspective mObjectToClip (so no full-screen pass) or to a
 // perspective fixed-function projection, and taken back after the draw
 JitterDraw::JitterDraw(IDirect3DDevice9* device)
@@ -1451,13 +1458,75 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
     return true;
 }
 
+// The game copies the whole scene at the end of its opaque pass; lights, glows and reflective objects are still drawn
+// over it before the HUD, so FSR waits for the first HUD draw after the copy (or Present)
 void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const RECT* sourceRect, IDirect3DSurface9* destination)
 {
-    if (!LiveActive() || live.evaluated || !source || !LiveBackBuffer(device) || source != live.backBuffer ||
+    if (!LiveActive() || live.evaluated || live.sceneCopied || !source || !LiveBackBuffer(device) || source != live.backBuffer ||
         destination == source || sourceRect) return;
     D3DSURFACE_DESC desc{};
     if (!destination || FAILED(IDirect3DSurface9_GetDesc(destination, &desc)) || desc.Width < live.width || desc.Height < live.height) return;
-    // The copy of the finished scene: from here on the frame is the HUD
+    live.sceneCopied = true;
+}
+
+void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source);
+
+// The scene is finished: FSR takes it, and with upscaling the game's back buffer becomes the HUD layer
+void LiveSceneEnd(IDirect3DDevice9* device)
+{
+    live.sceneCopied = false;
+    IDirect3DSurface9* source = live.backBuffer;
+    LiveEvaluate(device, source);
+    ScaleAfterCopy(device, source);
+}
+
+// A draw that starts the HUD: into the back buffer, without depth, in screen space or with a parallel projection
+bool HudStarts(IDirect3DDevice9* device)
+{
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return false;
+    const bool backBuffer = target == live.backBuffer;
+    IDirect3DSurface9_Release(target);
+    if (!backBuffer) return false;
+    DWORD depth = 0;
+    if (SUCCEEDED(IDirect3DDevice9_GetRenderState(device, D3DRS_ZENABLE, &depth)) && !depth) return true;
+    IDirect3DVertexShader9* vertexShader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertexShader))) return false;
+    if (vertexShader) {
+        const auto& vertex = LookupShader(vertexShader);
+        float clip[4][4]{};
+        return vertex.objectToClip >= 0 &&
+            SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToClip, &clip[0][0], 4)) &&
+            clip[3][0] == 0.0f && clip[3][1] == 0.0f && clip[3][2] == 0.0f;
+    }
+    DWORD fvf = 0;
+    D3DMATRIX projection{};
+    if (SUCCEEDED(IDirect3DDevice9_GetFVF(device, &fvf)) && (fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW) return true;
+    return SUCCEEDED(IDirect3DDevice9_GetTransform(device, D3DTS_PROJECTION, &projection)) &&
+        (projection.m[3][3] != 0.0f || projection.m[2][3] == 0.0f);
+}
+
+void DescribeDraw(IDirect3DDevice9* device, std::uint64_t shader, std::array<std::uint64_t, 8>& logged, const char* stage);
+
+// Before every draw: the first HUD draw after the scene's copy ends the scene
+void LiveBeforeDraw(IDirect3DDevice9* device)
+{
+    if (!live.sceneCopied || live.evaluated || !LiveActive() || !HudStarts(device)) return;
+    std::uint64_t hash = 0;
+    IDirect3DVertexShader9* vertexShader = nullptr;
+    if (SUCCEEDED(IDirect3DDevice9_GetVertexShader(device, &vertexShader)) && vertexShader) hash = LookupShader(vertexShader).hash;
+    DescribeDraw(device, hash, live.sceneEndShaders, "fsr-scene-end");
+    LiveSceneEnd(device);
+}
+
+// At Present, when no HUD draw came after the scene's copy
+void LiveBeforePresent(IDirect3DDevice9* device)
+{
+    if (live.sceneCopied && !live.evaluated && LiveActive()) LiveSceneEnd(device);
+}
+
+void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
+{
     live.evaluated = true;
     if (!live.packedDepth || !live.cameraSeen) {
         ++(live.packedDepth ? live.noCamera : live.noDepth);
@@ -1552,6 +1621,7 @@ void LiveEndFrame(bool togglePressed)
         }
     }
     live.evaluated = false;
+    live.sceneCopied = false;
     live.previousWroteOutput = live.wroteOutput;
     live.wroteOutput = false;
     live.jitter = false;
@@ -1642,6 +1712,7 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
 HRESULT WINAPI ObservePresent(IDirect3DDevice9* device, const RECT* source, const RECT* destination,
     HWND window, const RGNDATA* dirtyRegion)
 {
+    LiveBeforePresent(device);
     ScalePresent(device);
     FrameBoundary(device, true);
     return original.Present(device, source, destination, window, dirtyRegion);
