@@ -214,7 +214,8 @@ unsigned indirectFrame = 0;
 // FusionFix's GTAO over the whole scene: the seams where surfaces meet darken as much as they are closed in
 bool occlusionEnabled = false;
 float occlusionStrength = 0.6f;
-float occlusionRadius = 60.0f;   // game units
+float occlusionRadius = 110.0f;  // game units, FusionFix's 1.125 m
+float occlusionThin = 0.5f;      // thin occluder compensation, FusionFix's default
 float indirectLightStrength = 0.26f;
 bool reflectionFilterEnabled = false;
 reflection_filter::SceneCopy reflectionScene;
@@ -2259,7 +2260,7 @@ void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
             {temporal_noise::Offset(indirectFrame++), historyValid ? 1.0f : 0.0f, 1.0f / halfWidth, 1.0f / halfHeight},
             {}, {}, {}, {},
             {objectMotion ? 1.0f : 0.0f, 0.0f, 0.0f, 0.15f},
-            {occlusionRadius, occlusionEnabled ? occlusionStrength : 0.0f, 2.0f, 0.0f},
+            {occlusionRadius, occlusionEnabled ? occlusionStrength : 0.0f, occlusionThin, 0.0f},
         };
         for (unsigned row = 0; row < 4; ++row)
             for (unsigned col = 0; col < 4; ++col) constants[4 + row][col] = static_cast<float>(reproject[row][col]);
@@ -2916,6 +2917,14 @@ void EndLightingFrame()
         indirectLightStrength = milli / 1000.0f;
         Log("status stage=indirect-light strength=%.3f", indirectLightStrength);
     }
+    if (const int milli = live_server::occlusionRadiusRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
+        occlusionRadius = std::max(milli / 1000.0f, 10.0f);
+        Log("status stage=ambient-occlusion radius=%.1f", occlusionRadius);
+    }
+    if (const int milli = live_server::occlusionThinRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
+        occlusionThin = milli / 1000.0f;
+        Log("status stage=ambient-occlusion thin=%.2f", occlusionThin);
+    }
     if (const int milli = live_server::occlusionStrengthRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
         occlusionStrength = milli / 1000.0f;
         Log("status stage=ambient-occlusion strength=%.3f", occlusionStrength);
@@ -3159,9 +3168,12 @@ DWORD WINAPI Initialize(void* self)
         const float occlusion = std::wcstof(sharpness, nullptr);
         occlusionEnabled = std::isfinite(occlusion) && occlusion > 0.0f;
         if (occlusionEnabled) occlusionStrength = std::min(occlusion, 1.0f);
-        GetPrivateProfileStringW(L"Lighting", L"AmbientOcclusionRadius", L"60", sharpness, 32, path);
+        GetPrivateProfileStringW(L"Lighting", L"AmbientOcclusionRadius", L"110", sharpness, 32, path);
         const float radius = std::wcstof(sharpness, nullptr);
         if (std::isfinite(radius)) occlusionRadius = std::clamp(radius, 10.0f, 400.0f);
+        GetPrivateProfileStringW(L"Lighting", L"AmbientOcclusionThin", L"0.5", sharpness, 32, path);
+        const float thin = std::wcstof(sharpness, nullptr);
+        if (std::isfinite(thin)) occlusionThin = std::clamp(thin, 0.0f, 4.0f);
         Log("status stage=ambient-occlusion enabled=%d strength=%.3f radius=%.1f", occlusionEnabled, occlusionStrength,
             occlusionRadius);
         reflectionFilterEnabled = GetPrivateProfileIntW(L"Lighting", L"ReflectionFilter", 0, path) != 0;

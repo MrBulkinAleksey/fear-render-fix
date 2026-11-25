@@ -49,6 +49,8 @@ inline std::atomic<int> objectMotionRequest = -1;
 // Strengths in thousandths, -1 for no request
 inline std::atomic<int> indirectStrengthRequest = -1;
 inline std::atomic<int> occlusionStrengthRequest = -1;
+inline std::atomic<int> occlusionRadiusRequest = -1;
+inline std::atomic<int> occlusionThinRequest = -1;
 inline std::atomic<unsigned> lightingStatus = 0;
 
 using LightPosition = std::array<int, 3>;
@@ -313,6 +315,18 @@ inline void Serve(SOCKET client)
         } else if (command == "object-motion on" || command == "object-motion off") {
             objectMotionRequest.store(command == "object-motion on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);
+        } else if (command.starts_with("occlusion-radius ") || command.starts_with("occlusion-thin ")) {
+            // Radius in game units (10-400), thin occluder compensation (0-4)
+            const bool radius = command[10] == 'r';
+            const auto text = std::string(command.substr(radius ? 17 : 15));
+            char* end = nullptr;
+            const double value = std::strtod(text.c_str(), &end);
+            if (text.empty() || *end || !(value >= (radius ? 10.0 : 0.0)) || value > (radius ? 400.0 : 4.0)) {
+                Error(client, "expected a value in range");
+            } else {
+                (radius ? occlusionRadiusRequest : occlusionThinRequest).store(int(value * 1000 + 0.5), std::memory_order_relaxed);
+                SendStatus(client, true);
+            }
         } else if (command.starts_with("indirect-strength ") || command.starts_with("occlusion-strength ")) {
             // A strength from 0 to 8 for the indirect light, 0 to 1 for the occlusion
             const bool occlusion = command[0] == 'o';
