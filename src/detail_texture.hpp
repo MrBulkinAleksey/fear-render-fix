@@ -122,6 +122,7 @@ struct Settings {
 struct Patched {
     std::vector<DWORD> tokens;
     DWORD sampler = 0;
+    DWORD constant = 0; // the first of the two constants of Constants()
     unsigned diffuseSites = 0, normalSites = 0;
 };
 
@@ -135,14 +136,14 @@ constexpr DWORD Register(DWORD type, DWORD index)
     return 0x80000000 | ((type & 7) << 28) | ((type & 0x18) << 8) | index;
 }
 
-inline DWORD Bits(float value)
+// The two constants of a draw: the grain at strength (0-1) of the settings' albedo and bumps
+inline std::array<float, 8> Constants(const Settings& settings, float strength)
 {
-    DWORD bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    return bits;
+    const float albedo = settings.albedo * strength, bumps = settings.bumps * strength;
+    return {settings.tiling, 2 * albedo, 1 - albedo, 0, bumps, -0.5f * bumps, 0, 0};
 }
 
-inline Patched Link(std::span<const DWORD> source, int diffuse, int normal, const Settings& settings)
+inline Patched Link(std::span<const DWORD> source, int diffuse, int normal)
 {
     constexpr DWORD Version = 0xffff0300, End = 0xffff;
     if (source.size() < 2 || source[0] != Version || diffuse < 0) return {};
@@ -246,16 +247,14 @@ inline Patched Link(std::span<const DWORD> source, int diffuse, int normal, cons
     while (sampler > 0 && samplers[sampler]) --sampler;
     if (samplers[sampler]) return {};
 
-    // c[constant - 1]: tiling, 2 * albedo, 1 - albedo; c[constant]: bumps, -bumps / 2
+    // Set per draw (Constants): c[constant - 1] tiling, 2 * albedo, 1 - albedo; c[constant] bumps, -bumps / 2
     const DWORD tiles = constant - 1, bumps = constant;
     Patched result;
     result.sampler = sampler;
+    result.constant = tiles;
     auto& out = result.tokens;
     out.assign(source.begin(), source.begin() + firstInstruction);
     const DWORD literals[] = {
-        0x05000051, Register(D3DSPR_CONST, tiles) | 0x000f0000, Bits(settings.tiling), Bits(2 * settings.albedo),
-        Bits(1 - settings.albedo), 0,
-        0x05000051, Register(D3DSPR_CONST, bumps) | 0x000f0000, Bits(settings.bumps), Bits(-0.5f * settings.bumps), 0, 0,
         0x0200001f, 0x90000000, Register(D3DSPR_SAMPLER, sampler) | 0x000f0000,
     };
     out.insert(out.end(), std::begin(literals), std::end(literals));
@@ -304,6 +303,7 @@ public:
     struct Entry {
         IDirect3DPixelShader9* shader = nullptr;
         DWORD sampler = 0;
+        DWORD constant = 0;
     };
 
     void Reset()
@@ -316,8 +316,7 @@ public:
         device_ = nullptr;
     }
 
-    const Entry& Get(IDirect3DDevice9* device, IDirect3DPixelShader9* source, const shader_bytecode::Metadata& metadata,
-        const Settings& settings)
+    const Entry& Get(IDirect3DDevice9* device, IDirect3DPixelShader9* source, const shader_bytecode::Metadata& metadata)
     {
         if (device != device_) {
             Reset();
@@ -330,13 +329,14 @@ public:
             return entry->second;
         std::vector<DWORD> original(size / sizeof(DWORD));
         if (FAILED(IDirect3DPixelShader9_GetFunction(source, original.data(), &size))) return entry->second;
-        const auto patched = Link(original, metadata.diffuseSampler, metadata.normalSampler, settings);
+        const auto patched = Link(original, metadata.diffuseSampler, metadata.normalSampler);
         if (patched.tokens.empty() ||
             FAILED(IDirect3DDevice9_CreatePixelShader(device, patched.tokens.data(), &entry->second.shader))) {
             entry->second = {};
             return entry->second;
         }
         entry->second.sampler = patched.sampler;
+        entry->second.constant = patched.constant;
         return entry->second;
     }
 
@@ -376,6 +376,158 @@ private:
     IDirect3DDevice9* device_ = nullptr;
     IDirect3DTexture9* texture_ = nullptr;
     bool failed_ = false;
+};
+
+// How much a texture wants the grain, from one of its levels of about 128 texels: for a diffuse map the fine
+// contrast of its light (each texel against its four neighbours, relative to the mean), for a normal map how far its
+// normals lean on average. Concrete and plaster score high, paint, metal and tiles low.
+struct Score {
+    bool readable = false;
+    float colour = 0.0f; // fine contrast of a diffuse map
+    float bumps = 0.0f;  // mean lean of a normal map
+};
+
+inline bool ReadLevel(IDirect3DTexture9* texture, UINT level, std::vector<float>& rgb, UINT& width, UINT& height)
+{
+    D3DSURFACE_DESC desc{};
+    if (FAILED(IDirect3DTexture9_GetLevelDesc(texture, level, &desc)) || !desc.Width || !desc.Height) return false;
+    const bool dxt1 = desc.Format == D3DFMT_DXT1;
+    const bool dxt = dxt1 || desc.Format == D3DFMT_DXT2 || desc.Format == D3DFMT_DXT3 || desc.Format == D3DFMT_DXT4 ||
+        desc.Format == D3DFMT_DXT5;
+    const bool argb = desc.Format == D3DFMT_A8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8;
+    if ((!dxt && !argb) || desc.Pool != D3DPOOL_MANAGED) return false;
+    D3DLOCKED_RECT locked{};
+    if (FAILED(IDirect3DTexture9_LockRect(texture, level, &locked, nullptr, D3DLOCK_READONLY)) || !locked.pBits) return false;
+    width = desc.Width;
+    height = desc.Height;
+    rgb.assign(std::size_t(width) * height * 3, 0.0f);
+    const auto put = [&](UINT x, UINT y, float r, float g, float b) {
+        if (x >= width || y >= height) return;
+        auto* t = &rgb[(std::size_t(y) * width + x) * 3];
+        t[0] = r;
+        t[1] = g;
+        t[2] = b;
+    };
+    const auto* bits = static_cast<const std::uint8_t*>(locked.pBits);
+    if (argb) {
+        for (UINT y = 0; y < height; ++y)
+            for (UINT x = 0; x < width; ++x) {
+                const std::uint8_t* p = bits + y * locked.Pitch + x * 4;
+                put(x, y, p[2] / 255.0f, p[1] / 255.0f, p[0] / 255.0f);
+            }
+    } else {
+        // Only the colour block: DXT1 has it alone, DXT2-5 after an 8 byte alpha block (as FusionFix's ReadLevel)
+        const UINT blockSize = dxt1 ? 8 : 16;
+        for (UINT by = 0; by < (height + 3) / 4; ++by)
+            for (UINT bx = 0; bx < (width + 3) / 4; ++bx) {
+                const std::uint8_t* block = bits + by * locked.Pitch + bx * blockSize + (dxt1 ? 0 : 8);
+                const auto c0 = std::uint16_t(block[0] | (block[1] << 8)), c1 = std::uint16_t(block[2] | (block[3] << 8));
+                float palette[4][3];
+                const auto unpack = [](std::uint16_t c, float* out) {
+                    out[0] = ((c >> 11) & 31) / 31.0f;
+                    out[1] = ((c >> 5) & 63) / 63.0f;
+                    out[2] = (c & 31) / 31.0f;
+                };
+                unpack(c0, palette[0]);
+                unpack(c1, palette[1]);
+                for (int c = 0; c < 3; ++c) {
+                    if (!dxt1 || c0 > c1) {
+                        palette[2][c] = (2 * palette[0][c] + palette[1][c]) / 3;
+                        palette[3][c] = (palette[0][c] + 2 * palette[1][c]) / 3;
+                    } else {
+                        palette[2][c] = 0.5f * (palette[0][c] + palette[1][c]);
+                        palette[3][c] = 0;
+                    }
+                }
+                const std::uint32_t indices = block[4] | (block[5] << 8) | (block[6] << 16) | (std::uint32_t(block[7]) << 24);
+                for (UINT i = 0; i < 16; ++i) {
+                    const float* c = palette[(indices >> (2 * i)) & 3];
+                    put(bx * 4 + (i & 3), by * 4 + (i >> 2), c[0], c[1], c[2]);
+                }
+            }
+    }
+    IDirect3DTexture9_UnlockRect(texture, level);
+    return true;
+}
+
+inline Score Measure(IDirect3DBaseTexture9* base)
+{
+    Score score;
+    if (!base || IDirect3DBaseTexture9_GetType(base) != D3DRTYPE_TEXTURE) return score;
+    auto* texture = reinterpret_cast<IDirect3DTexture9*>(base);
+    D3DSURFACE_DESC desc{};
+    if (FAILED(IDirect3DTexture9_GetLevelDesc(texture, 0, &desc))) return score;
+    UINT level = 0;
+    const UINT levels = IDirect3DTexture9_GetLevelCount(texture);
+    while (level + 1 < levels && std::max(desc.Width >> level, desc.Height >> level) > 128) ++level;
+    std::vector<float> rgb;
+    UINT width = 0, height = 0;
+    if (!ReadLevel(texture, level, rgb, width, height) || width < 8 || height < 8) return score;
+    const auto luma = [&](UINT x, UINT y) {
+        const float* t = &rgb[(std::size_t(y % height) * width + x % width) * 3];
+        return 0.2126f * t[0] + 0.7152f * t[1] + 0.0722f * t[2];
+    };
+    double mean = 0, contrast = 0, lean = 0;
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x) {
+            const float l = luma(x, y);
+            mean += l;
+            contrast += std::abs(l - 0.25f * (luma(x + 1, y) + luma(x + width - 1, y) + luma(x, y + 1) + luma(x, y + height - 1)));
+            const float* t = &rgb[(std::size_t(y) * width + x) * 3];
+            lean += std::sqrt((t[0] * 2 - 1) * (t[0] * 2 - 1) + (t[1] * 2 - 1) * (t[1] * 2 - 1));
+        }
+    const double texels = double(width) * height;
+    score.readable = true;
+    score.colour = float(contrast / texels / std::max(mean / texels, 0.05));
+    score.bumps = float(lean / texels);
+    return score;
+}
+
+inline float Smoothstep(float low, float high, float x)
+{
+    const float t = std::clamp((x - low) / (high - low), 0.0f, 1.0f);
+    return t * t * (3 - 2 * t);
+}
+
+// Scores by texture, measured once each (a few a frame), forgotten now and then as the world streams textures
+class Scores {
+public:
+    // The measured score; one not yet measured reads as unreadable until a frame has room for it
+    const Score* Get(IDirect3DBaseTexture9* texture, bool& fresh)
+    {
+        fresh = false;
+        if (!texture) return nullptr;
+        D3DSURFACE_DESC desc{};
+        if (IDirect3DBaseTexture9_GetType(texture) == D3DRTYPE_TEXTURE)
+            IDirect3DTexture9_GetLevelDesc(reinterpret_cast<IDirect3DTexture9*>(texture), 0, &desc);
+        const auto found = scores_.find(texture);
+        if (found != scores_.end() && found->second.width == desc.Width && found->second.height == desc.Height &&
+            found->second.format == desc.Format) return &found->second.score;
+        if (measured_ >= PerFrame) return nullptr;
+        ++measured_;
+        fresh = true;
+        auto& entry = scores_[texture];
+        entry = {desc.Width, desc.Height, desc.Format, Measure(texture)};
+        return &entry.score;
+    }
+
+    void NewFrame()
+    {
+        measured_ = 0;
+        if (++frames_ % 3600 == 0) scores_.clear();
+    }
+
+    void Clear() { scores_.clear(); }
+
+private:
+    static constexpr unsigned PerFrame = 16;
+    struct Entry {
+        UINT width = 0, height = 0;
+        D3DFORMAT format = D3DFMT_UNKNOWN;
+        Score score;
+    };
+    std::unordered_map<IDirect3DBaseTexture9*, Entry> scores_;
+    unsigned measured_ = 0, frames_ = 0;
 };
 
 } // namespace detail_texture

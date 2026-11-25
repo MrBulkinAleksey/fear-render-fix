@@ -173,6 +173,8 @@ temporal_noise::Shaders noiseShaders;
 detail_texture::Shaders detailShaders;
 bool detailEnabled = true;
 detail_texture::Settings detailSettings;
+detail_texture::Scores detailScores;
+unsigned detailScoresLogged = 0;
 bool temporalNoiseEnabled = true;
 
 // Object motion for FSR, see object_motion.hpp: a render target of the render size bound as the second target during
@@ -443,6 +445,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
     vertexJitterShaders.Reset();
     noiseShaders.Reset();
     detailShaders.Reset();
+    detailScores.Clear();
     ReleaseMotion();
     reflectionScene.Reset();
     D3DPRESENT_PARAMETERS real{};
@@ -1271,6 +1274,7 @@ public:
     {
         if (!shader_) return;
         IDirect3DDevice9_SetPixelShader(device_, shader_);
+        IDirect3DDevice9_SetPixelShaderConstantF(device_, constant_, savedConstants_.data(), 2);
         original.SetTexture(device_, slot_, texture_);
         if (texture_) IDirect3DBaseTexture9_Release(texture_);
         for (std::size_t i = 0; i < States.size(); ++i) IDirect3DDevice9_SetSamplerState(device_, slot_, States[i], saved_[i]);
@@ -1284,8 +1288,42 @@ private:
     IDirect3DPixelShader9* shader_ = nullptr;
     IDirect3DBaseTexture9* texture_ = nullptr;
     DWORD slot_ = 0;
+    DWORD constant_ = 0;
     std::array<DWORD, States.size()> saved_{};
+    std::array<float, 8> savedConstants_{};
 };
+
+// How much grain the material of a draw takes, from its diffuse and normal maps (detail_texture::Score): concrete and
+// plaster all of it, paint, metal and tiles little or none. A texture that cannot be read, such as the scope's view
+// the game renders into a target, gets none.
+float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& metadata)
+{
+    const auto score = [&](int slot, bool normal) -> float {
+        if (slot < 0) return -1.0f;
+        IDirect3DBaseTexture9* texture = nullptr;
+        if (FAILED(IDirect3DDevice9_GetTexture(device, slot, &texture)) || !texture) return -1.0f;
+        bool fresh = false;
+        const auto* measured = detailScores.Get(texture, fresh);
+        float value = -1.0f;
+        if (measured && measured->readable) {
+            value = normal ? detail_texture::Smoothstep(0.08f, 0.30f, measured->bumps)
+                           : detail_texture::Smoothstep(0.03f, 0.12f, measured->colour);
+        }
+        if (fresh && detailScoresLogged < 64) {
+            ++detailScoresLogged;
+            D3DSURFACE_DESC desc{};
+            if (IDirect3DBaseTexture9_GetType(texture) == D3DRTYPE_TEXTURE)
+                IDirect3DTexture9_GetLevelDesc(reinterpret_cast<IDirect3DTexture9*>(texture), 0, &desc);
+            Log("status stage=detail-texture-score map=%s size=%ux%u format=0x%08X readable=%d colour=%.4f bumps=%.4f grain=%.2f",
+                normal ? "normal" : "diffuse", desc.Width, desc.Height, unsigned(desc.Format), measured->readable,
+                measured->colour, measured->bumps, value);
+        }
+        IDirect3DBaseTexture9_Release(texture);
+        return value;
+    };
+    const float colour = score(metadata.diffuseSampler, false), bumps = score(metadata.normalSampler, true);
+    return std::max({colour, bumps, 0.0f});
+}
 
 // Sikkmod's GTAO, SSR and shadow-blur noise moved every frame while FSR accumulates frames, see temporal_noise.hpp
 class NoiseDraw {
@@ -2234,6 +2272,8 @@ DetailDraw::DetailDraw(IDirect3DDevice9* device)
     // LookupShader takes the reference; the device keeps the shader alive through the draw
     const auto& metadata = LookupShader(shader);
     if (metadata.diffuseSampler < 0 || metadata.depthEncodeRG || !metadata.hash || !LiveBackBuffer(device)) return;
+    // Sikkmod's sky and skybox (rigid/solid/sky.fxo, skybox.fxo) are not surfaces
+    if (metadata.hash == 0xd27b55c3ff8cc1d2 || metadata.hash == 0xe86cb595fcd5831f) return;
     // The world only: characters' faces, skin and clothes, and the arms and weapon in hand, are skinned models,
     // which share Sikkmod's pixel shaders with the world but not its vertex shaders
     IDirect3DVertexShader9* vertex = nullptr;
@@ -2243,9 +2283,15 @@ DetailDraw::DetailDraw(IDirect3DDevice9* device)
     const bool mainScene = target == live.backBuffer;
     IDirect3DSurface9_Release(target);
     if (!mainScene) return;
-    const auto& patched = detailShaders.Get(device, shader, metadata, detailSettings);
+    const auto& patched = detailShaders.Get(device, shader, metadata);
     auto* detail = detailShaders.Texture(device);
     if (!patched.shader || !detail) return;
+    const float strength = DetailStrength(device, metadata);
+    if (strength < 0.02f) return;
+    const auto constants = detail_texture::Constants(detailSettings, strength);
+    constant_ = patched.constant;
+    IDirect3DDevice9_GetPixelShaderConstantF(device, constant_, savedConstants_.data(), 2);
+    IDirect3DDevice9_SetPixelShaderConstantF(device, constant_, constants.data(), 2);
 
     slot_ = patched.sampler;
     for (std::size_t i = 0; i < States.size(); ++i) IDirect3DDevice9_GetSamplerState(device, slot_, States[i], &saved_[i]);
@@ -3006,6 +3052,7 @@ void EndLightingFrame()
         Log("status stage=ambient-occlusion strength=%.3f", occlusionStrength);
     }
     reflectionScene.NewFrame();
+    detailScores.NewFrame();
     live_server::lightingStatus.store(unsigned(indirectLightEnabled) | (unsigned(reflectionFilterEnabled) << 1) |
         (unsigned(occlusionEnabled) << 2) | (unsigned(temporalNoiseEnabled) << 3) | (unsigned(motion.enabled) << 4) |
         (unsigned(detailEnabled) << 5),
