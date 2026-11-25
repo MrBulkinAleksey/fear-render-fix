@@ -1330,8 +1330,9 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
         return value;
     };
     const float colour = score(metadata.diffuseSampler, false), bumps = score(metadata.normalSampler, true);
-    // Unread or unreadable (the scope's view): none; any readable surface keeps the floor
-    if (colour < 0.0f && bumps < 0.0f) return 0.0f;
+    // A diffuse map not read yet or unreadable (the scope's view through its lens): none, whatever the normal map;
+    // any readable surface keeps the floor
+    if (colour < 0.0f) return 0.0f;
     float strength = std::max({detailSettings.floor, colour, bumps});
     // The relief only where the diffuse map's own pattern is rough (concrete, plaster): a smooth painted or plastic
     // surface gets the colour grain at the floor but no bumps, whether or not its specular map can be read
@@ -2323,17 +2324,21 @@ DetailDraw::DetailDraw(IDirect3DDevice9* device)
     if (!patched.shader || !detail) return;
     const float strength = detailEnabled ? DetailStrength(device, metadata) : 0.0f;
     if (strength < 0.02f && !bicubicEnabled && specularAntialias <= 0.0f) return;
-    // The diffuse map's size for the bicubic filter
+    // The diffuse map's size for the bicubic filter. A diffuse map the game renders into (the scope's view, which its
+    // lens shows) is no material: the draw stays as it is
     float width = 0, height = 0;
+    bool rendered = false;
     if (IDirect3DBaseTexture9* diffuse = nullptr; SUCCEEDED(IDirect3DDevice9_GetTexture(device, metadata.diffuseSampler, &diffuse)) && diffuse) {
         D3DSURFACE_DESC desc{};
         if (IDirect3DBaseTexture9_GetType(diffuse) == D3DRTYPE_TEXTURE &&
             SUCCEEDED(IDirect3DTexture9_GetLevelDesc(reinterpret_cast<IDirect3DTexture9*>(diffuse), 0, &desc))) {
             width = float(desc.Width);
             height = float(desc.Height);
+            rendered = (desc.Usage & D3DUSAGE_RENDERTARGET) != 0 || desc.Pool == D3DPOOL_DEFAULT;
         }
         IDirect3DBaseTexture9_Release(diffuse);
     }
+    if (rendered) return;
     const auto constants = detail_texture::Constants(detailSettings, strength, detailRelief, width, height, bicubicEnabled,
         specularAntialias, specularAntialiasLimit);
     constants_ = patched.constants;
