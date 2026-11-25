@@ -37,14 +37,14 @@ inline std::atomic<DWORD> lastFrame = 0;
 inline std::atomic<int> fsrRequest = -1;
 inline std::atomic<int> fsrState = 0;
 inline std::atomic<int> contactShadowRequest = -1;
-// Enabled in bit 0, affected draws in the last frame in the remaining bits.
-inline std::atomic<unsigned> contactShadowStatus = 0;
+// Enabled in bit 0, affected draws in bits 1–32, then distinct lights in the last frame.
+inline std::atomic<std::uint64_t> contactShadowStatus = 0;
 inline std::atomic<int> indirectLightRequest = -1;
 inline std::atomic<int> reflectionFilterRequest = -1;
 inline std::atomic<unsigned> lightingStatus = 0;
 
 using LightPosition = std::array<int, 3>;
-constexpr LightPosition CorridorLamp = {3524, -276, 216};
+constexpr std::uint64_t AllContactLights = 1;
 constexpr int LightCoordinateLimit = 1 << 20;
 
 constexpr std::uint64_t PackLightPosition(const LightPosition& position)
@@ -64,7 +64,7 @@ constexpr LightPosition UnpackLightPosition(std::uint64_t packed)
 }
 
 inline std::atomic<std::uint64_t> contactLightRequest = 0;
-inline std::atomic<std::uint64_t> contactLightPosition = PackLightPosition(CorridorLamp);
+inline std::atomic<std::uint64_t> contactLightPosition = AllContactLights;
 inline HMODULE pluginModule = nullptr;
 inline const unsigned char* imageBase = nullptr;
 inline unsigned imageSize = 0;
@@ -212,20 +212,26 @@ inline void SendStatus(SOCKET client, bool accepted)
     const auto tick = lastFrame.load(std::memory_order_relaxed);
     const char* phase = state == CaptureState::Capturing ? "capturing" : state == CaptureState::Idle ? "idle" : "queued";
     const int fsr = fsrState.load(std::memory_order_relaxed);
-    const unsigned contactShadows = contactShadowStatus.load(std::memory_order_relaxed);
+    const auto contactShadows = contactShadowStatus.load(std::memory_order_relaxed);
     const auto lighting = lightingStatus.load(std::memory_order_relaxed);
-    const auto position = UnpackLightPosition(contactLightPosition.load(std::memory_order_relaxed));
+    const auto target = contactLightPosition.load(std::memory_order_relaxed);
+    char light[48] = "null";
+    if (target != AllContactLights) {
+        const auto position = UnpackLightPosition(target);
+        std::snprintf(light, sizeof(light), "[%d,%d,%d]", position[0], position[1], position[2]);
+    }
     char json[512];
     const int bytes = std::snprintf(json, sizeof(json),
         "{\"process_id\":%u,\"capture_state\":\"%s\",\"capture_id\":%u,\"snapshots\":%u,"
         "\"accepted\":%s,\"last_frame_ms\":%lld,\"image_base\":\"0x%08X\",\"image_size\":%u,\"fsr\":\"%s\","
-        "\"contact_shadows\":%s,\"contact_shadow_draws\":%u,\"contact_shadow_light\":[%d,%d,%d],"
+        "\"contact_shadows\":%s,\"contact_shadow_draws\":%u,\"contact_shadow_lights\":%u,\"contact_shadow_light\":%s,"
         "\"indirect_light\":%s,\"reflection_filter\":%s}",
         unsigned(GetCurrentProcessId()), phase, unsigned(capture >> 32), unsigned(capture), accepted ? "true" : "false",
         tick ? static_cast<long long>(GetTickCount() - tick) : -1ll,
         static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(imageBase)), imageSize,
-        fsr == 2 ? "failed" : fsr == 1 ? "on" : "off", contactShadows & 1 ? "true" : "false", contactShadows >> 1,
-        position[0], position[1], position[2], lighting & 1 ? "true" : "false", lighting & 2 ? "true" : "false");
+        fsr == 2 ? "failed" : fsr == 1 ? "on" : "off", contactShadows & 1 ? "true" : "false",
+        unsigned(contactShadows >> 1), unsigned(contactShadows >> 33), light,
+        lighting & 1 ? "true" : "false", lighting & 2 ? "true" : "false");
     if (bytes > 0 && bytes < int(sizeof(json)) && SendHeader(client, static_cast<DWORD>(bytes))) {
         Send(client, json, static_cast<DWORD>(bytes));
     }
@@ -233,6 +239,11 @@ inline void SendStatus(SOCKET client, bool accepted)
 
 inline void SelectContactLight(SOCKET client, std::string_view args)
 {
+    if (args == "all") {
+        contactLightRequest.store(AllContactLights, std::memory_order_relaxed);
+        SendStatus(client, true);
+        return;
+    }
     LightPosition position{};
     for (std::size_t i = 0; i < position.size(); ++i) {
         const auto sep = args.find(' ');

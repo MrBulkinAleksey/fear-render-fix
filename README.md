@@ -43,7 +43,7 @@ The MCP server uses local port `5052` by default. Pass `--live-port` if the Linu
 - `live_request_capture` queues a capture for the next render boundary.
 - `live_request_fsr_replay` queues a two-frame FSR replay from the running game.
 - `live_set_fsr` turns FSR on every frame on or off; the status's `fsr` field shows `on`, `off` or `failed`.
-- `live_set_contact_shadows` enables or disables the selected lamp's contact shadows. `live_select_contact_shadow_light` takes rounded world coordinates from a `local-light` log record. Check `contact_shadows`, `contact_shadow_light` and `contact_shadow_draws` in `live_status` after a frame boundary.
+- `live_set_contact_shadows` enables or disables automatic contact shadows. `live_select_contact_shadow_light` takes rounded world coordinates from a `local-light` log record to isolate one light. Call it without coordinates to return to automatic mode. `live_status` reports `contact_shadow_lights` and `contact_shadow_draws` for the previous frame, and `contact_shadow_light` is `null` in automatic mode.
 - `live_set_lighting_effect` independently controls `indirect_light` and `reflection_filter` for comparisons.
 - `live_log` reads the render or DXVK log directly from the game.
 - `live_read_memory` reads 1–256 bytes at an RVA inside the readable `FEAR.exe` image.
@@ -105,7 +105,7 @@ Regular captures include `material-sampler` records with the game's original min
 
 ### Local contact shadows
 
-The test starts with the wall lamp by the pipes in the original campaign with Sikkmod v3 soft shadows. Its supported opaque lighting shaders trace eight samples on a short ray through the current packed depth and apply the resulting visibility to their own RGB contribution. The shadow fades in 44–56 game units from the lamp to keep its housing clear. `Ctrl+Shift+F7` toggles it. Set `[ContactShadows] Enabled = 0` to start with it off. It works with or without FSR. The first affected draw logs `contact-shadow-active`.
+Supported opaque local lights in the original campaign use contact shadows automatically with Sikkmod v3 soft shadows enabled. Each light traces eight samples through the current packed depth and applies visibility to its own RGB contribution. The shadow fades in 44–56 game units from the light to keep its housing clear. `Ctrl+Shift+F7` toggles it. Set `[ContactShadows] Enabled = 0` to start with it off. It works with or without FSR. The first affected draw logs `contact-shadow-active`.
 
 ### Indirect light and reflections
 

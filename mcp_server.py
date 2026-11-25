@@ -147,10 +147,12 @@ def live_state(port: int, command: str = "status") -> dict:
                 raise ValueError("invalid contact_shadows")
             if type(state["contact_shadow_draws"]) is not int or state["contact_shadow_draws"] < 0:
                 raise ValueError("invalid contact_shadow_draws")
-        if "contact_shadow_light" in state:
-            light = state["contact_shadow_light"]
+        light = state.get("contact_shadow_light")
+        if light is not None:
             if not isinstance(light, list) or len(light) != 3 or any(type(v) is not int for v in light):
                 raise ValueError("invalid contact_shadow_light")
+        if "contact_shadow_lights" in state and (type(state["contact_shadow_lights"]) is not int or state["contact_shadow_lights"] < 0):
+            raise ValueError("invalid contact_shadow_lights")
         for key in ("indirect_light", "reflection_filter"):
             if key in state and type(state[key]) is not bool:
                 raise ValueError(f"invalid {key}")
@@ -215,13 +217,16 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
         return live_state(live_port, "contact-shadows on" if enabled else "contact-shadows off")
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
-    def live_select_contact_shadow_light(x: int, y: int, z: int) -> dict[str, Any]:
-        """Choose one contact-shadow light by the rounded world coordinates in a local-light capture record."""
-        if any(not -(1 << 20) <= value < (1 << 20) for value in (x, y, z)):
-            raise ToolError("Light coordinates must be within the signed 21-bit range")
-        if "contact_shadow_light" not in live_state(live_port):
+    def live_select_contact_shadow_light(x: int | None = None, y: int | None = None, z: int | None = None) -> dict[str, Any]:
+        """Use automatic contact shadows for all compatible lights, or isolate one using its rounded local-light coordinates."""
+        position = (x, y, z)
+        automatic = all(value is None for value in position)
+        if not automatic and any(value is None or not -(1 << 20) <= value < (1 << 20) for value in position):
+            raise ToolError("Provide all three light coordinates within the signed 21-bit range, or omit them for automatic mode")
+        status = live_state(live_port)
+        if "contact_shadow_light" not in status or (automatic and "contact_shadow_lights" not in status):
             raise ToolError("The running F.E.A.R. plugin needs an update to select a contact-shadow light")
-        return live_state(live_port, f"contact-light {x} {y} {z}")
+        return live_state(live_port, "contact-light all" if automatic else f"contact-light {x} {y} {z}")
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
     def live_set_lighting_effect(effect: Literal["indirect_light", "reflection_filter"], enabled: bool) -> dict[str, Any]:

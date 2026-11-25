@@ -142,7 +142,9 @@ DWORD anisotropyOn = 8;
 DWORD capturedAnisotropy = 0;
 bool contactEnabled = false;
 unsigned contactShadowDraws = 0;
-live_server::LightPosition contactTarget = live_server::CorridorLamp;
+std::uint64_t contactTarget = live_server::AllContactLights;
+std::array<std::array<float, 3>, 256> contactSources{};
+unsigned contactSourceCount = 0;
 contact_shadows::Shaders contactShaders;
 bool indirectLightEnabled = false;
 float indirectLightStrength = 0.26f;
@@ -353,11 +355,14 @@ HRESULT WINAPI ObserveCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE typ
     return originalD3d.CreateDevice(d3d, adapter, type, focus, flags, params, result);
 }
 
+void ReleaseLiveDepth();
+
 HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params)
 {
     // Reset fails while a default pool resource or a state block of the device lives
     if (device == scale.device) EndScale();
     if (device == cas.device) ReleaseCas();
+    ReleaseLiveDepth();
     contactShaders.Reset();
     reflectionScene.Reset();
     D3DPRESENT_PARAMETERS real{};
@@ -1500,9 +1505,21 @@ struct LiveFsr {
 
 LiveFsr& live = *new LiveFsr; // never destroyed: the helper outlives nothing at exit, it watches the game process
 contact_shadows::Constants contactConstants{};
+fsr_live::Matrix contactViewProjection{};
 bool contactConstantsReady = false;
+IDirect3DTexture9* contactDepthFallback = nullptr;
+float contactDepthFallbackScale = 0.0f;
 bool contactReported = false;
 bool contactBindingError = false;
+
+void ReleaseLiveDepth()
+{
+    if (live.packedDepth) IDirect3DTexture9_Release(live.packedDepth);
+    live.packedDepth = nullptr;
+    if (contactDepthFallback) IDirect3DTexture9_Release(contactDepthFallback);
+    contactDepthFallback = nullptr;
+    contactConstantsReady = false;
+}
 
 bool LiveActive()
 {
@@ -1567,14 +1584,42 @@ bool LiveBackBuffer(IDirect3DDevice9* device)
     return live.width != 0;
 }
 
+void CaptureContactDepthEncoder(IDirect3DDevice9* device)
+{
+    IDirect3DVertexShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &shader)) || !shader) return;
+    const auto hash = LookupShader(shader).hash;
+    if (hash != shader_bytecode::SikkmodBumpDepth && hash != shader_bytecode::SikkmodAlphaTestDepth) return;
+
+    float scale[4]{};
+    if (FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, 4, scale, 1)) ||
+        !std::isfinite(scale[0]) || scale[0] <= 0.0f) return;
+    const float decodeScale = 1.0f / scale[0];
+    if (!std::isfinite(decodeScale)) return;
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    D3DSURFACE_DESC desc{};
+    constexpr GUID Texture9 = {0x85c31227, 0x3de5, 0x4f00, {0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5}};
+    // This buffer has been identified by its actual depth encoder this frame, even if no
+    // shadow-casting light has reached ShadowBlur yet. Only contact shadows use this fallback.
+    if (target != live.backBuffer && SUCCEEDED(IDirect3DSurface9_GetDesc(target, &desc)) &&
+        desc.Width == live.width && desc.Height == live.height && desc.Format == D3DFMT_A8R8G8B8) {
+        if (SUCCEEDED(IDirect3DSurface9_GetContainer(target, Texture9, reinterpret_cast<void**>(&contactDepthFallback))))
+            contactDepthFallbackScale = decodeScale;
+    }
+    IDirect3DSurface9_Release(target);
+}
+
 void LiveProbe(IDirect3DDevice9* device)
 {
-    const bool wantsCamera = (LiveActive() || indirectLightEnabled) && !live.cameraSeen;
-    const bool wantsDepth = (LiveActive() || contactEnabled || indirectLightEnabled) && !live.packedDepth;
+    const bool wantsCamera = (LiveActive() || indirectLightEnabled || contactEnabled) && !live.cameraSeen;
+    const bool wantsContactDepth = contactEnabled && !live.packedDepth && !contactDepthFallback;
+    const bool wantsDepth = (LiveActive() || indirectLightEnabled || contactEnabled) && !live.packedDepth;
     if (live.evaluated || (!wantsCamera && !wantsDepth) || !LiveBackBuffer(device)) return;
     IDirect3DPixelShader9* pixelShader = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixelShader)) || !pixelShader) return;
     const auto& pixel = LookupShader(pixelShader);
+    if (wantsContactDepth && pixel.depthEncodeRG && pixel.depthEncodeBA) CaptureContactDepthEncoder(device);
     if (pixel.depthSampler < 0) return;
 
     if (pixel.hash == shader_bytecode::SikkmodShadowBlur) {
@@ -1591,6 +1636,7 @@ void LiveProbe(IDirect3DDevice9* device)
         }
         live.packedDepth = reinterpret_cast<IDirect3DTexture9*>(texture);
         live.clipDepthScale = constant[0];
+        contactConstantsReady = false;
         return;
     }
 
@@ -1608,6 +1654,7 @@ void LiveProbe(IDirect3DDevice9* device)
     if (vertex.objectToClip < 0 || vertex.objectToWorld < 0) return;
     live.cameraSeen = SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToClip, &live.camera.objectToClip[0][0], 4)) &&
         SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToWorld, &live.camera.objectToWorld[0][0], 3));
+    if (live.cameraSeen) contactConstantsReady = false;
 }
 
 ReflectionDraw::ReflectionDraw(IDirect3DDevice9* device)
@@ -1675,17 +1722,23 @@ void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
     }
 }
 
-bool PrepareContactConstants(const LocalLightTransforms& light)
+bool PrepareContactConstants(const LocalLightTransforms& light, IDirect3DTexture9* packedDepth, float clipDepthScale)
 {
     D3DSURFACE_DESC depth{};
-    if (FAILED(IDirect3DTexture9_GetLevelDesc(live.packedDepth, 0, &depth)) ||
+    if (FAILED(IDirect3DTexture9_GetLevelDesc(packedDepth, 0, &depth)) ||
         depth.Width != live.width || depth.Height != live.height || depth.Format != D3DFMT_A8R8G8B8 ||
-        !std::isfinite(live.clipDepthScale) || live.clipDepthScale <= 0) return false;
+        !std::isfinite(clipDepthScale) || clipDepthScale <= 0) return false;
 
-    const auto camera = fsr_live::RecoverCamera(light.matrices);
-    const auto clipToWorld = fsr_live::Inverse(camera.viewProjection);
-    contactConstants[0] = {1.0f / live.width, 1.0f / live.height, live.clipDepthScale, float(camera.zIntercept)};
-    contactConstants[1] = {light.clip[0], light.clip[1], light.clip[3], float(camera.zFromW)};
+    const auto camera = fsr_live::RecoverCamera(live.cameraSeen ? live.camera : light.matrices);
+    contactViewProjection = camera.viewProjection;
+    if (live.cameraSeen && live.jitter) {
+        // LiveProbe reads the original camera before JitterDraw. Match the depth rendered with jitter.
+        for (unsigned i = 0; i < 2; ++i)
+            for (unsigned j = 0; j < 4; ++j) contactViewProjection[i][j] += live.jitterNdc[i] * contactViewProjection[3][j];
+    }
+    const auto clipToWorld = fsr_live::Inverse(contactViewProjection);
+    contactConstants[0] = {1.0f / live.width, 1.0f / live.height, clipDepthScale, float(camera.zIntercept)};
+    contactConstants[1][3] = float(camera.zFromW);
     for (std::size_t row = 0; row < 3; ++row) {
         const auto& inverse = clipToWorld[row];
         // Clip Z changes by zFromW times a change in W. The intercept cancels for a difference.
@@ -1695,15 +1748,20 @@ bool PrepareContactConstants(const LocalLightTransforms& light)
     return true;
 }
 
+bool SameLightPosition(const std::array<float, 3>& a, const std::array<float, 3>& b)
+{
+    return std::abs(a[0] - b[0]) <= 1.0f && std::abs(a[1] - b[1]) <= 1.0f && std::abs(a[2] - b[2]) <= 1.0f;
+}
+
 ContactDraw::ContactDraw(IDirect3DDevice9* device)
 {
-    if (!contactEnabled || !live.packedDepth || live.evaluated || live.sceneCopied) return;
+    auto* depth = live.packedDepth ? live.packedDepth : contactDepthFallback;
+    if (!contactEnabled || !depth || live.evaluated || live.sceneCopied) return;
     IDirect3DPixelShader9* pixel = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return;
     // LookupShader takes the returned reference. The device keeps this shader alive until the draw override.
-    const auto hash = LookupShader(pixel).hash;
-    const auto match = std::find(contact_shadows::LightShaders.begin(), contact_shadows::LightShaders.end(), hash);
-    if (match == contact_shadows::LightShaders.end()) return;
+    const auto metadata = LookupShader(pixel);
+    if (!metadata.hash || metadata.inverseLightRadius < 0) return;
 
     IDirect3DSurface9* target = nullptr;
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
@@ -1711,42 +1769,63 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
     IDirect3DSurface9_Release(target);
     if (!mainScene) return;
 
+    DWORD blend = 0, src = 0, dst = 0, op = 0;
+    if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_SRCBLEND, &src)) || (src != D3DBLEND_DESTALPHA && src != D3DBLEND_ONE) ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_DESTBLEND, &dst)) || dst != D3DBLEND_ONE ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_BLENDOP, &op)) || op != D3DBLENDOP_ADD) return;
+
+    float inverseRadius[4]{};
+    if (!ReadShaderConstant(device, metadata.inverseLightRadius, inverseRadius) ||
+        !std::isfinite(inverseRadius[0]) || inverseRadius[0] <= 0.0f) return;
     LocalLightTransforms light;
     if (!ReadLocalLightTransforms(device, light)) return;
-    for (std::size_t i = 0; i < light.world.size(); ++i) {
-        if (std::abs(light.world[i] - float(contactTarget[i])) > 1.0f) return;
+    if (contactTarget != live_server::AllContactLights) {
+        const auto position = live_server::UnpackLightPosition(contactTarget);
+        if (!SameLightPosition(light.world, {float(position[0]), float(position[1]), float(position[2])})) return;
     }
-
-    DWORD blend = 0, src = 0, dst = 0;
-    if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||
-        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_SRCBLEND, &src)) || src != D3DBLEND_DESTALPHA ||
-        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_DESTBLEND, &dst)) || dst != D3DBLEND_ONE) return;
 
     if (!contactConstantsReady) {
         try {
-            contactConstantsReady = PrepareContactConstants(light);
+            contactConstantsReady = PrepareContactConstants(light, depth, live.packedDepth ? live.clipDepthScale : contactDepthFallbackScale);
         } catch (const std::runtime_error&) {
             return;
         }
         if (!contactConstantsReady) return;
     }
 
+    // A first-person item may use a different projection on the same target. Its clip-space light
+    // would not line up with the scene depth. Test the transform before sharing this frame's camera.
+    const float tolerance = std::max(0.15f, std::abs(light.clip[3]) * 0.002f);
+    constexpr std::array<unsigned, 3> ClipComponents{0, 1, 3};
+    for (unsigned i = 0; i < ClipComponents.size(); ++i) {
+        const auto j = ClipComponents[i];
+        const auto& row = contactViewProjection[j];
+        const double projected = row[0] * light.world[0] + row[1] * light.world[1] + row[2] * light.world[2] + row[3];
+        if (std::abs(projected - light.clip[j]) > tolerance) return;
+        contactConstants[1][i] = light.clip[j];
+    }
+
     HRESULT result = S_OK;
-    auto* patched = contactShaders.Get(device, pixel, match - contact_shadows::LightShaders.begin(), result);
+    auto* patched = contactShaders.Get(device, pixel, metadata.hash, result);
     if (!patched) {
-        if (FAILED(result)) Log("error stage=contact-shadow-shader shader=0x%016llX hresult=0x%08X",
-            static_cast<unsigned long long>(hash), unsigned(result));
+        if (FAILED(result)) Log("status stage=contact-shadow-shader-skipped shader=0x%016llX hresult=0x%08X",
+            static_cast<unsigned long long>(metadata.hash), unsigned(result));
         return;
     }
-    if (!binding_.Apply(device, pixel, patched, live.packedDepth, contactConstants)) {
+    if (!binding_.Apply(device, pixel, patched, depth, contactConstants)) {
         if (!contactBindingError) Log("error stage=contact-shadow-bind");
         contactBindingError = true;
         return;
     }
     ++contactShadowDraws;
+    const auto end = contactSources.begin() + contactSourceCount;
+    if (end != contactSources.end() && std::none_of(contactSources.begin(), end, [&](const auto& position) {
+        return SameLightPosition(light.world, position);
+    })) contactSources[contactSourceCount++] = light.world;
     if (!contactReported) {
         Log("status stage=contact-shadow-active shader=0x%016llX world=%.3f,%.3f,%.3f",
-            static_cast<unsigned long long>(hash), light.world[0], light.world[1], light.world[2]);
+            static_cast<unsigned long long>(metadata.hash), light.world[0], light.world[1], light.world[2]);
         contactReported = true;
     }
 }
@@ -2136,9 +2215,7 @@ void LiveEndFrame(bool togglePressed)
     }
     if (!live.failed) live_server::fsrState.store(live.enabled ? 1 : 0, std::memory_order_relaxed);
 
-    if (live.packedDepth) IDirect3DTexture9_Release(live.packedDepth);
-    live.packedDepth = nullptr;
-    contactConstantsReady = false;
+    ReleaseLiveDepth();
     if (LiveActive()) {
         ++live.frames;
         if (!live.evaluated) {
@@ -2184,24 +2261,32 @@ void EndContactShadowFrame(bool togglePressed)
 {
     int requested = live_server::contactShadowRequest.exchange(-1, std::memory_order_relaxed);
     const auto selected = live_server::contactLightRequest.exchange(0, std::memory_order_relaxed);
-    if (selected && live_server::UnpackLightPosition(selected) != contactTarget) {
-        contactTarget = live_server::UnpackLightPosition(selected);
+    if (selected && selected != contactTarget) {
+        contactTarget = selected;
         live_server::contactLightPosition.store(selected, std::memory_order_relaxed);
         contactReported = false;
         contactShadowDraws = 0;
+        contactSourceCount = 0;
         live.reset = true;
-        Log("status stage=contact-shadow-target world=%d,%d,%d", contactTarget[0], contactTarget[1], contactTarget[2]);
+        if (selected == live_server::AllContactLights) Log("status stage=contact-shadow-target mode=automatic");
+        else {
+            const auto position = live_server::UnpackLightPosition(selected);
+            Log("status stage=contact-shadow-target world=%d,%d,%d", position[0], position[1], position[2]);
+        }
     }
     if (togglePressed) requested = contactEnabled ? 0 : 1;
     if (requested >= 0 && bool(requested) != contactEnabled) {
         contactEnabled = requested != 0;
         contactReported = false;
         contactShadowDraws = 0;
+        contactSourceCount = 0;
         live.reset = true;
         Log("status stage=contact-shadows enabled=%d", contactEnabled);
     }
-    live_server::contactShadowStatus.store((contactShadowDraws << 1) | unsigned(contactEnabled), std::memory_order_relaxed);
+    live_server::contactShadowStatus.store((std::uint64_t(contactSourceCount) << 33) |
+        (std::uint64_t(contactShadowDraws) << 1) | unsigned(contactEnabled), std::memory_order_relaxed);
     contactShadowDraws = 0;
+    contactSourceCount = 0;
 }
 
 void EndLightingFrame()
