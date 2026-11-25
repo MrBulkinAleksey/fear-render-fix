@@ -2338,8 +2338,10 @@ DetailDraw::DetailDraw(IDirect3DDevice9* device)
     slot_ = patched.sampler;
     for (std::size_t i = 0; i < States.size(); ++i) IDirect3DDevice9_GetSamplerState(device, slot_, States[i], &saved_[i]);
     IDirect3DDevice9_GetTexture(device, slot_, &texture_);
+    // Anisotropic 16x, the device's limit at most: on walls seen at a slant the grain otherwise smears into streaks
+    static const DWORD anisotropyLimit = std::min<DWORD>(16, material_filtering::AnisotropyLimit(device));
     const DWORD values[States.size()] = {D3DTADDRESS_WRAP, D3DTADDRESS_WRAP, D3DTEXF_LINEAR, D3DTEXF_ANISOTROPIC,
-        D3DTEXF_LINEAR, 4, FALSE, 0};
+        D3DTEXF_LINEAR, std::max<DWORD>(anisotropyLimit, 1), FALSE, 0};
     for (std::size_t i = 0; i < States.size(); ++i) IDirect3DDevice9_SetSamplerState(device, slot_, States[i], values[i]);
     original.SetTexture(device, slot_, reinterpret_cast<IDirect3DBaseTexture9*>(detail));
     IDirect3DDevice9_SetPixelShader(device, patched.shader);
