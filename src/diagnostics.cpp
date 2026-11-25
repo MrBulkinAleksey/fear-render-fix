@@ -1337,7 +1337,8 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
             bool fresh = false;
             if (const auto* measured = detailScores.Get(texture, fresh); measured && measured->readable) {
                 const auto& s = detailSettings;
-                const float shiny = std::max(detail_texture::Smoothstep(s.glossLow, s.glossHigh, measured->gloss),
+                const float shiny = std::max(detail_texture::Smoothstep(s.glossLow, s.glossHigh, measured->gloss) *
+                        detail_texture::Smoothstep(s.levelLow, s.levelHigh, measured->shine),
                     detail_texture::Smoothstep(s.shineLow, s.shineHigh, measured->shine));
                 strength *= 1.0f - shiny * (1.0f - detailSettings.shiny);
                 if (fresh && detailScoresLogged < 64) {
