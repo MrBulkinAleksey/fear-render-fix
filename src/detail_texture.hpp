@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "material_snippets_bytecode.hpp"
 #include "shader_bytecode.hpp"
 
 namespace detail_texture {
@@ -115,20 +116,20 @@ inline std::vector<std::vector<std::uint32_t>> MakeLevels()
 
 struct Settings {
     float tiling = 8.0f;   // detail repeats per repeat of the material's texture coordinates
-    float albedo = 0.15f;  // the grain's share of the diffuse colour
-    float bumps = 0.5f;    // the grain's share of the normal
+    float albedo = 0.3f;   // the grain's share of the diffuse colour
+    float bumps = 0.75f;   // the grain's share of the normal
     // From a texture's scores to the grain's strength, measured on FEAR's own textures (fine contrast mostly
     // 0.02-0.08, normal lean 0.01-0.15): none below the low end, all of it above the high end, never under the floor
     float colourLow = 0.015f, colourHigh = 0.06f;
     float bumpsLow = 0.03f, bumpsHigh = 0.15f;
-    float floor = 0.25f;
+    float floor = 0.5f;
 };
 
 struct Patched {
     std::vector<DWORD> tokens;
     DWORD sampler = 0;
-    DWORD constant = 0; // the first of the two constants of Constants()
-    unsigned diffuseSites = 0, normalSites = 0;
+    std::array<DWORD, 4> constants{}; // set per draw: tiling and grain, bumps, diffuse size, specular AA
+    unsigned diffuseSites = 0, normalSites = 0, bicubicSites = 0, specularSites = 0;
 };
 
 constexpr DWORD RegisterType(DWORD token)
@@ -141,21 +142,92 @@ constexpr DWORD Register(DWORD type, DWORD index)
     return 0x80000000 | ((type & 7) << 28) | ((type & 0x18) << 8) | index;
 }
 
-// The two constants of a draw: the grain at strength (0-1) of the settings' albedo and bumps
-inline std::array<float, 8> Constants(const Settings& settings, float strength)
+// The constants of a draw (Patched::constant, four of them): the grain at strength (0-1) of the settings' albedo and
+// bumps; the diffuse map's size for the bicubic filter (a huge size turns it off); specular AA strength and limit
+inline std::array<float, 16> Constants(const Settings& settings, float strength, float width, float height,
+    bool bicubic, float antialias, float antialiasLimit)
 {
     const float albedo = settings.albedo * strength, bumps = settings.bumps * strength;
-    return {settings.tiling, 2 * albedo, 1 - albedo, 0, bumps, -0.5f * bumps, 0, 0};
+    if (!bicubic || width < 1 || height < 1) width = height = 1.0e6f;
+    return {settings.tiling, 2 * albedo, 1 - albedo, 0, bumps, -0.5f * bumps, 0, 0,
+        width, height, 1 / width, 1 / height, antialias, antialiasLimit, 0, 0};
 }
 
-inline Patched Link(std::span<const DWORD> source, int diffuse, int normal)
+namespace splice {
+
+constexpr DWORD End = 0xffff;
+
+// The tokens of a snippet, its registers renumbered: temporaries by temps, v0 to coordinates and v1 to value (both
+// temporaries), oC0 to value, c to literals or parameters, s0 and s1 to the host's samplers
+struct Mapping {
+    const DWORD* temps = nullptr;
+    DWORD coordinates = 0, value = 0;
+    std::array<int, 16> constants{}; // snippet constant -> host constant, -1 none
+    DWORD samplers[2]{};
+};
+
+inline unsigned Temporaries(std::span<const std::uint32_t> code)
+{
+    unsigned count = 0;
+    for (std::size_t i = 0; i < code.size();) {
+        const auto length = 1 + ((code[i] >> 24) & 0xf);
+        for (std::size_t p = 1; p < length; ++p)
+            if (RegisterType(code[i + p]) == D3DSPR_TEMP) count = std::max<unsigned>(count, (code[i + p] & 0x7ff) + 1);
+        i += length;
+    }
+    return count;
+}
+
+inline bool Append(std::vector<DWORD>& out, std::span<const std::uint32_t> code, const Mapping& map)
+{
+    for (std::size_t i = 0; i < code.size();) {
+        const DWORD token = code[i];
+        const auto length = 1 + ((token >> 24) & 0xf);
+        out.push_back(token);
+        for (std::size_t p = 1; p < length; ++p) {
+            const DWORD operand = code[i + p];
+            const DWORD bits = operand & 0x0fff0000, index = operand & 0x7ff;
+            DWORD mapped = operand;
+            switch (RegisterType(operand)) {
+            case D3DSPR_TEMP: mapped = bits | Register(D3DSPR_TEMP, map.temps[index]); break;
+            case D3DSPR_INPUT:
+                if (index > 1) return false;
+                mapped = bits | Register(D3DSPR_TEMP, index ? map.value : map.coordinates);
+                break;
+            case D3DSPR_COLOROUT:
+                if (index) return false;
+                mapped = bits | Register(D3DSPR_TEMP, map.value);
+                break;
+            case D3DSPR_CONST:
+                if (index >= map.constants.size() || map.constants[index] < 0) return false;
+                mapped = bits | Register(D3DSPR_CONST, DWORD(map.constants[index]));
+                break;
+            case D3DSPR_SAMPLER:
+                if (index > 1) return false;
+                mapped = bits | Register(D3DSPR_SAMPLER, map.samplers[index]);
+                break;
+            default: return false;
+            }
+            out.push_back(mapped);
+        }
+        i += length;
+    }
+    return true;
+}
+
+} // namespace splice
+
+// The material patch: after each plain top-level texld of the diffuse map, FusionFix's bicubic filter and the detail
+// grain; of the normal map, the detail slopes; of the specular map (with a normal map), specular AA. See the top.
+inline Patched Link(std::span<const DWORD> source, int diffuse, int normal, int specular)
 {
     constexpr DWORD Version = 0xffff0300, End = 0xffff;
     if (source.size() < 2 || source[0] != Version || diffuse < 0) return {};
     std::array<bool, 32> temps{};
     std::array<bool, 224> constants{};
     std::array<bool, 16> samplers{};
-    struct Site { std::size_t offset; bool diffuse; };
+    enum class Kind { Diffuse, Normal, Specular };
+    struct Site { std::size_t offset; Kind kind; };
     std::vector<Site> sites;
     std::size_t firstInstruction = 0, end = 0;
     int depth = 0;
@@ -185,26 +257,24 @@ inline Patched Link(std::span<const DWORD> source, int diffuse, int normal)
             if (type == D3DSPR_CONST && reg < constants.size()) constants[reg] = true;
             if (type == D3DSPR_SAMPLER && reg < samplers.size()) samplers[reg] = true;
         }
-        // A plain texld (no projection or bias) of the diffuse or normal map outside flow control, into a temporary
+        // A plain texld (no projection or bias) outside flow control, into a temporary that keeps its components
         if (opcode == D3DSIO_TEX && !(token & 0x00ff0000) && length == 4 && depth == 0) {
             const DWORD destination = source[offset + 1], coordinate = source[offset + 2], sampler = source[offset + 3];
             const int slot = RegisterType(sampler) == D3DSPR_SAMPLER ? int(sampler & 0x7ff) : -1;
-            const bool isDiffuse = slot == diffuse, isNormal = slot == normal && normal >= 0;
             const DWORD mask = (destination >> 16) & 0xf;
-            if ((isDiffuse || isNormal) && RegisterType(destination) == D3DSPR_TEMP && !(coordinate & 0x2000) &&
-                ((destination >> 20) & 0xf) == 0 && (mask & (isDiffuse ? 0x7 : 0x3)) == (isDiffuse ? 0x7u : 0x3u))
-                sites.push_back({offset, isDiffuse});
+            const bool plain = RegisterType(destination) == D3DSPR_TEMP && !(coordinate & 0x2000) && ((destination >> 20) & 0xf) == 0;
+            if (plain && slot == diffuse && mask == 0xf) sites.push_back({offset, Kind::Diffuse});
+            else if (plain && normal >= 0 && slot == normal && (mask & 0x3) == 0x3) sites.push_back({offset, Kind::Normal});
+            else if (plain && normal >= 0 && specular >= 0 && slot == specular && (mask & 0x8)) sites.push_back({offset, Kind::Specular});
         }
         offset += length;
     }
-    if (!end || end + 1 != source.size() || !firstInstruction || sites.empty() ||
-        std::none_of(sites.begin(), sites.end(), [](const Site& site) { return site.diffuse; })) return {};
-    // Registers clear of the later passes: contact shadows own r30-r31, c200-c223 and s15. Below r30: a temporary the
-    // shader never uses, or one whose value is dead at every site: the next instruction touching it, at the top level,
-    // overwrites all four components without reading it. A shader that already uses r30 or r31 is one contact shadows
-    // leave alone, so a free one of those is the last choice.
-    const auto deadAfter = [&](DWORD candidate, std::size_t site) {
-        // The site's texld reads its coordinates after the inserted scaling, and its result feeds the grain
+    if (!end || end + 1 != source.size() || !firstInstruction ||
+        std::none_of(sites.begin(), sites.end(), [](const Site& site) { return site.kind == Kind::Diffuse; })) return {};
+
+    // A temporary is free at a site when the next instruction touching it, at the top level, overwrites all four
+    // components without reading it (or nothing touches it again); the site's own result never is
+    const auto deadAt = [&](DWORD candidate, std::size_t site) {
         if ((source[site + 1] & 0x7ff) == candidate) return false;
         int level = 0;
         for (std::size_t offset = site; offset < end;) {
@@ -217,7 +287,6 @@ inline Patched Link(std::span<const DWORD> source, int diffuse, int normal)
                 for (std::size_t p = 1; p < length; ++p) {
                     const DWORD operand = source[offset + p];
                     if (!(operand & 0x80000000) || RegisterType(operand) != D3DSPR_TEMP || (operand & 0x7ff) != candidate) continue;
-                    // The first parameter of an instruction with a result is its destination
                     const bool destination = p == 1 && opcode != D3DSIO_IF && opcode != D3DSIO_IFC && opcode != D3DSIO_BREAKC &&
                         opcode != D3DSIO_BREAKP && opcode != D3DSIO_TEXKILL && opcode != D3DSIO_REP && opcode != D3DSIO_LOOP;
                     if (destination) {
@@ -232,73 +301,116 @@ inline Patched Link(std::span<const DWORD> source, int diffuse, int normal)
             if (writes) return full && level == 0;
             offset += length;
         }
-        return true; // never touched again
+        return true;
     };
-    DWORD temp = 0;
-    while (temp < 30 && temps[temp]) ++temp;
-    if (temp >= 30) {
-        for (temp = 0; temp < 30; ++temp)
-            if (std::all_of(sites.begin(), sites.end(), [&](const Site& site) { return deadAfter(temp, site.offset); })) break;
-    }
-    if (temp >= 30) {
-        temp = 30;
-        while (temp < temps.size() && temps[temp]) ++temp;
-        if (temp >= temps.size()) return {};
-    }
-    DWORD constant = 199;
-    while (constant > 0 && (constants[constant] || constants[constant - 1])) --constant;
-    if (constant < 2) return {};
+    // Free temporaries at a site: below r30 first (contact shadows own r30-r31), r30-r31 only if the shader
+    // already uses one of them (then contact shadows leave it alone anyway)
+    const bool highTemps = temps[30] || temps[31];
+    const auto freeAt = [&](std::size_t site, unsigned count, std::vector<DWORD>& chosen) {
+        chosen.clear();
+        for (DWORD r = 0; r < 32 && chosen.size() < count; ++r) {
+            if (r >= 30 && !highTemps) break;
+            if (!temps[r] || deadAt(r, site)) chosen.push_back(r);
+        }
+        return chosen.size() == count;
+    };
+    const unsigned bicubicTemps = splice::Temporaries(material_snippets::BicubicCode);
+    const unsigned antialiasTemps = splice::Temporaries(material_snippets::SpecularAntialiasCode);
+
+    // Constants: four set per draw, then the snippets' literals, all below c200 and unused by the shader
+    std::vector<DWORD> freeConstants;
+    for (DWORD c = 199; c > 0 && freeConstants.size() < 16; --c)
+        if (!constants[c]) freeConstants.push_back(c);
+    const std::size_t literalCount = std::size(material_snippets::BicubicLiterals) + std::size(material_snippets::SpecularAntialiasLiterals);
+    if (freeConstants.size() < 4 + literalCount) return {};
+    const DWORD tiles = freeConstants[0], bumps = freeConstants[1], size = freeConstants[2], antialias = freeConstants[3];
     DWORD sampler = 14;
     while (sampler > 0 && samplers[sampler]) --sampler;
     if (samplers[sampler]) return {};
 
-    // Set per draw (Constants): c[constant - 1] tiling, 2 * albedo, 1 - albedo; c[constant] bumps, -bumps / 2
-    const DWORD tiles = constant - 1, bumps = constant;
     Patched result;
     result.sampler = sampler;
-    result.constant = tiles;
+    result.constants = {tiles, bumps, size, antialias};
     auto& out = result.tokens;
     out.assign(source.begin(), source.begin() + firstInstruction);
-    const DWORD literals[] = {
-        0x0200001f, 0x90000000, Register(D3DSPR_SAMPLER, sampler) | 0x000f0000,
+    out.insert(out.end(), {0x0200001f, 0x90000000, Register(D3DSPR_SAMPLER, sampler) | 0x000f0000});
+    splice::Mapping bicubicMap, antialiasMap;
+    bicubicMap.constants.fill(-1);
+    antialiasMap.constants.fill(-1);
+    std::size_t nextConstant = 4;
+    const auto define = [&](const auto& literals, splice::Mapping& map) {
+        for (const auto& literal : literals) {
+            const DWORD host = freeConstants[nextConstant++];
+            out.insert(out.end(), {0x05000051, Register(D3DSPR_CONST, host) | 0x000f0000, literal[1], literal[2], literal[3], literal[4]});
+            map.constants[literal[0]] = int(host);
+        }
     };
-    out.insert(out.end(), std::begin(literals), std::end(literals));
+    define(material_snippets::BicubicLiterals, bicubicMap);
+    define(material_snippets::SpecularAntialiasLiterals, antialiasMap);
+    bicubicMap.constants[material_snippets::BicubicDiffuseSize] = int(size);
+    antialiasMap.constants[material_snippets::SpecularAntialiasAntialias] = int(antialias);
+    bicubicMap.samplers[0] = DWORD(diffuse);
+    antialiasMap.samplers[1] = normal >= 0 ? DWORD(normal) : 0;
 
     constexpr DWORD Identity = 0xe4 << 16, X = 0x00 << 16, Y = 0x55 << 16, Z = 0xaa << 16;
-    const DWORD t = Register(D3DSPR_TEMP, temp);
     std::size_t next = 0;
+    std::vector<DWORD> chosen;
     for (std::size_t offset = firstInstruction; offset < end;) {
         const auto length = shader_bytecode::TokenLength(source, offset);
-        const bool site = next < sites.size() && sites[next].offset == offset;
+        const Site* site = next < sites.size() && sites[next].offset == offset ? &sites[next] : nullptr;
+        if (site) ++next;
+        const unsigned needed = !site ? 0 : site->kind == Kind::Diffuse ? 2 + bicubicTemps :
+            site->kind == Kind::Normal ? 1 : 1 + antialiasTemps;
+        // No room for the bicubic filter (heavy ambient shaders): the grain alone; no room at all: the site stays
+        bool bicubic = site && site->kind == Kind::Diffuse;
+        if (site && !freeAt(site->offset, needed, chosen)) {
+            bicubic = false;
+            if (site->kind != Kind::Diffuse || !freeAt(site->offset, 2, chosen)) site = nullptr;
+        }
+        const DWORD target = source[offset + 1] & 0x7ff;
         if (site) {
-            // The detail coordinates first: the texld may overwrite its own coordinate register
-            const DWORD scale[] = {0x03000005, t | (0x3 << 16), source[offset + 2], Register(D3DSPR_CONST, tiles) | X};
-            out.insert(out.end(), std::begin(scale), std::end(scale));
+            // The texture coordinates first: the texld may overwrite its own coordinate register
+            out.insert(out.end(), {0x02000001, Register(D3DSPR_TEMP, chosen[0]) | (0x3 << 16), source[offset + 2]});
         }
         out.insert(out.end(), source.begin() + offset, source.begin() + offset + length);
         if (site) {
-            const DWORD target = source[offset + 1] & 0x7ff;
-            const DWORD fetch[] = {0x03000042, t | (0xf << 16), t | Identity, Register(D3DSPR_SAMPLER, sampler) | Identity};
-            out.insert(out.end(), std::begin(fetch), std::end(fetch));
-            if (sites[next].diffuse) {
-                const DWORD grain[] = {
-                    0x04000004, t | (0x1 << 16), t | Z, Register(D3DSPR_CONST, tiles) | Y, Register(D3DSPR_CONST, tiles) | Z,
-                    0x03000005, Register(D3DSPR_TEMP, target) | (0x7 << 16), Register(D3DSPR_TEMP, target) | Identity, t | X,
-                };
-                out.insert(out.end(), std::begin(grain), std::end(grain));
-                ++result.diffuseSites;
-            } else {
-                const DWORD slope[] = {
-                    0x04000004, t | (0x3 << 16), t | Identity, Register(D3DSPR_CONST, bumps) | X, Register(D3DSPR_CONST, bumps) | Y,
-                    0x03000002, Register(D3DSPR_TEMP, target) | (0x3 << 16), Register(D3DSPR_TEMP, target) | Identity, t | Identity,
-                };
-                out.insert(out.end(), std::begin(slope), std::end(slope));
-                ++result.normalSites;
+            const DWORD coordinates = Register(D3DSPR_TEMP, chosen[0]);
+            if (bicubic) {
+                bicubicMap.temps = chosen.data() + 2;
+                bicubicMap.coordinates = chosen[0];
+                bicubicMap.value = target;
+                if (!splice::Append(out, material_snippets::BicubicCode, bicubicMap)) return {};
+                ++result.bicubicSites;
             }
-            ++next;
+            if (site->kind == Kind::Specular) {
+                antialiasMap.temps = chosen.data() + 1;
+                antialiasMap.coordinates = chosen[0];
+                antialiasMap.value = target;
+                if (!splice::Append(out, material_snippets::SpecularAntialiasCode, antialiasMap)) return {};
+                ++result.specularSites;
+            }
+            if (site->kind != Kind::Specular) {
+                const DWORD t = Register(D3DSPR_TEMP, site->kind == Kind::Diffuse ? chosen[1] : chosen[0]);
+                const DWORD source2 = site->kind == Kind::Diffuse ? coordinates : Register(D3DSPR_TEMP, chosen[0]);
+                // Normal sites keep the coordinates in their only temporary until the fetch overwrites it
+                out.insert(out.end(), {0x03000005, t | (0x3 << 16), source2 | Identity, Register(D3DSPR_CONST, tiles) | X});
+                out.insert(out.end(), {0x03000042, t | (0xf << 16), t | Identity, Register(D3DSPR_SAMPLER, sampler) | Identity});
+                if (site->kind == Kind::Diffuse) {
+                    out.insert(out.end(), {
+                        0x04000004, t | (0x1 << 16), t | Z, Register(D3DSPR_CONST, tiles) | Y, Register(D3DSPR_CONST, tiles) | Z,
+                        0x03000005, Register(D3DSPR_TEMP, target) | (0x7 << 16), Register(D3DSPR_TEMP, target) | Identity, t | X});
+                    ++result.diffuseSites;
+                } else {
+                    out.insert(out.end(), {
+                        0x04000004, t | (0x3 << 16), t | Identity, Register(D3DSPR_CONST, bumps) | X, Register(D3DSPR_CONST, bumps) | Y,
+                        0x03000002, Register(D3DSPR_TEMP, target) | (0x3 << 16), Register(D3DSPR_TEMP, target) | Identity, t | Identity});
+                    ++result.normalSites;
+                }
+            }
         }
         offset += length;
     }
+    if (!result.diffuseSites) return {};
     out.push_back(End);
     return result;
 }
@@ -308,7 +420,7 @@ public:
     struct Entry {
         IDirect3DPixelShader9* shader = nullptr;
         DWORD sampler = 0;
-        DWORD constant = 0;
+        std::array<DWORD, 4> constants{};
     };
 
     void Reset()
@@ -334,14 +446,14 @@ public:
             return entry->second;
         std::vector<DWORD> original(size / sizeof(DWORD));
         if (FAILED(IDirect3DPixelShader9_GetFunction(source, original.data(), &size))) return entry->second;
-        const auto patched = Link(original, metadata.diffuseSampler, metadata.normalSampler);
+        const auto patched = Link(original, metadata.diffuseSampler, metadata.normalSampler, metadata.specularSampler);
         if (patched.tokens.empty() ||
             FAILED(IDirect3DDevice9_CreatePixelShader(device, patched.tokens.data(), &entry->second.shader))) {
             entry->second = {};
             return entry->second;
         }
         entry->second.sampler = patched.sampler;
-        entry->second.constant = patched.constant;
+        entry->second.constants = patched.constants;
         return entry->second;
     }
 

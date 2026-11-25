@@ -47,6 +47,8 @@ inline std::atomic<int> occlusionRequest = -1;
 inline std::atomic<int> temporalNoiseRequest = -1;
 inline std::atomic<int> objectMotionRequest = -1;
 inline std::atomic<int> detailRequest = -1;
+inline std::atomic<int> bicubicRequest = -1;
+inline std::atomic<int> specularAntialiasRequest = -1; // thousandths
 // detail-tune: colour low, high, bumps low, high, floor, albedo, bumps, tiling; read by the render thread once ready
 inline std::array<float, 8> detailTune{};
 inline std::atomic<bool> detailTuneReady = false;
@@ -319,6 +321,19 @@ inline void Serve(SOCKET client)
         } else if (command == "detail-textures on" || command == "detail-textures off") {
             detailRequest.store(command == "detail-textures on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);
+        } else if (command == "bicubic on" || command == "bicubic off") {
+            bicubicRequest.store(command == "bicubic on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command.starts_with("specular-aa ")) {
+            const std::string text(command.substr(12));
+            char* end = nullptr;
+            const double value = std::strtod(text.c_str(), &end);
+            if (text.empty() || *end || !(value >= 0) || value > 8) {
+                Error(client, "expected a specular AA strength from 0 to 8");
+            } else {
+                specularAntialiasRequest.store(int(value * 1000 + 0.5), std::memory_order_relaxed);
+                SendStatus(client, true);
+            }
         } else if (command.starts_with("detail-tune ")) {
             std::array<float, 8> values{};
             const std::string text(command.substr(12));

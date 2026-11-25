@@ -172,6 +172,9 @@ vertex_jitter::Shaders vertexJitterShaders;
 temporal_noise::Shaders noiseShaders;
 detail_texture::Shaders detailShaders;
 bool detailEnabled = true;
+bool bicubicEnabled = true;              // FusionFix's bicubic filter where the diffuse map is magnified
+float specularAntialias = 1.0f;          // FusionFix's specular AA: strength, 0 off
+float specularAntialiasLimit = 0.3f;     // the most of the gloss it takes off
 detail_texture::Settings detailSettings;
 detail_texture::Scores detailScores;
 unsigned detailScoresLogged = 0;
@@ -1274,7 +1277,8 @@ public:
     {
         if (!shader_) return;
         IDirect3DDevice9_SetPixelShader(device_, shader_);
-        IDirect3DDevice9_SetPixelShaderConstantF(device_, constant_, savedConstants_.data(), 2);
+        for (std::size_t i = 0; i < constants_.size(); ++i)
+            IDirect3DDevice9_SetPixelShaderConstantF(device_, constants_[i], &savedConstants_[4 * i], 1);
         original.SetTexture(device_, slot_, texture_);
         if (texture_) IDirect3DBaseTexture9_Release(texture_);
         for (std::size_t i = 0; i < States.size(); ++i) IDirect3DDevice9_SetSamplerState(device_, slot_, States[i], saved_[i]);
@@ -1288,9 +1292,9 @@ private:
     IDirect3DPixelShader9* shader_ = nullptr;
     IDirect3DBaseTexture9* texture_ = nullptr;
     DWORD slot_ = 0;
-    DWORD constant_ = 0;
+    std::array<DWORD, 4> constants_{};
     std::array<DWORD, States.size()> saved_{};
-    std::array<float, 8> savedConstants_{};
+    std::array<float, 16> savedConstants_{};
 };
 
 // How much grain the material of a draw takes, from its diffuse and normal maps (detail_texture::Score): concrete and
@@ -2268,7 +2272,7 @@ bool MotionDraw::Apply(IDirect3DDevice9* device, std::uint64_t call)
 
 DetailDraw::DetailDraw(IDirect3DDevice9* device)
 {
-    if (!detailEnabled) return;
+    if (!detailEnabled && !bicubicEnabled && specularAntialias <= 0.0f) return;
     IDirect3DPixelShader9* shader = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return;
     UseShaderTable(device);
@@ -2289,12 +2293,26 @@ DetailDraw::DetailDraw(IDirect3DDevice9* device)
     const auto& patched = detailShaders.Get(device, shader, metadata);
     auto* detail = detailShaders.Texture(device);
     if (!patched.shader || !detail) return;
-    const float strength = DetailStrength(device, metadata);
-    if (strength < 0.02f) return;
-    const auto constants = detail_texture::Constants(detailSettings, strength);
-    constant_ = patched.constant;
-    IDirect3DDevice9_GetPixelShaderConstantF(device, constant_, savedConstants_.data(), 2);
-    IDirect3DDevice9_SetPixelShaderConstantF(device, constant_, constants.data(), 2);
+    const float strength = detailEnabled ? DetailStrength(device, metadata) : 0.0f;
+    if (strength < 0.02f && !bicubicEnabled && specularAntialias <= 0.0f) return;
+    // The diffuse map's size for the bicubic filter
+    float width = 0, height = 0;
+    if (IDirect3DBaseTexture9* diffuse = nullptr; SUCCEEDED(IDirect3DDevice9_GetTexture(device, metadata.diffuseSampler, &diffuse)) && diffuse) {
+        D3DSURFACE_DESC desc{};
+        if (IDirect3DBaseTexture9_GetType(diffuse) == D3DRTYPE_TEXTURE &&
+            SUCCEEDED(IDirect3DTexture9_GetLevelDesc(reinterpret_cast<IDirect3DTexture9*>(diffuse), 0, &desc))) {
+            width = float(desc.Width);
+            height = float(desc.Height);
+        }
+        IDirect3DBaseTexture9_Release(diffuse);
+    }
+    const auto constants = detail_texture::Constants(detailSettings, strength, width, height, bicubicEnabled,
+        specularAntialias, specularAntialiasLimit);
+    constants_ = patched.constants;
+    for (std::size_t i = 0; i < constants_.size(); ++i) {
+        IDirect3DDevice9_GetPixelShaderConstantF(device, constants_[i], &savedConstants_[4 * i], 1);
+        IDirect3DDevice9_SetPixelShaderConstantF(device, constants_[i], &constants[4 * i], 1);
+    }
 
     slot_ = patched.sampler;
     for (std::size_t i = 0; i < States.size(); ++i) IDirect3DDevice9_GetSamplerState(device, slot_, States[i], &saved_[i]);
@@ -3038,6 +3056,11 @@ void EndLightingFrame()
     toggle(live_server::temporalNoiseRequest, temporalNoiseEnabled, "temporal-noise");
     toggle(live_server::objectMotionRequest, motion.enabled, "object-motion");
     toggle(live_server::detailRequest, detailEnabled, "detail-textures");
+    toggle(live_server::bicubicRequest, bicubicEnabled, "bicubic");
+    if (const int milli = live_server::specularAntialiasRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
+        specularAntialias = milli / 1000.0f;
+        Log("status stage=specular-aa strength=%.3f", specularAntialias);
+    }
     if (live_server::detailTuneReady.exchange(false, std::memory_order_acquire)) {
         const auto& t = live_server::detailTune;
         detailSettings.colourLow = t[0];
@@ -3327,8 +3350,14 @@ DWORD WINAPI Initialize(void* self)
             return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
         };
         detailSettings.tiling = readFloat(L"DetailTiling", 8.0f, 1.0f, 64.0f);
-        detailSettings.albedo = readFloat(L"DetailAlbedo", 0.15f, 0.0f, 1.0f);
-        detailSettings.bumps = readFloat(L"DetailBumps", 0.5f, 0.0f, 2.0f);
+        detailSettings.albedo = readFloat(L"DetailAlbedo", 0.3f, 0.0f, 1.0f);
+        detailSettings.bumps = readFloat(L"DetailBumps", 0.75f, 0.0f, 2.0f);
+        detailSettings.floor = readFloat(L"DetailFloor", 0.5f, 0.0f, 1.0f);
+        bicubicEnabled = GetPrivateProfileIntW(L"TextureQuality", L"Bicubic", 1, path) != 0;
+        specularAntialias = readFloat(L"SpecularAntialiasing", 1.0f, 0.0f, 8.0f);
+        specularAntialiasLimit = readFloat(L"SpecularAntialiasingMax", 0.3f, 0.0f, 1.0f);
+        Log("status stage=material-quality bicubic=%d specular_aa=%.2f limit=%.2f", bicubicEnabled, specularAntialias,
+            specularAntialiasLimit);
         Log("status stage=detail-textures enabled=%d tiling=%.1f albedo=%.2f bumps=%.2f", detailEnabled, detailSettings.tiling,
             detailSettings.albedo, detailSettings.bumps);
         Log("status stage=object-motion enabled=%d", motion.enabled);
