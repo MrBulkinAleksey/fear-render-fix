@@ -10,6 +10,8 @@ sampler2D Trace : register(s2);    // this frame's half-resolution trace: bounce
 sampler2D History : register(s3);  // accumulated bounce, view depth
 sampler2D Motion : register(s4);   // object_motion.hlsl's encoding, when Movement.x is set
 sampler2D OcclusionHistory : register(s5); // accumulated ambient occlusion (.r), view depth
+sampler2D GBufferNormal : register(s6);    // gbuffer.hpp: world normal * 0.5 + 0.5, alpha 1 where the ambient pass drew
+sampler2D GBufferAlbedo : register(s7);    // the diffuse map's colour, alpha 1 where the ambient pass drew
 float4 Frame : register(c0);       // inverse render size, packed Z scale, Z intercept
 float4 Project : register(c1);     // reciprocal projection scale X/Y, projection center X/Y
 float4 Settings : register(c2);    // clip Z slope, intensity, radius, max view distance
@@ -17,6 +19,8 @@ float4 Temporal : register(c3);    // frame's pattern turn (0-1), history valid,
 float4 Reproject[4] : register(c4); // previous clip position from this frame's clip position
 float4 Movement : register(c8);    // object motion present, unused, unused, blend of a new frame
 float4 Occlusion : register(c9);   // ambient occlusion: radius in game units, strength, thin occluders, unused
+float4 WorldToView[3] : register(c10); // rows: the view's right, up and forward axes in world space
+float4 GBuffer : register(c13);    // 1 when the G-buffer holds this frame
 
 float ViewZ(float2 uv)
 {
@@ -53,6 +57,21 @@ float3 ReceiverNormal(float2 uv, float3 p)
     return dot(n, p) > 0 ? -n : n;
 }
 
+// The material's normal from the G-buffer in view space, facing the camera, or the one reconstructed from depth
+float3 SurfaceNormal(float2 uv, float3 p)
+{
+    if (GBuffer.x > 0) {
+        float4 stored = tex2Dlod(GBufferNormal, float4(uv, 0, 0));
+        if (stored.a > 0.5) {
+            float3 world = stored.xyz * 2 - 1;
+            float3 n = float3(dot(WorldToView[0].xyz, world), dot(WorldToView[1].xyz, world), dot(WorldToView[2].xyz, world));
+            n *= rsqrt(max(dot(n, n), 1e-6));
+            return dot(n, p) > 0 ? -n : n;
+        }
+    }
+    return ReceiverNormal(uv, p);
+}
+
 // The full-resolution pixel a half-resolution one stands for: the top left of its 2x2 block
 float2 FullUV(float2 halfUV)
 {
@@ -65,7 +84,7 @@ float4 IndirectTrace(float2 halfUV : TEXCOORD0, float2 pixel : VPOS) : COLOR0
     float z = ViewZ(uv);
     if (z <= 0 || z >= Settings.w) return 0;
     float3 p = ViewPosition(uv, z);
-    float3 n = ReceiverNormal(uv, p);
+    float3 n = SurfaceNormal(uv, p);
     if (dot(n, n) < 0.5) return float4(0, 0, 0, z);
 
     float radius = Settings.z;
@@ -123,7 +142,7 @@ float4 AmbientOcclusionTrace(float2 halfUV : TEXCOORD0, float2 pixel : VPOS) : C
     float z = ViewZ(uv);
     if (z <= 0 || z >= Settings.w) return float4(1, 1, 1, z > 0 ? z : 0);
     float3 C = ViewPosition(uv, z);
-    float3 n = ReceiverNormal(uv, C);
+    float3 n = SurfaceNormal(uv, C);
     if (dot(n, n) < 0.5) return float4(1, 1, 1, z);
 
     float3 viewV = normalize(-C);
@@ -252,13 +271,18 @@ float4 IndirectLight(float2 uv : TEXCOORD0) : COLOR0
     occlusion /= occlusionTotal;
     // Light surfaces bounce light into their own corners and darken less there (Jimenez et al. 2016's multiple
     // bounce fit, with the scene's luminance for the albedo, as FusionFix's MultiBounce)
-    float albedo = dot(base.rgb, float3(0.2126, 0.7152, 0.0722));
+    // The material's own colour where the G-buffer holds it, the lit scene's otherwise
+    float4 material = GBuffer.x > 0 ? tex2Dlod(GBufferAlbedo, float4(uv, 0, 0)) : 0;
+    bool known = material.a > 0.5;
+    float albedo = dot(known ? material.rgb : base.rgb, float3(0.2126, 0.7152, 0.0722));
     float3 fit = float3(2.0404 * albedo - 0.3324, -4.7951 * albedo + 0.6417, 2.7552 * albedo + 0.6903);
     float multiBounce = max(occlusion, ((occlusion * fit.x + fit.y) * occlusion + fit.z) * occlusion);
     float darken = lerp(1, saturate(multiBounce), Occlusion.y);
 
     float fade = saturate((Settings.w - z) / (0.25 * Settings.w));
-    float3 receiver = sqrt(max(base.rgb, 0.025));
+    // Light a surface receives comes back by its albedo: in linear terms the diffuse map's colour squared; without the
+    // G-buffer, an estimate from the lit colour as before
+    float3 receiver = known ? material.rgb * material.rgb : sqrt(max(base.rgb, 0.025));
     float3 color = sqrt(saturate(base.rgb * base.rgb * darken + min(bounce, 0.25) * receiver * Settings.y * fade));
     return float4(color, base.a);
 }

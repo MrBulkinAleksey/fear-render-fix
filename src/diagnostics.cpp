@@ -19,6 +19,7 @@
 #include "detail_texture.hpp"
 #include "dxvk_bridge.hpp"
 #include "fsr_camera.hpp"
+#include "gbuffer.hpp"
 #include "fsr_client.hpp"
 #include "fsr_live_input.hpp"
 #include "fsr_live_launch.hpp"
@@ -199,16 +200,60 @@ struct ObjectMotion {
 };
 ObjectMotion motion;
 
+// The second and third render targets: the motion target during Sikkmod's depth pass, the G-buffer during its
+// ambient pass, nothing for any other draw. Bound only when they change, so consecutive draws of one pass keep them.
+std::array<IDirect3DSurface9*, 2> extraTargets{};
+
+bool BindExtraTargets(IDirect3DDevice9* device, IDirect3DSurface9* second, IDirect3DSurface9* third)
+{
+    const std::array<IDirect3DSurface9*, 2> wanted{second, third};
+    for (DWORD i = 0; i < 2; ++i) {
+        if (extraTargets[i] == wanted[i]) continue;
+        if (FAILED(original.SetRenderTarget(device, i + 1, wanted[i]))) return false;
+        extraTargets[i] = wanted[i];
+    }
+    return true;
+}
+
 void UnbindMotion(IDirect3DDevice9* device)
 {
-    if (!motion.bound) return;
-    original.SetRenderTarget(device, 1, nullptr);
-    motion.bound = false;
+    for (DWORD i = 0; i < 2; ++i) {
+        if (!extraTargets[i]) continue;
+        original.SetRenderTarget(device, i + 1, nullptr);
+        extraTargets[i] = nullptr;
+    }
+}
+
+// The G-buffer on the side, see gbuffer.hpp: normals and albedo from Sikkmod's ambient pass
+struct GBuffer {
+    IDirect3DDevice9* device = nullptr;
+    UINT width = 0, height = 0;
+    IDirect3DTexture9* textures[2]{};  // world normal, albedo
+    IDirect3DSurface9* surfaces[2]{};
+    gbuffer::Shaders shaders;
+    bool cleared = false, written = false; // this frame
+    bool failed = false, reported = false;
+};
+GBuffer gbufferTargets;
+
+void ReleaseGBuffer()
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        if (gbufferTargets.surfaces[i]) IDirect3DSurface9_Release(gbufferTargets.surfaces[i]);
+        if (gbufferTargets.textures[i]) IDirect3DTexture9_Release(gbufferTargets.textures[i]);
+        gbufferTargets.surfaces[i] = nullptr;
+        gbufferTargets.textures[i] = nullptr;
+    }
+    gbufferTargets.shaders.Reset();
+    gbufferTargets.width = gbufferTargets.height = 0;
+    gbufferTargets.cleared = gbufferTargets.written = false;
+    extraTargets = {};
 }
 
 void ReleaseMotion()
 {
     motion.bound = false;
+    extraTargets = {};
     if (motion.surface) IDirect3DSurface9_Release(motion.surface);
     if (motion.texture) IDirect3DTexture9_Release(motion.texture);
     motion.surface = nullptr;
@@ -436,6 +481,7 @@ HRESULT WINAPI ObserveCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE typ
 
 void ReleaseLiveDepth();
 void ReleaseIndirect();
+void ReleaseGBuffer();
 
 HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params)
 {
@@ -448,6 +494,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
     vertexJitterShaders.Reset();
     noiseShaders.Reset();
     detailShaders.Reset();
+    ReleaseGBuffer();
     detailScores.Clear();
     ReleaseMotion();
     reflectionScene.Reset();
@@ -755,7 +802,7 @@ bool PrepareIndirect(IDirect3DDevice9* device, UINT width, UINT height)
 
 // Trace and accumulate at half resolution, then add the bounce to the scene, which stays bound with its depth buffer
 void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* depth,
-    const float (&constants)[10][4], IDirect3DTexture9* objectMotion, bool bounce, bool occlusion)
+    const float (&constants)[14][4], IDirect3DTexture9* objectMotion, bool bounce, bool occlusion)
 {
     IDirect3DSurface9* target = nullptr;
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
@@ -795,11 +842,14 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_TEX1);
     IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, 0);
     IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
-    // s0 scene, s1 packed depth, s2 trace, s3 history (filtered), s4 object motion, s5 occlusion history
-    IDirect3DBaseTexture9* textures[6] = {reinterpret_cast<IDirect3DBaseTexture9*>(cas.input),
+    // s0 scene, s1 packed depth, s2 trace, s3 history (filtered), s4 object motion, s5 occlusion history,
+    // s6 and s7 the G-buffer's normals and albedo when the ambient pass wrote it this frame
+    const bool gbuffer = gbufferTargets.written && gbufferTargets.width == desc.Width && gbufferTargets.height == desc.Height;
+    IDirect3DBaseTexture9* textures[8] = {reinterpret_cast<IDirect3DBaseTexture9*>(cas.input),
         reinterpret_cast<IDirect3DBaseTexture9*>(depth), nullptr, nullptr, reinterpret_cast<IDirect3DBaseTexture9*>(objectMotion),
-        nullptr};
-    for (DWORD stage = 0; stage < 6; ++stage) {
+        nullptr, gbuffer ? reinterpret_cast<IDirect3DBaseTexture9*>(gbufferTargets.textures[0]) : nullptr,
+        gbuffer ? reinterpret_cast<IDirect3DBaseTexture9*>(gbufferTargets.textures[1]) : nullptr};
+    for (DWORD stage = 0; stage < 8; ++stage) {
         const DWORD filter = stage == 3 ? D3DTEXF_LINEAR : D3DTEXF_POINT;
         const std::pair<D3DSAMPLERSTATETYPE, DWORD> samplers[] = {
             {D3DSAMP_MINFILTER, filter}, {D3DSAMP_MAGFILTER, filter}, {D3DSAMP_MIPFILTER, D3DTEXF_NONE},
@@ -807,7 +857,9 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         for (const auto& [state, value] : samplers) IDirect3DDevice9_SetSamplerState(device, stage, state, value);
         original.SetTexture(device, stage, textures[stage]);
     }
-    IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 10);
+    IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 14);
+    const float gbufferFlag[4] = {gbuffer ? 1.0f : 0.0f, 0, 0, 0};
+    IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbufferFlag, 1);
 
     const unsigned written = 3 - indirect.history; // 1 or 2
     const auto pass = [&](unsigned shader, IDirect3DSurface9* output, UINT width, UINT height) {
@@ -833,7 +885,7 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         original.SetTexture(device, 5, occlusion ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[3 + written]) : nullptr);
         result = pass(2, source, desc.Width, desc.Height);
     }
-    for (DWORD stage = 0; stage < 6; ++stage) original.SetTexture(device, stage, nullptr);
+    for (DWORD stage = 0; stage < 8; ++stage) original.SetTexture(device, stage, nullptr);
     original.SetRenderTarget(device, 0, source);
     IDirect3DStateBlock9_Apply(cas.state);
     IDirect3DDevice9_SetViewport(device, &previous);
@@ -1250,6 +1302,7 @@ private:
 class MotionDraw {
 public:
     MotionDraw(IDirect3DDevice9* device, std::uint64_t call);
+    bool Applied() const { return applied_; }
     MotionDraw(const MotionDraw&) = delete;
     MotionDraw& operator=(const MotionDraw&) = delete;
     ~MotionDraw()
@@ -1263,8 +1316,25 @@ private:
     IDirect3DDevice9* device_ = nullptr;
     IDirect3DPixelShader9* shader_ = nullptr;
     object_motion::Constants saved_{};
+    bool applied_ = false;
 
     bool Apply(IDirect3DDevice9* device, std::uint64_t call);
+};
+
+class GBufferDraw {
+public:
+    GBufferDraw(IDirect3DDevice9* device, bool motionApplied);
+    GBufferDraw(const GBufferDraw&) = delete;
+    GBufferDraw& operator=(const GBufferDraw&) = delete;
+    ~GBufferDraw()
+    {
+        if (shader_) IDirect3DDevice9_SetPixelShader(device_, shader_);
+    }
+
+private:
+    IDirect3DDevice9* device_ = nullptr;
+    IDirect3DPixelShader9* shader_ = nullptr;
+    bool Apply(IDirect3DDevice9* device);
 };
 
 // FusionFix's detail textures on the scene's materials, see detail_texture.hpp
@@ -1418,6 +1488,7 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
         TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
     const DetailDraw detail(device);
+    const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     return original.DrawPrimitive(device, type, start, count);
@@ -1435,6 +1506,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
         TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
     const DetailDraw detail(device);
+    const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     return original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
@@ -1452,6 +1524,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
         TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
     const DetailDraw detail(device);
+    const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     return original.DrawPrimitiveUP(device, type, count, vertices, stride);
@@ -1469,6 +1542,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
         TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
     const DetailDraw detail(device);
+    const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     return original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
@@ -2180,7 +2254,8 @@ ReflectionDraw::ReflectionDraw(IDirect3DDevice9* device)
 
 MotionDraw::MotionDraw(IDirect3DDevice9* device, std::uint64_t call)
 {
-    if (!Apply(device, call)) UnbindMotion(device);
+    // GBufferDraw takes the extra targets away when neither pass wants them
+    applied_ = Apply(device, call);
 }
 
 bool MotionDraw::Apply(IDirect3DDevice9* device, std::uint64_t call)
@@ -2283,12 +2358,10 @@ bool MotionDraw::Apply(IDirect3DDevice9* device, std::uint64_t call)
             object_motion::ConstantCount)) ||
         FAILED(IDirect3DDevice9_SetPixelShaderConstantF(device, object_motion::FirstConstant, constants[0].data(),
             object_motion::ConstantCount))) return false;
-    if (!motion.bound) {
-        if (FAILED(original.SetRenderTarget(device, 1, motion.surface))) {
-            IDirect3DDevice9_SetPixelShaderConstantF(device, object_motion::FirstConstant, saved_[0].data(), object_motion::ConstantCount);
-            return false;
-        }
-        motion.bound = true;
+    if (!BindExtraTargets(device, motion.surface, nullptr)) {
+        IDirect3DDevice9_SetPixelShaderConstantF(device, object_motion::FirstConstant, saved_[0].data(), object_motion::ConstantCount);
+        UnbindMotion(device);
+        return false;
     }
     IDirect3DDevice9_SetPixelShader(device, patched);
     device_ = device;
@@ -2301,6 +2374,89 @@ bool MotionDraw::Apply(IDirect3DDevice9* device, std::uint64_t call)
             static_cast<unsigned long long>(vertexMetadata.hash), static_cast<unsigned long long>(pixelMetadata.hash),
             motion.width, motion.height);
         motion.reported = true;
+    }
+    return true;
+}
+
+GBufferDraw::GBufferDraw(IDirect3DDevice9* device, bool motionApplied)
+{
+    if (!Apply(device) && !motionApplied) UnbindMotion(device);
+}
+
+bool GBufferDraw::Apply(IDirect3DDevice9* device)
+{
+    auto& g = gbufferTargets;
+    if (g.failed || (!indirectLightEnabled && !occlusionEnabled) || live.evaluated || !LiveBackBuffer(device)) return false;
+    IDirect3DPixelShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return false;
+    UseShaderTable(device);
+    // LookupShader takes the reference; the device keeps the shader alive through the draw
+    const auto& metadata = LookupShader(shader);
+    if (metadata.diffuseSampler < 0 || metadata.depthEncodeRG || !metadata.hash || detail_texture::Glass(metadata.hash) ||
+        metadata.hash == 0xd27b55c3ff8cc1d2 || metadata.hash == 0xe86cb595fcd5831f) return false;
+    // The ambient pass: into the scene, opaque (the fill and light passes add up with blending)
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return false;
+    const bool mainScene = target == live.backBuffer;
+    IDirect3DSurface9_Release(target);
+    DWORD blend = 0, srgb = 0;
+    IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend);
+    IDirect3DDevice9_GetRenderState(device, D3DRS_SRGBWRITEENABLE, &srgb);
+    if (!mainScene || blend || srgb) return false;
+
+    if (g.device != device || g.width != live.width || g.height != live.height) {
+        UnbindMotion(device);
+        ReleaseGBuffer();
+        g.device = device;
+        HRESULT result = S_OK;
+        for (unsigned i = 0; i < 2 && SUCCEEDED(result); ++i) {
+            result = IDirect3DDevice9_CreateTexture(device, live.width, live.height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+                D3DPOOL_DEFAULT, &g.textures[i], nullptr);
+            if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(g.textures[i], 0, &g.surfaces[i]);
+        }
+        if (FAILED(result)) {
+            Log("error stage=gbuffer-targets hresult=0x%08X", unsigned(result));
+            ReleaseGBuffer();
+            g.failed = true;
+            return false;
+        }
+        g.width = live.width;
+        g.height = live.height;
+    }
+    // After the targets: making them anew forgets the shader copies too
+    auto* patched = g.shaders.Get(device, shader, metadata);
+    if (!patched) return false;
+    if (!g.cleared) {
+        // Alpha 0: nothing drawn there, the effects fall back to what they reconstruct from depth
+        UnbindMotion(device);
+        IDirect3DSurface9* scene = nullptr;
+        if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &scene)) || !scene) return false;
+        D3DVIEWPORT9 viewport{};
+        DWORD scissor = FALSE;
+        IDirect3DDevice9_GetViewport(device, &viewport);
+        IDirect3DDevice9_GetRenderState(device, D3DRS_SCISSORTESTENABLE, &scissor);
+        original.SetRenderTarget(device, 0, g.surfaces[0]);
+        original.SetRenderTarget(device, 1, g.surfaces[1]);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, FALSE);
+        original.Clear(device, 0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, scissor);
+        original.SetRenderTarget(device, 1, nullptr);
+        original.SetRenderTarget(device, 0, scene);
+        IDirect3DSurface9_Release(scene);
+        IDirect3DDevice9_SetViewport(device, &viewport);
+        g.cleared = true;
+    }
+    if (!BindExtraTargets(device, g.surfaces[0], g.surfaces[1])) {
+        UnbindMotion(device);
+        return false;
+    }
+    IDirect3DDevice9_SetPixelShader(device, patched);
+    device_ = device;
+    shader_ = shader;
+    g.written = true;
+    if (!g.reported) {
+        Log("status stage=gbuffer-active shader=0x%016llX size=%ux%u", static_cast<unsigned long long>(metadata.hash), g.width, g.height);
+        g.reported = true;
     }
     return true;
 }
@@ -2420,6 +2576,8 @@ void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
         const auto& w = camera.viewProjection[3];
         const double forwardSquared = fsr_live::Dot3(w, w);
         float inverseScale[2]{}, center[2]{};
+        // The view's right, up and forward axes in world space, for the G-buffer's world normals
+        float viewAxes[3][4]{};
         for (unsigned i = 0; i < 2; ++i) {
             auto axis = camera.viewProjection[i];
             const double offset = fsr_live::Dot3(axis, w) / forwardSquared;
@@ -2428,7 +2586,9 @@ void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
             if (scale <= 1e-12) return;
             inverseScale[i] = static_cast<float>(std::sqrt(forwardSquared / scale));
             center[i] = static_cast<float>(offset) + (live.jitter ? live.jitterNdc[i] : 0.0f);
+            for (unsigned j = 0; j < 3; ++j) viewAxes[i][j] = static_cast<float>(axis[j] / std::sqrt(scale));
         }
+        for (unsigned j = 0; j < 3; ++j) viewAxes[2][j] = static_cast<float>(w[j] / std::sqrt(forwardSquared));
         const bool historyValid = indirect.historyValid && indirectPreviousValid;
         const auto reproject = historyValid ?
             fsr_live::Multiply(indirectPreviousViewProjection, fsr_live::Inverse(camera.viewProjection)) : fsr_live::Matrix{};
@@ -2436,7 +2596,7 @@ void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
         // Moving objects reproject by their own motion where the depth pass wrote it this frame
         IDirect3DTexture9* objectMotion = motion.written && motion.texture && motion.width == live.width &&
             motion.height == live.height ? motion.texture : nullptr;
-        float constants[10][4] = {
+        float constants[14][4] = {
             {1.0f / live.width, 1.0f / live.height, live.clipDepthScale, float(camera.zIntercept)},
             {inverseScale[0], inverseScale[1], center[0], center[1]},
             {float(camera.zFromW), indirectLightEnabled ? indirectLightStrength : 0.0f, 120.0f, 2200.0f},
@@ -2444,6 +2604,8 @@ void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
             {}, {}, {}, {},
             {objectMotion ? 1.0f : 0.0f, 0.0f, 0.0f, 0.15f},
             {occlusionRadius, occlusionEnabled ? occlusionStrength : 0.0f, occlusionThin, 0.0f},
+            {viewAxes[0][0], viewAxes[0][1], viewAxes[0][2], 0}, {viewAxes[1][0], viewAxes[1][1], viewAxes[1][2], 0},
+            {viewAxes[2][0], viewAxes[2][1], viewAxes[2][2], 0}, {},
         };
         for (unsigned row = 0; row < 4; ++row)
             for (unsigned col = 0; col < 4; ++col) constants[4 + row][col] = static_cast<float>(reproject[row][col]);
@@ -3023,6 +3185,7 @@ void LiveEndFrame(bool togglePressed)
     if (LiveActive() && motion.enabled) motion.history.EndFrame();
     else motion.history.Clear();
     motion.cleared = motion.written = false;
+    gbufferTargets.cleared = gbufferTargets.written = false;
     live.evaluated = false;
     live.sceneCopied = false;
     live.previousWroteOutput = live.wroteOutput;
