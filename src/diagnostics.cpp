@@ -2234,6 +2234,10 @@ DetailDraw::DetailDraw(IDirect3DDevice9* device)
     // LookupShader takes the reference; the device keeps the shader alive through the draw
     const auto& metadata = LookupShader(shader);
     if (metadata.diffuseSampler < 0 || metadata.depthEncodeRG || !metadata.hash || !LiveBackBuffer(device)) return;
+    // The world only: characters' faces, skin and clothes, and the arms and weapon in hand, are skinned models,
+    // which share Sikkmod's pixel shaders with the world but not its vertex shaders
+    IDirect3DVertexShader9* vertex = nullptr;
+    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertex)) || !vertex || LookupShader(vertex).skinned) return;
     IDirect3DSurface9* target = nullptr;
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
     const bool mainScene = target == live.backBuffer;

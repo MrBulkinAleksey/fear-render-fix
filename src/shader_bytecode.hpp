@@ -28,6 +28,7 @@ struct Metadata {
     std::uint16_t textureSamplers = 0; // every material texture, the mip bias's slots
     int diffuseSampler = -1;
     int normalSampler = -1;
+    bool skinned = false; // a vertex shader with bones (mModelObjectNodes): characters, the arms and weapon in hand
 
     bool depthEncodeRG = false;
     bool depthEncodeBA = false;
@@ -106,6 +107,7 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
             if (registerCount == 4 && !std::strcmp(name, "mObjectToClip")) result.objectToClip = slot;
             if (registerCount == 3 && !std::strcmp(name, "mObjectToWorld")) result.objectToWorld = slot;
         }
+        if (registerSet == 2 && !std::strcmp(name, "mModelObjectNodes")) result.skinned = true;
         if (registerSet == 2 && slot < 256 && registerCount == 1 && !std::strcmp(name, "vObjectSpaceLightPos"))
             result.objectSpaceLight = slot;
     }
