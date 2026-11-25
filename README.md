@@ -44,7 +44,7 @@ The MCP server uses local port `5052` by default. Pass `--live-port` if the Linu
 - `live_request_fsr_replay` queues a two-frame FSR replay from the running game.
 - `live_set_fsr` turns FSR on every frame on or off; the status's `fsr` field shows `on`, `off` or `failed`.
 - `live_set_contact_shadows` enables or disables automatic contact shadows. `live_select_contact_shadow_light` takes rounded world coordinates from a `local-light` log record to isolate one light. Call it without coordinates to return to automatic mode. `live_status` reports `contact_shadow_lights` and `contact_shadow_draws` for the previous frame, and `contact_shadow_light` is `null` in automatic mode.
-- `live_set_lighting_effect` independently controls `indirect_light` and `reflection_filter` for comparisons.
+- `live_set_lighting_effect` controls `indirect_light`, `reflection_filter` and `screen_reflections` for comparisons.
 - `live_log` reads the render or DXVK log directly from the game.
 - `live_read_memory` reads 1–256 bytes at an RVA inside the readable `FEAR.exe` image.
 - `live_collect` saves the latest completed render log, BMPs and the DXVK log when available in a `live-<pid>-<capture>` folder beside the configured local log.
@@ -146,3 +146,5 @@ Supported opaque local lights in the original campaign use contact shadows autom
 The live bridge takes `ambient-occlusion on|off`, `detail-textures on|off`, `bicubic on|off`, `specular-aa <0-8>`, `temporal-noise on|off`, `object-motion on|off`, `indirect-strength <0-8>`, `occlusion-strength <0-1>`, `occlusion-radius <10-400>` and `occlusion-thin <0-4>` for comparisons; `live_status` reports `ambient_occlusion`, `temporal_noise` and `object_motion`.
 
 `[Lighting] ReflectionFilter = 1` uses a half-resolution filtered scene source at reflection hits in supported Sikkmod v3 materials. The original SSR trace, mask and environment reflection stay in use. Set it to `0` for the original sampling.
+
+`[Lighting] ScreenReflections = 1` enables the experimental scene-wide opaque SSR (off by default, strength up to 2). The G-buffer records the specular map's colour and gloss. Opaque materials with no specular map use a weak, rough dielectric response. The pass traces against Sikkmod's packed depth at half resolution, filters reflected detail according to roughness and reconstructs the reflection at full resolution before FSR. Supported opaque environment shaders keep their cubemap and use the new SSR. Glass and unrecognized legacy reflection shaders keep Sikkmod's reflections. Live: `screen-reflections on|off`.

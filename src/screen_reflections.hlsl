@@ -1,0 +1,181 @@
+// Trace the visible opaque scene at half resolution and reconstruct it at full resolution before FSR and the HUD.
+sampler2D Scene : register(s0);
+sampler2D Depth : register(s1);
+sampler2D Reflections : register(s2); // hit radiance times confidence, receiver view depth
+sampler2D GBufferNormal : register(s6);
+sampler2D GBufferAlbedo : register(s7); // alpha is the receiver coverage mask
+sampler2D GBufferSpecular : register(s8); // specular colour (material encoding), gloss in alpha
+float4 Frame : register(c0); // inverse scene size, packed Z scale, Z intercept
+float4 Project : register(c1); // reciprocal projection scale X/Y, projection center X/Y
+float4 Settings : register(c2); // clip Z slope, unused, unused, max view distance
+float4 Temporal : register(c3); // inverse half size in zw
+float4 WorldToView[3] : register(c10);
+float4 GBuffer : register(c13);
+float4 Reflection : register(c15); // strength, max ray length
+
+#include "scene_view.hlsli"
+
+float2 ReceiverUV(float2 halfPixel)
+{
+    return min(halfPixel * 2 + 0.5, rcp(Frame.xy) - 0.5) * Frame.xy;
+}
+
+float Roughness(float gloss)
+{
+    return lerp(0.94, 0.10, saturate(gloss));
+}
+
+float EdgeFade(float2 uv)
+{
+    float2 edge = min(uv, 1 - uv);
+    return smoothstep(0, 0.075, min(edge.x, edge.y));
+}
+
+float3 LinearScene(float2 uv)
+{
+    float3 rgb = tex2Dlod(Scene, float4(uv, 0, 0)).rgb;
+    return rgb * rgb;
+}
+
+float3 HitRadiance(float2 uv, float z, float distance, float roughness)
+{
+    float3 sum = LinearScene(uv) * 2;
+    float weight = 2;
+    float radius = min(10.0, distance * roughness * roughness * 0.07 / (z * Project.y * Frame.y));
+    if (radius < 0.75) return sum * 0.5;
+    [loop]
+    for (int i = 0; i < 4; ++i) {
+        float2 axis = i < 2 ? float2(1, 0) : float2(0, 1);
+        float2 tap = uv + axis * (i % 2 == 0 ? radius : -radius) * Frame.xy;
+        float tapZ = ViewZ(tap);
+        float tolerance = max(4, z * 0.015);
+        if (all(tap > 0) && all(tap < 1) && tapZ > 0) {
+            float w = saturate(1 - abs(tapZ - z) / tolerance);
+            sum += LinearScene(tap) * w;
+            weight += w;
+        }
+    }
+    return sum / weight;
+}
+
+float4 ReflectionTrace(float2 halfUV : TEXCOORD0) : COLOR0
+{
+    float2 uv = ReceiverUV(floor(halfUV / Temporal.zw));
+    float z = ViewZ(uv);
+    if (z <= 0 || z > Settings.w || tex2Dlod(GBufferAlbedo, float4(uv, 0, 0)).a <= 0.5) return 0;
+    float4 miss = float4(0, 0, 0, z);
+    float4 spec = tex2Dlod(GBufferSpecular, float4(uv, 0, 0));
+    if (max(spec.r, max(spec.g, spec.b)) < 0.02) return miss;
+
+    float3 p = ViewPosition(uv, z);
+    float3 n = SurfaceNormal(uv, p);
+    if (dot(n, n) < 0.5) return miss;
+    float3 ray = reflect(normalize(p), n);
+
+    // Offset the start past the depth quantization and clip rays heading back toward the eye.
+    float3 start = p + n * max(1.2, z * 0.002) + ray * 2;
+    float limit = Reflection.y;
+    if (ray.z < -0.0001) limit = min(limit, (start.z - 2) / -ray.z);
+    if (start.z <= 2 || limit <= 0) return miss;
+    float3 end = start + ray * limit;
+    float2 startUV = ViewUV(start);
+    float2 delta = ViewUV(end) - startUV;
+    float2 bounds = (step(0, delta) - startUV) / ((step(0, delta) * 2 - 1) * max(abs(delta), 1.0e-6));
+    float screenEnd = min(1, min(bounds.x, bounds.y));
+    float pixels = max(abs(delta.x) / Frame.x, abs(delta.y) / Frame.y) * screenEnd;
+    if (pixels < 2 || any(startUV <= 0) || any(startUV >= 1)) return miss;
+    int steps = (int)clamp(ceil(pixels), 2, 40);
+    float stride = screenEnd / steps;
+    float invStart = rcp(start.z), invEnd = rcp(end.z);
+    float previous = 0;
+    float previousZ = ViewZ(startUV);
+    float previousDelta = start.z - previousZ;
+
+    // March in projected space, interpolating inverse depth. Refine front-to-back crossings against point depth.
+    float2 hitUV = 0;
+    float hitDepth = 0, hitDistance = 0, hitConfidence = 0;
+    [loop]
+    for (int i = 1; i <= steps; ++i) {
+        float t = i * stride;
+        float2 hit = startUV + delta * t;
+        float hitZ = ViewZ(hit);
+        float rayZ = rcp(lerp(invStart, invEnd, t));
+        float separation = rayZ - hitZ;
+        if (hitZ > 0 && previousZ > 0 && separation >= 0 && previousDelta < 0) {
+            float lo = previous, hi = t;
+            [loop]
+            for (int j = 0; j < 5; ++j) {
+                float mid = (lo + hi) * 0.5;
+                float midZ = ViewZ(startUV + delta * mid);
+                if (midZ <= 0 || rcp(lerp(invStart, invEnd, mid)) < midZ) lo = mid;
+                else hi = mid;
+            }
+            float2 refinedUV = startUV + delta * hi;
+            float refinedZ = ViewZ(refinedUV);
+            float residual = rcp(lerp(invStart, invEnd, hi)) - refinedZ;
+            float thickness = clamp(refinedZ * 0.01, 2.0, 14.0);
+            if (refinedZ > 0 && residual >= 0 && residual < thickness) {
+                float distance = length(ViewPosition(refinedUV, refinedZ) - p);
+                float confidence = EdgeFade(refinedUV) * smoothstep(3, 10, distance) *
+                    (1 - smoothstep(limit * 0.7, limit, distance)) * (1 - residual / thickness);
+                if (confidence > 0) {
+                    hitUV = refinedUV;
+                    hitDepth = refinedZ;
+                    hitDistance = distance;
+                    hitConfidence = confidence;
+                    break;
+                }
+            }
+        }
+        previous = t;
+        previousZ = hitZ;
+        previousDelta = separation;
+    }
+    if (hitConfidence <= 0) return miss;
+    return float4(HitRadiance(hitUV, hitDepth, hitDistance, Roughness(spec.a)) * hitConfidence, z);
+}
+
+float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
+{
+    float4 scene = tex2Dlod(Scene, float4(uv, 0, 0));
+    float4 spec = tex2Dlod(GBufferSpecular, float4(uv, 0, 0));
+    if (max(spec.r, max(spec.g, spec.b)) < 0.02 || tex2Dlod(GBufferAlbedo, float4(uv, 0, 0)).a <= 0.5)
+        return scene;
+    float z = ViewZ(uv);
+    if (z <= 0 || z > Settings.w) return scene;
+
+    float3 p = ViewPosition(uv, z);
+    float3 n = SurfaceNormal(uv, p);
+    if (dot(n, n) < 0.5) return scene;
+    float4 stored = tex2Dlod(GBufferNormal, float4(uv, 0, 0));
+    float2 q = max(0, (uv / Frame.xy - 0.5) * 0.5);
+    float2 base = floor(q), f = frac(q);
+    float3 radiance = 0;
+    float total = 0;
+    [unroll]
+    for (int i = 0; i < 4; ++i) {
+        float2 corner = float2(i % 2, i / 2);
+        float2 tap = min(base + corner, rcp(Temporal.zw) - 1);
+        float4 sample = tex2Dlod(Reflections, float4((tap + 0.5) * Temporal.zw, 0, 0));
+        float2 sampleUV = ReceiverUV(tap);
+        float4 tapNormal = tex2Dlod(GBufferNormal, float4(sampleUV, 0, 0));
+        float4 tapSpec = tex2Dlod(GBufferSpecular, float4(sampleUV, 0, 0));
+        float plane = dot(n, ViewPosition(sampleUV, sample.a) - p);
+        float depthWeight = saturate(1 - abs(plane) / max(2, z * 0.006));
+        float3 difference = tapNormal.xyz - stored.xyz;
+        float normalWeight = saturate(1 - 5 * dot(difference, difference)) * (1 - abs(stored.a - tapNormal.a));
+        float specWeight = saturate(1 - 3 * abs(spec.a - tapSpec.a));
+        float2 w = lerp(1 - f, f, corner);
+        float weight = sample.a > 0 ? w.x * w.y * depthWeight * normalWeight * specWeight : 0;
+        radiance += sample.rgb * weight;
+        total += weight;
+    }
+
+    float roughness = Roughness(spec.a);
+    float3 f0 = min(spec.rgb * spec.rgb * 0.55, 0.65);
+    float grazing = 1 - saturate(dot(n, normalize(-p)));
+    float3 f90 = saturate(f0 * 4 + 0.04) * (1 - 0.85 * roughness);
+    float3 fresnel = lerp(f0, max(f0, f90), pow(grazing, 5));
+    float3 light = radiance / max(total, 0.25) * fresnel * Reflection.x * (1 - 0.72 * roughness);
+    return float4(sqrt(saturate(scene.rgb * scene.rgb + light)), scene.a);
+}

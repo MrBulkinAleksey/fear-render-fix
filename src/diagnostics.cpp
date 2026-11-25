@@ -27,6 +27,7 @@
 #include "material_filtering.hpp"
 #include "object_motion.hpp"
 #include "reflection_filter.hpp"
+#include "screen_reflections_bytecode.hpp"
 #include "shader_bytecode.hpp"
 #include "skin_scatter_bytecode.hpp"
 #include "surface_dump.hpp"
@@ -201,14 +202,15 @@ struct ObjectMotion {
 };
 ObjectMotion motion;
 
-// The second and third render targets: the motion target during Sikkmod's depth pass, the G-buffer during its
+// The extra render targets: the motion target during Sikkmod's depth pass, the G-buffer during its
 // ambient pass, nothing for any other draw. Bound only when they change, so consecutive draws of one pass keep them.
-std::array<IDirect3DSurface9*, 2> extraTargets{};
+std::array<IDirect3DSurface9*, 3> extraTargets{};
 
-bool BindExtraTargets(IDirect3DDevice9* device, IDirect3DSurface9* second, IDirect3DSurface9* third)
+bool BindExtraTargets(IDirect3DDevice9* device, IDirect3DSurface9* second, IDirect3DSurface9* third,
+    IDirect3DSurface9* fourth = nullptr)
 {
-    const std::array<IDirect3DSurface9*, 2> wanted{second, third};
-    for (DWORD i = 0; i < 2; ++i) {
+    const std::array<IDirect3DSurface9*, 3> wanted{second, third, fourth};
+    for (DWORD i = 0; i < wanted.size(); ++i) {
         if (extraTargets[i] == wanted[i]) continue;
         if (FAILED(original.SetRenderTarget(device, i + 1, wanted[i]))) return false;
         extraTargets[i] = wanted[i];
@@ -218,22 +220,23 @@ bool BindExtraTargets(IDirect3DDevice9* device, IDirect3DSurface9* second, IDire
 
 void UnbindMotion(IDirect3DDevice9* device)
 {
-    for (DWORD i = 0; i < 2; ++i) {
+    for (DWORD i = 0; i < extraTargets.size(); ++i) {
         if (!extraTargets[i]) continue;
         original.SetRenderTarget(device, i + 1, nullptr);
         extraTargets[i] = nullptr;
     }
 }
 
-// The G-buffer on the side, see gbuffer.hpp: normals and albedo from Sikkmod's ambient pass
+// The G-buffer on the side, see gbuffer.hpp: normals, albedo and specular from Sikkmod's ambient pass
 struct GBuffer {
     IDirect3DDevice9* device = nullptr;
     UINT width = 0, height = 0;
-    IDirect3DTexture9* textures[2]{};  // world normal, albedo
-    IDirect3DSurface9* surfaces[2]{};
+    IDirect3DTexture9* textures[3]{};  // world normal, albedo, specular
+    IDirect3DSurface9* surfaces[3]{};
     gbuffer::Shaders shaders;
     bool cleared = false, written = false; // this frame
     bool srgb = false;                     // the ambient pass wrote through sRGB conversion: read the targets back with it
+    bool specularWritten = false, specularUnavailable = false, specularSrgb = false;
     unsigned skinnedDraws = 0;             // this frame's skinned models in it (the skin scatter runs only with some)
     bool failed = false, reported = false, skinnedReported = false;
 };
@@ -241,7 +244,7 @@ GBuffer gbufferTargets;
 
 void ReleaseGBuffer()
 {
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i < std::size(gbufferTargets.textures); ++i) {
         if (gbufferTargets.surfaces[i]) IDirect3DSurface9_Release(gbufferTargets.surfaces[i]);
         if (gbufferTargets.textures[i]) IDirect3DTexture9_Release(gbufferTargets.textures[i]);
         gbufferTargets.surfaces[i] = nullptr;
@@ -250,6 +253,7 @@ void ReleaseGBuffer()
     gbufferTargets.shaders.Reset();
     gbufferTargets.width = gbufferTargets.height = 0;
     gbufferTargets.cleared = gbufferTargets.written = false;
+    gbufferTargets.specularWritten = gbufferTargets.specularUnavailable = false;
     extraTargets = {};
 }
 
@@ -278,6 +282,8 @@ float skinScatterWidth = 1.5f;    // how far red light travels under skin, in ga
 bool skinScatterMask = false;     // debug view: skin in red, the rest dimmed
 float indirectLightStrength = 8.0f;
 bool reflectionFilterEnabled = false;
+bool screenReflectionsEnabled = false;
+float screenReflectionStrength = 1.0f;
 reflection_filter::SceneCopy reflectionScene;
 
 using live_server::SiblingPath;
@@ -340,6 +346,10 @@ struct SceneFilterResources {
     IDirect3DPixelShader9* shader = nullptr;
     IDirect3DPixelShader9* indirect[4]{}; // trace, temporal, composite, ambient occlusion trace
     IDirect3DPixelShader9* skin = nullptr;  // skin_scatter.hlsl, both directions
+    IDirect3DPixelShader9* reflections[2]{};
+    IDirect3DTexture9* reflectionTrace = nullptr;
+    IDirect3DSurface9* reflectionSurface = nullptr;
+    bool reflectionFailed = false, reflectionReported = false, reflectionHealthy = false;
     bool ready = false;
     bool reported = false;
     bool indirectReported = false;
@@ -355,6 +365,10 @@ void ReleaseCas()
     for (auto* shader : cas.indirect)
         if (shader) IDirect3DPixelShader9_Release(shader);
     if (cas.skin) IDirect3DPixelShader9_Release(cas.skin);
+    for (auto* shader : cas.reflections)
+        if (shader) IDirect3DPixelShader9_Release(shader);
+    if (cas.reflectionSurface) IDirect3DSurface9_Release(cas.reflectionSurface);
+    if (cas.reflectionTrace) IDirect3DTexture9_Release(cas.reflectionTrace);
     if (cas.surface) IDirect3DSurface9_Release(cas.surface);
     if (cas.input) IDirect3DTexture9_Release(cas.input);
     cas = {};
@@ -697,6 +711,111 @@ bool PrepareSceneFilter(IDirect3DDevice9* device, const D3DSURFACE_DESC& desc)
     return cas.ready;
 }
 
+void SetScenePassStates(IDirect3DDevice9* device)
+{
+    const std::pair<D3DRENDERSTATETYPE, DWORD> states[] = {
+        {D3DRS_ZENABLE, FALSE}, {D3DRS_ZWRITEENABLE, FALSE}, {D3DRS_STENCILENABLE, FALSE}, {D3DRS_ALPHATESTENABLE, FALSE},
+        {D3DRS_ALPHABLENDENABLE, FALSE}, {D3DRS_CULLMODE, D3DCULL_NONE}, {D3DRS_FOGENABLE, FALSE}, {D3DRS_LIGHTING, FALSE},
+        {D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_COLORWRITEENABLE, 0xf}, {D3DRS_SRGBWRITEENABLE, FALSE},
+        {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_CLIPPLANEENABLE, 0}};
+    for (const auto& [state, value] : states) IDirect3DDevice9_SetRenderState(device, state, value);
+    IDirect3DDevice9_SetVertexShader(device, nullptr);
+    IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_TEX1);
+    IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, 0);
+    IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+}
+
+void BindSceneSampler(IDirect3DDevice9* device, DWORD stage, IDirect3DBaseTexture9* texture, DWORD filter, DWORD srgb)
+{
+    const std::pair<D3DSAMPLERSTATETYPE, DWORD> samplers[] = {
+        {D3DSAMP_MINFILTER, filter}, {D3DSAMP_MAGFILTER, filter}, {D3DSAMP_MIPFILTER, D3DTEXF_NONE},
+        {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP}, {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}, {D3DSAMP_SRGBTEXTURE, srgb}};
+    for (const auto& [state, value] : samplers) IDirect3DDevice9_SetSamplerState(device, stage, state, value);
+    original.SetTexture(device, stage, texture);
+}
+
+HRESULT DrawScenePass(IDirect3DDevice9* device, IDirect3DPixelShader9* shader, IDirect3DSurface9* target, UINT width, UINT height)
+{
+    HRESULT result = original.SetRenderTarget(device, 0, target);
+    const D3DVIEWPORT9 viewport{0, 0, width, height, 0, 1};
+    if (SUCCEEDED(result)) result = IDirect3DDevice9_SetViewport(device, &viewport);
+    if (SUCCEEDED(result)) result = IDirect3DDevice9_SetPixelShader(device, shader);
+    return SUCCEEDED(result) ? DrawFullscreenQuad(device, width, height) : result;
+}
+
+bool PrepareScreenReflections(IDirect3DDevice9* device, const D3DSURFACE_DESC& desc)
+{
+    if (!PrepareSceneFilter(device, desc) || cas.reflectionFailed) return false;
+    if (cas.reflectionSurface) return true;
+    HRESULT result = IDirect3DDevice9_CreatePixelShader(device, ReflectionTracePixelShader, &cas.reflections[0]);
+    if (SUCCEEDED(result)) result = IDirect3DDevice9_CreatePixelShader(device, ReflectionCompositePixelShader, &cas.reflections[1]);
+    if (SUCCEEDED(result)) result = IDirect3DDevice9_CreateTexture(device, (desc.Width + 1) / 2, (desc.Height + 1) / 2,
+        1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &cas.reflectionTrace, nullptr);
+    if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(cas.reflectionTrace, 0, &cas.reflectionSurface);
+    if (FAILED(result)) {
+        cas.reflectionFailed = true;
+        Log("error stage=screen-reflections-create hresult=0x%08X", unsigned(result));
+    }
+    return SUCCEEDED(result);
+}
+
+void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* depth,
+    const float (&constants)[14][4])
+{
+    cas.reflectionHealthy = false;
+    if (!gbufferTargets.specularWritten) return;
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    const bool sceneStillBound = target == source;
+    IDirect3DSurface9_Release(target);
+    D3DSURFACE_DESC desc{};
+    if (!sceneStillBound || FAILED(IDirect3DSurface9_GetDesc(source, &desc)) ||
+        desc.Width != gbufferTargets.width || desc.Height != gbufferTargets.height || !PrepareScreenReflections(device, desc))
+        return;
+    D3DVIEWPORT9 previous{};
+    HRESULT result = IDirect3DDevice9_GetViewport(device, &previous);
+    if (SUCCEEDED(result)) result = IDirect3DStateBlock9_Capture(cas.state);
+    if (FAILED(result)) return;
+    result = original.StretchRect(device, source, nullptr, cas.surface, nullptr, D3DTEXF_NONE);
+    if (FAILED(result)) return;
+
+    SetScenePassStates(device);
+    const auto bind = [&](DWORD stage, IDirect3DTexture9* texture, DWORD filter, bool srgb = false) {
+        BindSceneSampler(device, stage, reinterpret_cast<IDirect3DBaseTexture9*>(texture), filter, srgb);
+    };
+    bind(0, cas.input, D3DTEXF_LINEAR);
+    bind(1, depth, D3DTEXF_POINT);
+    bind(2, nullptr, D3DTEXF_POINT);
+    bind(6, gbufferTargets.textures[0], D3DTEXF_POINT, gbufferTargets.specularSrgb);
+    bind(7, gbufferTargets.textures[1], D3DTEXF_POINT, gbufferTargets.specularSrgb);
+    bind(8, gbufferTargets.textures[2], D3DTEXF_POINT, gbufferTargets.specularSrgb);
+    const float gbuffer[4] = {1, 0, 0, 0};
+    const float settings[4] = {screenReflectionStrength, 850, 0, 0};
+    IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 13);
+    IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbuffer, 1);
+    IDirect3DDevice9_SetPixelShaderConstantF(device, 15, settings, 1);
+    result = DrawScenePass(device, cas.reflections[0], cas.reflectionSurface, (desc.Width + 1) / 2, (desc.Height + 1) / 2);
+    if (SUCCEEDED(result)) result = original.SetRenderTarget(device, 0, source);
+    if (SUCCEEDED(result)) {
+        IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        result = original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(cas.reflectionTrace));
+        if (SUCCEEDED(result)) result = DrawScenePass(device, cas.reflections[1], source, desc.Width, desc.Height);
+    }
+
+    original.SetTexture(device, 2, nullptr);
+    original.SetRenderTarget(device, 0, source);
+    IDirect3DStateBlock9_Apply(cas.state);
+    IDirect3DDevice9_SetViewport(device, &previous);
+    cas.reflectionHealthy = SUCCEEDED(result);
+    if (!cas.reflectionReported) {
+        if (SUCCEEDED(result)) Log("status stage=screen-reflections-active strength=%.2f size=%ux%u",
+            screenReflectionStrength, desc.Width, desc.Height);
+        else Log("error stage=screen-reflections-draw hresult=0x%08X", unsigned(result));
+        cas.reflectionReported = true;
+    }
+}
+
 // The scene target is already bound before the HUD. Keep the same target and depth attachment,
 // and sample a scratch copy so the pixel shader never reads the surface it writes to.
 void ApplySceneFilter(IDirect3DDevice9* device, IDirect3DSurface9* source)
@@ -847,16 +966,7 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         return;
     }
 
-    const std::pair<D3DRENDERSTATETYPE, DWORD> states[] = {
-        {D3DRS_ZENABLE, FALSE}, {D3DRS_ZWRITEENABLE, FALSE}, {D3DRS_STENCILENABLE, FALSE}, {D3DRS_ALPHATESTENABLE, FALSE},
-        {D3DRS_ALPHABLENDENABLE, FALSE}, {D3DRS_CULLMODE, D3DCULL_NONE}, {D3DRS_FOGENABLE, FALSE}, {D3DRS_LIGHTING, FALSE},
-        {D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_COLORWRITEENABLE, 0xf}, {D3DRS_SRGBWRITEENABLE, FALSE},
-        {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_CLIPPLANEENABLE, 0}};
-    for (const auto& [state, value] : states) IDirect3DDevice9_SetRenderState(device, state, value);
-    IDirect3DDevice9_SetVertexShader(device, nullptr);
-    IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_TEX1);
-    IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, 0);
-    IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    SetScenePassStates(device);
     // s0 scene, s1 packed depth, s2 trace, s3 history (filtered), s4 object motion, s5 occlusion history,
     // s6 and s7 the G-buffer's normals and albedo when the ambient pass wrote it this frame
     const bool gbuffer = gbufferTargets.written && gbufferTargets.width == desc.Width && gbufferTargets.height == desc.Height;
@@ -867,11 +977,7 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     for (DWORD stage = 0; stage < 8; ++stage) {
         const DWORD filter = stage == 3 ? D3DTEXF_LINEAR : D3DTEXF_POINT;
         const DWORD srgbRead = stage >= 6 && gbuffer && gbufferTargets.srgb;
-        const std::pair<D3DSAMPLERSTATETYPE, DWORD> samplers[] = {
-            {D3DSAMP_MINFILTER, filter}, {D3DSAMP_MAGFILTER, filter}, {D3DSAMP_MIPFILTER, D3DTEXF_NONE},
-            {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP}, {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}, {D3DSAMP_SRGBTEXTURE, srgbRead}};
-        for (const auto& [state, value] : samplers) IDirect3DDevice9_SetSamplerState(device, stage, state, value);
-        original.SetTexture(device, stage, textures[stage]);
+        BindSceneSampler(device, stage, textures[stage], filter, srgbRead);
     }
     IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 14);
     // y: the albedo comes back linear (written through sRGB conversion and read with it), x alone: as the shader had it
@@ -880,11 +986,7 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
 
     const unsigned written = 3 - indirect.history; // 1 or 2
     const auto draw = [&](IDirect3DPixelShader9* shader, IDirect3DSurface9* output, UINT width, UINT height) {
-        if (FAILED(original.SetRenderTarget(device, 0, output))) return E_FAIL;
-        const D3DVIEWPORT9 viewport{0, 0, width, height, 0, 1};
-        IDirect3DDevice9_SetViewport(device, &viewport);
-        IDirect3DDevice9_SetPixelShader(device, shader);
-        return DrawFullscreenQuad(device, width, height);
+        return DrawScenePass(device, shader, output, width, height);
     };
     const auto pass = [&](unsigned shader, IDirect3DSurface9* output, UINT width, UINT height) {
         return draw(cas.indirect[shader], output, width, height);
@@ -2238,7 +2340,7 @@ bool LiveActive()
 
 bool ScenePostProcessing()
 {
-    return LiveActive() || indirectLightEnabled || occlusionEnabled || casStrength > 0.0f;
+    return LiveActive() || indirectLightEnabled || occlusionEnabled || screenReflectionsEnabled || casStrength > 0.0f;
 }
 
 // FusionFix's sharp textures: while FSR runs, the mips the render scale would give at the output size, and
@@ -2326,7 +2428,7 @@ void CaptureContactDepthEncoder(IDirect3DDevice9* device)
     D3DSURFACE_DESC desc{};
     constexpr GUID Texture9 = {0x85c31227, 0x3de5, 0x4f00, {0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5}};
     // This buffer has been identified by its actual depth encoder this frame, even if no
-    // shadow-casting light has reached ShadowBlur yet. Only contact shadows use this fallback.
+    // shadow-casting light has reached ShadowBlur yet. Contact shadows and SSR can use this fallback.
     if (target != live.backBuffer && SUCCEEDED(IDirect3DSurface9_GetDesc(target, &desc)) &&
         desc.Width == live.width && desc.Height == live.height && desc.Format == D3DFMT_A8R8G8B8) {
         if (SUCCEEDED(IDirect3DSurface9_GetContainer(target, Texture9, reinterpret_cast<void**>(&contactDepthFallback))))
@@ -2337,14 +2439,15 @@ void CaptureContactDepthEncoder(IDirect3DDevice9* device)
 
 void LiveProbe(IDirect3DDevice9* device)
 {
-    const bool wantsCamera = (LiveActive() || indirectLightEnabled || occlusionEnabled || contactEnabled) && !live.cameraSeen;
-    const bool wantsContactDepth = contactEnabled && !live.packedDepth && !contactDepthFallback;
-    const bool wantsDepth = (LiveActive() || indirectLightEnabled || occlusionEnabled || contactEnabled) && !live.packedDepth;
+    const bool wantsInputs = LiveActive() || indirectLightEnabled || occlusionEnabled || contactEnabled || screenReflectionsEnabled;
+    const bool wantsCamera = wantsInputs && !live.cameraSeen;
+    const bool wantsFallback = (contactEnabled || screenReflectionsEnabled) && !live.packedDepth && !contactDepthFallback;
+    const bool wantsDepth = wantsInputs && !live.packedDepth;
     if (live.evaluated || (!wantsCamera && !wantsDepth) || !LiveBackBuffer(device)) return;
     IDirect3DPixelShader9* pixelShader = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixelShader)) || !pixelShader) return;
     const auto& pixel = LookupShader(pixelShader);
-    if (wantsContactDepth && pixel.depthEncodeRG && pixel.depthEncodeBA) CaptureContactDepthEncoder(device);
+    if (wantsFallback && pixel.depthEncodeRG && pixel.depthEncodeBA) CaptureContactDepthEncoder(device);
     if (pixel.depthSampler < 0) return;
 
     if (pixel.hash == shader_bytecode::SikkmodShadowBlur) {
@@ -2548,7 +2651,8 @@ GBufferDraw::GBufferDraw(IDirect3DDevice9* device, bool motionApplied)
 bool GBufferDraw::Apply(IDirect3DDevice9* device)
 {
     auto& g = gbufferTargets;
-    if (g.failed || (!indirectLightEnabled && !occlusionEnabled) || live.evaluated || !LiveBackBuffer(device)) return false;
+    if (g.failed || (!indirectLightEnabled && !occlusionEnabled && !screenReflectionsEnabled) ||
+        live.evaluated || !LiveBackBuffer(device)) return false;
     IDirect3DPixelShader9* shader = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return false;
     UseShaderTable(device);
@@ -2587,11 +2691,30 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
         g.width = live.width;
         g.height = live.height;
     }
+    if (screenReflectionsEnabled && !g.surfaces[2] && !g.specularUnavailable) {
+        D3DCAPS9 caps{};
+        HRESULT result = IDirect3DDevice9_GetDeviceCaps(device, &caps);
+        if (SUCCEEDED(result) && caps.NumSimultaneousRTs < 4) result = D3DERR_NOTAVAILABLE;
+        if (SUCCEEDED(result)) result = IDirect3DDevice9_CreateTexture(device, g.width, g.height, 1, D3DUSAGE_RENDERTARGET,
+            D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g.textures[2], nullptr);
+        if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(g.textures[2], 0, &g.surfaces[2]);
+        if (FAILED(result)) {
+            g.specularUnavailable = true;
+            Log("error stage=gbuffer-specular-target hresult=0x%08X", unsigned(result));
+        }
+    }
+    // All draws sharing the specular target must agree on its sRGB encoding.
+    const bool reflections = screenReflectionsEnabled && g.surfaces[2] && (!g.specularWritten || g.specularSrgb == (srgb != 0));
+    if (!reflections && !indirectLightEnabled && !occlusionEnabled) return false;
+    // Let the native reflection run until the replacement resources and this frame's inputs are available.
+    const bool replaceNative = reflections && cas.device == device && cas.reflectionHealthy &&
+        cas.desc.Width == g.width && cas.desc.Height == g.height && live.cameraSeen && (live.packedDepth || contactDepthFallback);
     // Characters, the arms and the weapon in hand: skinned vertex shaders, marked for the skin scatter
     IDirect3DVertexShader9* vertex = nullptr;
     const bool skinned = SUCCEEDED(IDirect3DDevice9_GetVertexShader(device, &vertex)) && vertex && LookupShader(vertex).skinned;
     // After the targets: making them anew forgets the shader copies too
-    auto* patched = g.shaders.Get(device, shader, metadata, skinned);
+    auto* patched = g.shaders.Get(device, shader, metadata, skinned, reflections,
+        replaceNative && metadata.reflectionSceneSampler >= 0);
     if (!patched) {
         static std::array<std::uint64_t, 16> logged{};
         const std::uint64_t key = metadata.hash ^ (skinned ? 1 : 0);
@@ -2613,18 +2736,19 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
         DWORD scissor = FALSE;
         IDirect3DDevice9_GetViewport(device, &viewport);
         IDirect3DDevice9_GetRenderState(device, D3DRS_SCISSORTESTENABLE, &scissor);
-        original.SetRenderTarget(device, 0, g.surfaces[0]);
-        original.SetRenderTarget(device, 1, g.surfaces[1]);
+        HRESULT cleared = original.SetRenderTarget(device, 0, g.surfaces[0]);
+        if (SUCCEEDED(cleared) && !BindExtraTargets(device, g.surfaces[1], g.surfaces[2])) cleared = E_FAIL;
         IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, FALSE);
-        original.Clear(device, 0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+        if (SUCCEEDED(cleared)) cleared = original.Clear(device, 0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
         IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, scissor);
-        original.SetRenderTarget(device, 1, nullptr);
+        UnbindMotion(device);
         original.SetRenderTarget(device, 0, scene);
         IDirect3DSurface9_Release(scene);
         IDirect3DDevice9_SetViewport(device, &viewport);
+        if (FAILED(cleared)) return false;
         g.cleared = true;
     }
-    if (!BindExtraTargets(device, g.surfaces[0], g.surfaces[1])) {
+    if (!BindExtraTargets(device, g.surfaces[0], g.surfaces[1], reflections ? g.surfaces[2] : nullptr)) {
         UnbindMotion(device);
         return false;
     }
@@ -2633,6 +2757,10 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
     shader_ = shader;
     g.written = true;
     g.srgb = srgb != 0;
+    if (reflections) {
+        g.specularWritten = true;
+        g.specularSrgb = srgb != 0;
+    }
     if (skinned) {
         ++g.skinnedDraws;
         if (!g.skinnedReported) {
@@ -2751,13 +2879,17 @@ fsr_live::Matrix indirectPreviousViewProjection{};
 bool indirectPreviousValid = false;
 bool indirectAppliedThisFrame = false;
 
-void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
+void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source)
 {
-    if ((!indirectLightEnabled && !occlusionEnabled) || !live.cameraSeen || !live.packedDepth ||
-        !std::isfinite(live.clipDepthScale) || live.clipDepthScale <= 0.0f) return;
-    D3DSURFACE_DESC depth{};
-    if (FAILED(IDirect3DTexture9_GetLevelDesc(live.packedDepth, 0, &depth)) ||
-        depth.Width != live.width || depth.Height != live.height || depth.Format != D3DFMT_A8R8G8B8) return;
+    const bool indirectLighting = (indirectLightEnabled || occlusionEnabled) && live.packedDepth;
+    const bool reflections = screenReflectionsEnabled && gbufferTargets.specularWritten;
+    if (!live.cameraSeen || (!indirectLighting && !reflections)) return;
+    auto* depth = live.packedDepth ? live.packedDepth : contactDepthFallback;
+    const float depthScale = live.packedDepth ? live.clipDepthScale : contactDepthFallbackScale;
+    D3DSURFACE_DESC depthDesc{};
+    if (!depth || !std::isfinite(depthScale) || depthScale <= 0 ||
+        FAILED(IDirect3DTexture9_GetLevelDesc(depth, 0, &depthDesc)) ||
+        depthDesc.Width != live.width || depthDesc.Height != live.height || depthDesc.Format != D3DFMT_A8R8G8B8) return;
 
     try {
         const auto camera = fsr_live::RecoverCamera(live.camera);
@@ -2777,7 +2909,7 @@ void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
             for (unsigned j = 0; j < 3; ++j) viewAxes[i][j] = static_cast<float>(axis[j] / std::sqrt(scale));
         }
         for (unsigned j = 0; j < 3; ++j) viewAxes[2][j] = static_cast<float>(w[j] / std::sqrt(forwardSquared));
-        const bool historyValid = indirect.historyValid && indirectPreviousValid;
+        const bool historyValid = indirectLighting && indirect.historyValid && indirectPreviousValid;
         const auto reproject = historyValid ?
             fsr_live::Multiply(indirectPreviousViewProjection, fsr_live::Inverse(camera.viewProjection)) : fsr_live::Matrix{};
         const UINT halfWidth = (live.width + 1) / 2, halfHeight = (live.height + 1) / 2;
@@ -2785,7 +2917,7 @@ void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
         IDirect3DTexture9* objectMotion = motion.written && motion.texture && motion.width == live.width &&
             motion.height == live.height ? motion.texture : nullptr;
         float constants[14][4] = {
-            {1.0f / live.width, 1.0f / live.height, live.clipDepthScale, float(camera.zIntercept)},
+            {1.0f / live.width, 1.0f / live.height, depthScale, float(camera.zIntercept)},
             {inverseScale[0], inverseScale[1], center[0], center[1]},
             {float(camera.zFromW), indirectLightEnabled ? indirectLightStrength : 0.0f, 120.0f, 2200.0f},
             {temporal_noise::Offset(indirectFrame++), historyValid ? 1.0f : 0.0f, 1.0f / halfWidth, 1.0f / halfHeight},
@@ -2797,10 +2929,14 @@ void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
         };
         for (unsigned row = 0; row < 4; ++row)
             for (unsigned col = 0; col < 4; ++col) constants[4 + row][col] = static_cast<float>(reproject[row][col]);
-        ApplyIndirectPasses(device, source, live.packedDepth, constants, objectMotion, indirectLightEnabled, occlusionEnabled);
-        indirectPreviousViewProjection = camera.viewProjection;
-        indirectPreviousValid = true;
-        indirectAppliedThisFrame = true;
+        if (indirectLighting) {
+            ApplyIndirectPasses(device, source, depth, constants, objectMotion, indirectLightEnabled, occlusionEnabled);
+            indirectPreviousViewProjection = camera.viewProjection;
+            indirectPreviousValid = true;
+            indirectAppliedThisFrame = true;
+        }
+        if (reflections && !(indirectLighting && skinScatterMask && gbufferTargets.skinnedDraws))
+            ApplyScreenReflections(device, source, depth, constants);
     } catch (const std::runtime_error&) {
         return;
     }
@@ -3205,7 +3341,7 @@ void LiveSceneEnd(IDirect3DDevice9* device)
 {
     live.sceneCopied = false;
     IDirect3DSurface9* source = live.backBuffer;
-    ApplyIndirectLight(device, source);
+    ApplySceneLighting(device, source);
     if (LiveActive()) LiveEvaluate(device, source);
     else live.evaluated = true;
     if (!LiveWroteOutput() && casStrength > 0.0f) ApplySceneFilter(device, source);
@@ -3376,6 +3512,7 @@ void LiveEndFrame(bool togglePressed)
     else motion.history.Clear();
     motion.cleared = motion.written = false;
     gbufferTargets.cleared = gbufferTargets.written = false;
+    gbufferTargets.specularWritten = false;
     gbufferTargets.skinnedDraws = 0;
     live.evaluated = false;
     live.sceneCopied = false;
@@ -3455,6 +3592,7 @@ void EndLightingFrame()
         Log("status stage=%s enabled=%d", name, value);
     };
     toggle(live_server::occlusionRequest, occlusionEnabled, "ambient-occlusion");
+    toggle(live_server::screenReflectionsRequest, screenReflectionsEnabled, "screen-reflections");
     toggle(live_server::temporalNoiseRequest, temporalNoiseEnabled, "temporal-noise");
     toggle(live_server::objectMotionRequest, motion.enabled, "object-motion");
     toggle(live_server::detailRequest, detailEnabled, "detail-textures");
@@ -3518,7 +3656,7 @@ void EndLightingFrame()
     detailScores.NewFrame();
     live_server::lightingStatus.store(unsigned(indirectLightEnabled) | (unsigned(reflectionFilterEnabled) << 1) |
         (unsigned(occlusionEnabled) << 2) | (unsigned(temporalNoiseEnabled) << 3) | (unsigned(motion.enabled) << 4) |
-        (unsigned(detailEnabled) << 5),
+        (unsigned(detailEnabled) << 5) | (unsigned(screenReflectionsEnabled) << 6),
         std::memory_order_relaxed);
 }
 
@@ -3771,6 +3909,11 @@ DWORD WINAPI Initialize(void* self)
         if (std::isfinite(skinWidth)) skinScatterWidth = std::clamp(skinWidth, 0.2f, 8.0f);
         Log("status stage=skin-scatter strength=%.2f width=%.2f", skinScatterStrength, skinScatterWidth);
         reflectionFilterEnabled = GetPrivateProfileIntW(L"Lighting", L"ReflectionFilter", 1, path) != 0;
+        GetPrivateProfileStringW(L"Lighting", L"ScreenReflections", L"0", sharpness, 32, path);
+        const float reflectionStrength = std::wcstof(sharpness, nullptr);
+        screenReflectionsEnabled = std::isfinite(reflectionStrength) && reflectionStrength > 0;
+        if (screenReflectionsEnabled) screenReflectionStrength = std::min(reflectionStrength, 2.0f);
+        Log("status stage=screen-reflections-settings enabled=%d strength=%.2f", screenReflectionsEnabled, screenReflectionStrength);
         temporalNoiseEnabled = GetPrivateProfileIntW(L"FSR", L"TemporalNoise", 1, path) != 0;
         motion.enabled = GetPrivateProfileIntW(L"FSR", L"ObjectMotion", 1, path) != 0;
         detailEnabled = GetPrivateProfileIntW(L"TextureQuality", L"DetailTextures", 1, path) != 0;
@@ -3795,7 +3938,8 @@ DWORD WINAPI Initialize(void* self)
             detailSettings.albedo, detailSettings.bumps);
         Log("status stage=object-motion enabled=%d", motion.enabled);
         Log("status stage=temporal-noise enabled=%d", temporalNoiseEnabled);
-        live_server::lightingStatus.store(unsigned(indirectLightEnabled) | (unsigned(reflectionFilterEnabled) << 1),
+        live_server::lightingStatus.store(unsigned(indirectLightEnabled) | (unsigned(reflectionFilterEnabled) << 1) |
+            (unsigned(screenReflectionsEnabled) << 6),
             std::memory_order_relaxed);
         Log("status stage=lighting-settings indirect=%d strength=%.3f reflection_filter=%d",
             indirectLightEnabled, indirectLightStrength, reflectionFilterEnabled);

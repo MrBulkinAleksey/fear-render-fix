@@ -73,7 +73,8 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
             if (!std::strcmp(name, "sDiffuseMapSampler")) result.diffuseSampler = slot;
             if (!std::strcmp(name, "sNormalMapSampler")) result.normalSampler = slot;
             if (!std::strcmp(name, "sSpecularMapSampler")) result.specularSampler = slot;
-            if (!std::strcmp(name, "sLastFrameMapSampler")) lastFrameSampler = slot;
+            if (!std::strcmp(name, "sLastFrameMapSampler") || !std::strcmp(name, "sScreenLastFrameMapSampler"))
+                lastFrameSampler = slot;
             if (!std::strcmp(name, "sEnvironmentMapMaskSampler")) environmentMask = true;
             if (!std::strcmp(name, "sDepth_EncodeMapRGSampler")) result.depthEncodeRG = true;
             if (!std::strcmp(name, "sDepth_EncodeMapBASampler")) result.depthEncodeBA = true;

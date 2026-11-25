@@ -229,7 +229,9 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
         return live_state(live_port, "contact-light all" if automatic else f"contact-light {x} {y} {z}")
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
-    def live_set_lighting_effect(effect: Literal["indirect_light", "reflection_filter"], enabled: bool) -> dict[str, Any]:
+    def live_set_lighting_effect(
+        effect: Literal["indirect_light", "reflection_filter", "screen_reflections"], enabled: bool
+    ) -> dict[str, Any]:
         """Enable or disable one lighting effect. The applied setting is returned by live_status after the next frame boundary."""
         if effect not in live_state(live_port):
             raise ToolError("The running F.E.A.R. plugin needs an update to control this effect")
