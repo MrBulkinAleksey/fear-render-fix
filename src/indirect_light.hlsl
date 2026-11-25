@@ -9,12 +9,14 @@ sampler2D Depth : register(s1);    // Sikkmod's packed depth
 sampler2D Trace : register(s2);    // this frame's half-resolution trace: bounce, view depth
 sampler2D History : register(s3);  // accumulated bounce, view depth
 sampler2D Motion : register(s4);   // object_motion.hlsl's encoding, when Movement.x is set
+sampler2D OcclusionHistory : register(s5); // accumulated ambient occlusion (.r), view depth
 float4 Frame : register(c0);       // inverse render size, packed Z scale, Z intercept
 float4 Project : register(c1);     // reciprocal projection scale X/Y, projection center X/Y
 float4 Settings : register(c2);    // clip Z slope, intensity, radius, max view distance
 float4 Temporal : register(c3);    // frame's pattern turn (0-1), history valid, inverse half size
 float4 Reproject[4] : register(c4); // previous clip position from this frame's clip position
-float4 Movement : register(c8);    // object motion present, render size, blend of a new frame
+float4 Movement : register(c8);    // object motion present, unused, unused, blend of a new frame
+float4 Occlusion : register(c9);   // ambient occlusion: radius in game units, strength, thin occluders, unused
 
 float ViewZ(float2 uv)
 {
@@ -104,6 +106,84 @@ float4 IndirectTrace(float2 halfUV : TEXCOORD0, float2 pixel : VPOS) : COLOR0
     return float4(bounce / 16, z);
 }
 
+float FastAcos(float x)
+{
+    float a = abs(x);
+    float r = (-0.156583 * a + 1.570796) * sqrt(1.0 - a);
+    return x >= 0.0 ? r : 3.14159265 - r;
+}
+
+// Ground truth ambient occlusion as in FusionFix's AO.fx (Jimenez et al. 2016, after Intel's XeGTAO): in a few slices
+// through the view direction the highest horizon on either side is found by stepping across the screen, and the
+// cosine-weighted share of the hemisphere between the two horizons is integrated exactly. A corner or the seam where
+// a wall meets the floor darkens as much as it is closed in; open surfaces keep their light.
+float4 AmbientOcclusionTrace(float2 halfUV : TEXCOORD0, float2 pixel : VPOS) : COLOR0
+{
+    float2 uv = FullUV(halfUV);
+    float z = ViewZ(uv);
+    if (z <= 0 || z >= Settings.w) return float4(1, 1, 1, z > 0 ? z : 0);
+    float3 C = ViewPosition(uv, z);
+    float3 n = ReceiverNormal(uv, C);
+    if (dot(n, n) < 0.5) return float4(1, 1, 1, z);
+
+    float3 viewV = normalize(-C);
+    float pixelsPerUnit = 0.5 / (Project.y * z * Frame.y);
+    float radiusPx = min(Occlusion.x * pixelsPerUnit, 0.25 / Frame.y);
+    if (radiusPx < 1) return float4(1, 1, 1, z);
+    float falloffRange = 0.615 * Occlusion.x;
+    float falloffMul = -1 / falloffRange;
+    float falloffAdd = (Occlusion.x - falloffRange) / falloffRange + 1;
+
+    // Interleaved gradient noise of the pixel, moved every frame; the temporal pass adds the frames up
+    float noiseSlice = frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))) + Temporal.x);
+    float noiseStep = frac(52.9829189 * frac(dot(pixel.yx + float2(5, 13), float2(0.06711056, 0.00583715))) + Temporal.x * 1.618034);
+    float visibility = 0;
+    [loop]
+    for (int slice = 0; slice < 3; ++slice) {
+        float phi = (slice + noiseSlice) * (3.14159265 / 3);
+        float2 omega = float2(cos(phi), sin(phi));
+        // The slice's direction in view space: where a step along omega on the screen leads at this depth
+        float3 dirV = ViewPosition(uv + omega * Frame.xy, z) - C;
+        float3 orthoDir = normalize(dirV - dot(dirV, viewV) * viewV);
+        float3 axis = normalize(cross(orthoDir, viewV));
+        float3 projN = n - axis * dot(n, axis);
+        float projLen = length(projN);
+        float cosN = saturate(dot(projN, viewV) / max(projLen, 1e-4));
+        float angN = (dot(orthoDir, projN) >= 0 ? 1 : -1) * FastAcos(cosN);
+        float lowCos0 = cos(angN + 1.5707963);
+        float lowCos1 = cos(angN - 1.5707963);
+        float horizonCos0 = lowCos0, horizonCos1 = lowCos1;
+        [loop]
+        for (int step = 0; step < 4; ++step) {
+            float t = (step + noiseStep) / 4;
+            float offsetPx = max(t * t * radiusPx, step + 1.0);
+            float2 tap0 = uv + omega * offsetPx * Frame.xy, tap1 = uv - omega * offsetPx * Frame.xy;
+            float z0 = ViewZ(tap0), z1 = ViewZ(tap1);
+            float3 delta0 = z0 > 0 ? ViewPosition(tap0, z0) - C : 0;
+            float3 delta1 = z1 > 0 ? ViewPosition(tap1, z1) - C : 0;
+            float len0 = length(delta0), len1 = length(delta1);
+            // Thin occluders (pipes, railings) fade out sooner in front and behind
+            float3 thin = float3(1, 1, 1 + Occlusion.z);
+            float fall0 = len0 > 0 ? saturate(length(delta0 * thin) * falloffMul + falloffAdd) : 0;
+            float fall1 = len1 > 0 ? saturate(length(delta1 * thin) * falloffMul + falloffAdd) : 0;
+            horizonCos0 = max(horizonCos0, lerp(lowCos0, dot(delta0, viewV) / max(len0, 1e-4), fall0));
+            horizonCos1 = max(horizonCos1, lerp(lowCos1, dot(delta1, viewV) / max(len1, 1e-4), fall1));
+        }
+        float h0 = -FastAcos(horizonCos1);
+        float h1 = FastAcos(horizonCos0);
+        h0 = angN + clamp(h0 - angN, -1.5707963, 1.5707963);
+        h1 = angN + clamp(h1 - angN, -1.5707963, 1.5707963);
+        float sinN = sin(angN);
+        float arc0 = (cosN + 2 * h0 * sinN - cos(2 * h0 - angN)) * 0.25;
+        float arc1 = (cosN + 2 * h1 * sinN - cos(2 * h1 - angN)) * 0.25;
+        visibility += projLen * (arc0 + arc1);
+    }
+    float ao = saturate(visibility / 3);
+    // Fade out towards the far end, as the bounce does
+    ao = lerp(ao, 1, saturate((z - 0.75 * Settings.w) / (0.25 * Settings.w)));
+    return float4(ao, ao, ao, z);
+}
+
 float4 IndirectTemporal(float2 halfUV : TEXCOORD0) : COLOR0
 {
     float4 current = tex2Dlod(Trace, float4(halfUV, 0, 0));
@@ -153,19 +233,32 @@ float4 IndirectLight(float2 uv : TEXCOORD0) : COLOR0
     float2 corner = floor(position);
     float2 f = position - corner;
     float3 bounce = 0;
-    float total = 0;
+    float occlusion = 0;
+    float total = 0, occlusionTotal = 0;
     for (int i = 0; i < 4; ++i) {
         float2 o = float2(i % 2, i / 2);
-        float4 tap = tex2Dlod(History, float4((corner + o + 0.5) * Temporal.zw, 0, 0));
+        float2 at = (corner + o + 0.5) * Temporal.zw;
         float bilinear = (o.x ? f.x : 1 - f.x) * (o.y ? f.y : 1 - f.y);
+        float4 tap = tex2Dlod(History, float4(at, 0, 0));
         float weight = bilinear * (tap.a > 0 ? exp(-abs(tap.a - z) / (0.03 * z + 1)) : 0) + 1e-5;
         bounce += tap.rgb * weight;
         total += weight;
+        float4 seen = tex2Dlod(OcclusionHistory, float4(at, 0, 0));
+        float occlusionWeight = bilinear * (seen.a > 0 ? exp(-abs(seen.a - z) / (0.03 * z + 1)) : 0) + 1e-5;
+        occlusion += seen.r * occlusionWeight;
+        occlusionTotal += occlusionWeight;
     }
     bounce /= total;
+    occlusion /= occlusionTotal;
+    // Light surfaces bounce light into their own corners and darken less there (Jimenez et al. 2016's multiple
+    // bounce fit, with the scene's luminance for the albedo, as FusionFix's MultiBounce)
+    float albedo = dot(base.rgb, float3(0.2126, 0.7152, 0.0722));
+    float3 fit = float3(2.0404 * albedo - 0.3324, -4.7951 * albedo + 0.6417, 2.7552 * albedo + 0.6903);
+    float multiBounce = max(occlusion, ((occlusion * fit.x + fit.y) * occlusion + fit.z) * occlusion);
+    float darken = lerp(1, saturate(multiBounce), Occlusion.y);
 
     float fade = saturate((Settings.w - z) / (0.25 * Settings.w));
     float3 receiver = sqrt(max(base.rgb, 0.025));
-    float3 color = sqrt(saturate(base.rgb * base.rgb + min(bounce, 0.25) * receiver * Settings.y * fade));
+    float3 color = sqrt(saturate(base.rgb * base.rgb * darken + min(bounce, 0.25) * receiver * Settings.y * fade));
     return float4(color, base.a);
 }

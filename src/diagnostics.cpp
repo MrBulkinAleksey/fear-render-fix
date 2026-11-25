@@ -160,6 +160,8 @@ DWORD anisotropy = 0;
 DWORD anisotropyOn = 8;
 DWORD capturedAnisotropy = 0;
 bool contactEnabled = false;
+float contactStrength = 0.9f;  // how dark a full contact shadow makes the light's own contribution
+float contactLength = 32.0f;   // game units traced towards the light
 unsigned contactShadowDraws = 0;
 std::uint64_t contactTarget = live_server::AllContactLights;
 std::array<std::array<float, 3>, 256> contactSources{};
@@ -209,6 +211,10 @@ void ReleaseMotion()
 }
 bool indirectLightEnabled = false;
 unsigned indirectFrame = 0;
+// FusionFix's GTAO over the whole scene: the seams where surfaces meet darken as much as they are closed in
+bool occlusionEnabled = false;
+float occlusionStrength = 0.6f;
+float occlusionRadius = 60.0f;   // game units
 float indirectLightStrength = 0.26f;
 bool reflectionFilterEnabled = false;
 reflection_filter::SceneCopy reflectionScene;
@@ -271,7 +277,7 @@ struct SceneFilterResources {
     IDirect3DSurface9* surface = nullptr;
     IDirect3DStateBlock9* state = nullptr;
     IDirect3DPixelShader9* shader = nullptr;
-    IDirect3DPixelShader9* indirect[3]{}; // trace, temporal, composite
+    IDirect3DPixelShader9* indirect[4]{}; // trace, temporal, composite, ambient occlusion trace
     bool ready = false;
     bool reported = false;
     bool indirectReported = false;
@@ -689,13 +695,14 @@ void ApplySceneFilter(IDirect3DDevice9* device, IDirect3DSurface9* source)
     }
 }
 
-// The indirect light's half-resolution targets: this frame's trace and two histories, one read while the other is written
+// The half-resolution targets of the indirect light (0-2) and of the ambient occlusion (3-5): each effect's trace and
+// two histories, one read while the other is written
 struct IndirectTargets {
     IDirect3DDevice9* device = nullptr;
     UINT width = 0, height = 0;    // half of the render size
-    IDirect3DTexture9* textures[3]{};
-    IDirect3DSurface9* surfaces[3]{};
-    unsigned history = 1;          // the one holding the last frame's result; the other is written
+    IDirect3DTexture9* textures[6]{};
+    IDirect3DSurface9* surfaces[6]{};
+    unsigned history = 1;          // 1 or 2: the one holding the last frame's result; the other is written (3 more for AO)
     bool historyValid = false;
     bool failed = false;
 };
@@ -703,7 +710,7 @@ IndirectTargets indirect;
 
 void ReleaseIndirect()
 {
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < 6; ++i) {
         if (indirect.surfaces[i]) IDirect3DSurface9_Release(indirect.surfaces[i]);
         if (indirect.textures[i]) IDirect3DTexture9_Release(indirect.textures[i]);
     }
@@ -718,7 +725,7 @@ bool PrepareIndirect(IDirect3DDevice9* device, UINT width, UINT height)
     indirect.width = width;
     indirect.height = height;
     HRESULT result = S_OK;
-    for (unsigned i = 0; i < 3 && SUCCEEDED(result); ++i) {
+    for (unsigned i = 0; i < 6 && SUCCEEDED(result); ++i) {
         result = IDirect3DDevice9_CreateTexture(device, width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F,
             D3DPOOL_DEFAULT, &indirect.textures[i], nullptr);
         if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(indirect.textures[i], 0, &indirect.surfaces[i]);
@@ -736,7 +743,7 @@ bool PrepareIndirect(IDirect3DDevice9* device, UINT width, UINT height)
 
 // Trace and accumulate at half resolution, then add the bounce to the scene, which stays bound with its depth buffer
 void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* depth,
-    const float (&constants)[9][4], IDirect3DTexture9* objectMotion)
+    const float (&constants)[10][4], IDirect3DTexture9* objectMotion, bool bounce, bool occlusion)
 {
     IDirect3DSurface9* target = nullptr;
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
@@ -745,8 +752,9 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     D3DSURFACE_DESC desc{};
     if (!sceneStillBound || FAILED(IDirect3DSurface9_GetDesc(source, &desc)) || !PrepareSceneFilter(device, desc) ||
         !PrepareIndirect(device, (desc.Width + 1) / 2, (desc.Height + 1) / 2)) return;
-    static const DWORD* const code[3] = {IndirectTracePixelShader, IndirectTemporalPixelShader, IndirectLightPixelShader};
-    for (unsigned i = 0; i < 3; ++i) {
+    static const DWORD* const code[4] = {IndirectTracePixelShader, IndirectTemporalPixelShader, IndirectLightPixelShader,
+        AmbientOcclusionTracePixelShader};
+    for (unsigned i = 0; i < 4; ++i) {
         if (cas.indirect[i]) continue;
         const HRESULT created = IDirect3DDevice9_CreatePixelShader(device, code[i], &cas.indirect[i]);
         if (FAILED(created)) {
@@ -775,10 +783,11 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_TEX1);
     IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, 0);
     IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
-    // s0 scene, s1 packed depth, s2 trace, s3 history (filtered), s4 object motion
-    IDirect3DBaseTexture9* textures[5] = {reinterpret_cast<IDirect3DBaseTexture9*>(cas.input),
-        reinterpret_cast<IDirect3DBaseTexture9*>(depth), nullptr, nullptr, reinterpret_cast<IDirect3DBaseTexture9*>(objectMotion)};
-    for (DWORD stage = 0; stage < 5; ++stage) {
+    // s0 scene, s1 packed depth, s2 trace, s3 history (filtered), s4 object motion, s5 occlusion history
+    IDirect3DBaseTexture9* textures[6] = {reinterpret_cast<IDirect3DBaseTexture9*>(cas.input),
+        reinterpret_cast<IDirect3DBaseTexture9*>(depth), nullptr, nullptr, reinterpret_cast<IDirect3DBaseTexture9*>(objectMotion),
+        nullptr};
+    for (DWORD stage = 0; stage < 6; ++stage) {
         const DWORD filter = stage == 3 ? D3DTEXF_LINEAR : D3DTEXF_POINT;
         const std::pair<D3DSAMPLERSTATETYPE, DWORD> samplers[] = {
             {D3DSAMP_MINFILTER, filter}, {D3DSAMP_MAGFILTER, filter}, {D3DSAMP_MIPFILTER, D3DTEXF_NONE},
@@ -786,7 +795,7 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         for (const auto& [state, value] : samplers) IDirect3DDevice9_SetSamplerState(device, stage, state, value);
         original.SetTexture(device, stage, textures[stage]);
     }
-    IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 9);
+    IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 10);
 
     const unsigned written = 3 - indirect.history; // 1 or 2
     const auto pass = [&](unsigned shader, IDirect3DSurface9* output, UINT width, UINT height) {
@@ -796,17 +805,23 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         IDirect3DDevice9_SetPixelShader(device, cas.indirect[shader]);
         return DrawFullscreenQuad(device, width, height);
     };
-    result = pass(0, indirect.surfaces[0], indirect.width, indirect.height);
+    // Each effect: its trace, then the trace blended into its history. The temporal shader serves both.
+    const auto effect = [&](unsigned trace, unsigned first) {
+        HRESULT drawn = pass(trace, indirect.surfaces[first], indirect.width, indirect.height);
+        if (FAILED(drawn)) return drawn;
+        original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[first]));
+        original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[first + indirect.history]));
+        return pass(1, indirect.surfaces[first + written], indirect.width, indirect.height);
+    };
+    if (bounce) result = effect(0, 0);
+    if (SUCCEEDED(result) && occlusion) result = effect(3, 3);
     if (SUCCEEDED(result)) {
-        original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[0]));
-        original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[indirect.history]));
-        result = pass(1, indirect.surfaces[written], indirect.width, indirect.height);
-    }
-    if (SUCCEEDED(result)) {
-        original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[written]));
+        // An effect that is off reads nothing: its strength is 0 in the constants
+        original.SetTexture(device, 3, bounce ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[written]) : nullptr);
+        original.SetTexture(device, 5, occlusion ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[3 + written]) : nullptr);
         result = pass(2, source, desc.Width, desc.Height);
     }
-    for (DWORD stage = 0; stage < 5; ++stage) original.SetTexture(device, stage, nullptr);
+    for (DWORD stage = 0; stage < 6; ++stage) original.SetTexture(device, stage, nullptr);
     original.SetRenderTarget(device, 0, source);
     IDirect3DStateBlock9_Apply(cas.state);
     IDirect3DDevice9_SetViewport(device, &previous);
@@ -817,8 +832,9 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         indirect.historyValid = false;
     }
     if (!cas.indirectReported) {
-        if (SUCCEEDED(result)) Log("status stage=indirect-light-active strength=%.3f size=%ux%u half=%ux%u", indirectLightStrength,
-            desc.Width, desc.Height, indirect.width, indirect.height);
+        if (SUCCEEDED(result)) Log("status stage=indirect-light-active bounce=%.3f occlusion=%.3f size=%ux%u half=%ux%u",
+            bounce ? indirectLightStrength : 0.0f, occlusion ? occlusionStrength : 0.0f, desc.Width, desc.Height,
+            indirect.width, indirect.height);
         else Log("error stage=indirect-light-draw hresult=0x%08X", unsigned(result));
         cas.indirectReported = true;
     }
@@ -1870,7 +1886,7 @@ bool LiveActive()
 
 bool ScenePostProcessing()
 {
-    return LiveActive() || indirectLightEnabled || casStrength > 0.0f;
+    return LiveActive() || indirectLightEnabled || occlusionEnabled || casStrength > 0.0f;
 }
 
 // FusionFix's sharp textures: while FSR runs, the mips the render scale would give at the output size, and
@@ -1969,9 +1985,9 @@ void CaptureContactDepthEncoder(IDirect3DDevice9* device)
 
 void LiveProbe(IDirect3DDevice9* device)
 {
-    const bool wantsCamera = (LiveActive() || indirectLightEnabled || contactEnabled) && !live.cameraSeen;
+    const bool wantsCamera = (LiveActive() || indirectLightEnabled || occlusionEnabled || contactEnabled) && !live.cameraSeen;
     const bool wantsContactDepth = contactEnabled && !live.packedDepth && !contactDepthFallback;
-    const bool wantsDepth = (LiveActive() || indirectLightEnabled || contactEnabled) && !live.packedDepth;
+    const bool wantsDepth = (LiveActive() || indirectLightEnabled || occlusionEnabled || contactEnabled) && !live.packedDepth;
     if (live.evaluated || (!wantsCamera && !wantsDepth) || !LiveBackBuffer(device)) return;
     IDirect3DPixelShader9* pixelShader = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixelShader)) || !pixelShader) return;
@@ -2209,8 +2225,8 @@ bool indirectAppliedThisFrame = false;
 
 void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
 {
-    if (!indirectLightEnabled || !live.cameraSeen || !live.packedDepth || !std::isfinite(live.clipDepthScale) ||
-        live.clipDepthScale <= 0.0f) return;
+    if ((!indirectLightEnabled && !occlusionEnabled) || !live.cameraSeen || !live.packedDepth ||
+        !std::isfinite(live.clipDepthScale) || live.clipDepthScale <= 0.0f) return;
     D3DSURFACE_DESC depth{};
     if (FAILED(IDirect3DTexture9_GetLevelDesc(live.packedDepth, 0, &depth)) ||
         depth.Width != live.width || depth.Height != live.height || depth.Format != D3DFMT_A8R8G8B8) return;
@@ -2236,17 +2252,18 @@ void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
         // Moving objects reproject by their own motion where the depth pass wrote it this frame
         IDirect3DTexture9* objectMotion = motion.written && motion.texture && motion.width == live.width &&
             motion.height == live.height ? motion.texture : nullptr;
-        float constants[9][4] = {
+        float constants[10][4] = {
             {1.0f / live.width, 1.0f / live.height, live.clipDepthScale, float(camera.zIntercept)},
             {inverseScale[0], inverseScale[1], center[0], center[1]},
-            {float(camera.zFromW), indirectLightStrength, 120.0f, 2200.0f},
+            {float(camera.zFromW), indirectLightEnabled ? indirectLightStrength : 0.0f, 120.0f, 2200.0f},
             {temporal_noise::Offset(indirectFrame++), historyValid ? 1.0f : 0.0f, 1.0f / halfWidth, 1.0f / halfHeight},
             {}, {}, {}, {},
             {objectMotion ? 1.0f : 0.0f, 0.0f, 0.0f, 0.15f},
+            {occlusionRadius, occlusionEnabled ? occlusionStrength : 0.0f, 2.0f, 0.0f},
         };
         for (unsigned row = 0; row < 4; ++row)
             for (unsigned col = 0; col < 4; ++col) constants[4 + row][col] = static_cast<float>(reproject[row][col]);
-        ApplyIndirectPasses(device, source, live.packedDepth, constants, objectMotion);
+        ApplyIndirectPasses(device, source, live.packedDepth, constants, objectMotion, indirectLightEnabled, occlusionEnabled);
         indirectPreviousViewProjection = camera.viewProjection;
         indirectPreviousValid = true;
         indirectAppliedThisFrame = true;
@@ -2277,7 +2294,7 @@ bool PrepareContactConstants(const LocalLightTransforms& light, IDirect3DTexture
         // Clip Z changes by zFromW times a change in W. The intercept cancels for a difference.
         contactConstants[row + 2] = {float(inverse[0]), float(inverse[1]), float(inverse[2] * camera.zFromW + inverse[3]), 0};
     }
-    contactConstants[5] = {24.0f, 2.8f, 0.65f, 1.25f};
+    contactConstants[5] = {contactLength, 2.8f, contactStrength, 1.25f};
     // The trace's step noise turns every frame while FSR accumulates frames, as Sikkmod's noise does
     contactConstants[2][3] = temporalNoiseEnabled && live.jitter ? temporal_noise::Offset(live.jitterIndex) : 0.0f;
     contactConstants[3][3] = live.jitter ? 1.0f / 1.5f : 1.0f / 3.0f;
@@ -2885,8 +2902,27 @@ void EndLightingFrame()
         live.reset = true;
         Log("status stage=reflection-filter enabled=%d", reflectionFilterEnabled);
     }
+    const auto toggle = [](std::atomic<int>& request, bool& value, const char* name) {
+        const int wanted = request.exchange(-1, std::memory_order_relaxed);
+        if (wanted < 0 || bool(wanted) == value) return;
+        value = wanted != 0;
+        live.reset = true;
+        Log("status stage=%s enabled=%d", name, value);
+    };
+    toggle(live_server::occlusionRequest, occlusionEnabled, "ambient-occlusion");
+    toggle(live_server::temporalNoiseRequest, temporalNoiseEnabled, "temporal-noise");
+    toggle(live_server::objectMotionRequest, motion.enabled, "object-motion");
+    if (const int milli = live_server::indirectStrengthRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
+        indirectLightStrength = milli / 1000.0f;
+        Log("status stage=indirect-light strength=%.3f", indirectLightStrength);
+    }
+    if (const int milli = live_server::occlusionStrengthRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
+        occlusionStrength = milli / 1000.0f;
+        Log("status stage=ambient-occlusion strength=%.3f", occlusionStrength);
+    }
     reflectionScene.NewFrame();
-    live_server::lightingStatus.store(unsigned(indirectLightEnabled) | (unsigned(reflectionFilterEnabled) << 1),
+    live_server::lightingStatus.store(unsigned(indirectLightEnabled) | (unsigned(reflectionFilterEnabled) << 1) |
+        (unsigned(occlusionEnabled) << 2) | (unsigned(temporalNoiseEnabled) << 3) | (unsigned(motion.enabled) << 4),
         std::memory_order_relaxed);
 }
 
@@ -3106,12 +3142,28 @@ DWORD WINAPI Initialize(void* self)
         casStrength = std::isfinite(casValue) ? std::clamp(casValue, 0.0f, 1.0f) : 0.0f;
         Log("status stage=cas-settings strength=%.3f", casStrength);
         contactEnabled = GetPrivateProfileIntW(L"ContactShadows", L"Enabled", 0, path) != 0;
+        GetPrivateProfileStringW(L"ContactShadows", L"Strength", L"0.9", sharpness, 32, path);
+        const float contact = std::wcstof(sharpness, nullptr);
+        if (std::isfinite(contact)) contactStrength = std::clamp(contact, 0.0f, 1.0f);
+        GetPrivateProfileStringW(L"ContactShadows", L"Length", L"32", sharpness, 32, path);
+        const float length = std::wcstof(sharpness, nullptr);
+        if (std::isfinite(length)) contactLength = std::clamp(length, 8.0f, 96.0f);
+        Log("status stage=contact-shadow-settings strength=%.2f length=%.1f", contactStrength, contactLength);
         live_server::contactShadowStatus.store(unsigned(contactEnabled), std::memory_order_relaxed);
         Log("status stage=contact-shadows enabled=%d toggle=Ctrl+Shift+F7", contactEnabled);
         GetPrivateProfileStringW(L"Lighting", L"IndirectLight", L"0", sharpness, 32, path);
         const float indirect = std::wcstof(sharpness, nullptr);
         indirectLightEnabled = std::isfinite(indirect) && indirect > 0.0f;
-        if (indirectLightEnabled) indirectLightStrength = std::min(indirect, 1.0f);
+        if (indirectLightEnabled) indirectLightStrength = std::min(indirect, 8.0f);
+        GetPrivateProfileStringW(L"Lighting", L"AmbientOcclusion", L"0.6", sharpness, 32, path);
+        const float occlusion = std::wcstof(sharpness, nullptr);
+        occlusionEnabled = std::isfinite(occlusion) && occlusion > 0.0f;
+        if (occlusionEnabled) occlusionStrength = std::min(occlusion, 1.0f);
+        GetPrivateProfileStringW(L"Lighting", L"AmbientOcclusionRadius", L"60", sharpness, 32, path);
+        const float radius = std::wcstof(sharpness, nullptr);
+        if (std::isfinite(radius)) occlusionRadius = std::clamp(radius, 10.0f, 400.0f);
+        Log("status stage=ambient-occlusion enabled=%d strength=%.3f radius=%.1f", occlusionEnabled, occlusionStrength,
+            occlusionRadius);
         reflectionFilterEnabled = GetPrivateProfileIntW(L"Lighting", L"ReflectionFilter", 0, path) != 0;
         temporalNoiseEnabled = GetPrivateProfileIntW(L"FSR", L"TemporalNoise", 1, path) != 0;
         motion.enabled = GetPrivateProfileIntW(L"FSR", L"ObjectMotion", 1, path) != 0;

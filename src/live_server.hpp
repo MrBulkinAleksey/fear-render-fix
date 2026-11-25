@@ -7,6 +7,8 @@
 #include <array>
 #include <charconv>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 #include <cstdio>
 #include <cwchar>
 #include <initializer_list>
@@ -41,6 +43,12 @@ inline std::atomic<int> contactShadowRequest = -1;
 inline std::atomic<std::uint64_t> contactShadowStatus = 0;
 inline std::atomic<int> indirectLightRequest = -1;
 inline std::atomic<int> reflectionFilterRequest = -1;
+inline std::atomic<int> occlusionRequest = -1;
+inline std::atomic<int> temporalNoiseRequest = -1;
+inline std::atomic<int> objectMotionRequest = -1;
+// Strengths in thousandths, -1 for no request
+inline std::atomic<int> indirectStrengthRequest = -1;
+inline std::atomic<int> occlusionStrengthRequest = -1;
 inline std::atomic<unsigned> lightingStatus = 0;
 
 using LightPosition = std::array<int, 3>;
@@ -225,13 +233,15 @@ inline void SendStatus(SOCKET client, bool accepted)
         "{\"process_id\":%u,\"capture_state\":\"%s\",\"capture_id\":%u,\"snapshots\":%u,"
         "\"accepted\":%s,\"last_frame_ms\":%lld,\"image_base\":\"0x%08X\",\"image_size\":%u,\"fsr\":\"%s\","
         "\"contact_shadows\":%s,\"contact_shadow_draws\":%u,\"contact_shadow_lights\":%u,\"contact_shadow_light\":%s,"
-        "\"indirect_light\":%s,\"reflection_filter\":%s}",
+        "\"indirect_light\":%s,\"reflection_filter\":%s,\"ambient_occlusion\":%s,\"temporal_noise\":%s,"
+        "\"object_motion\":%s}",
         unsigned(GetCurrentProcessId()), phase, unsigned(capture >> 32), unsigned(capture), accepted ? "true" : "false",
         tick ? static_cast<long long>(GetTickCount() - tick) : -1ll,
         static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(imageBase)), imageSize,
         fsr == 2 ? "failed" : fsr == 1 ? "on" : "off", contactShadows & 1 ? "true" : "false",
         unsigned(contactShadows >> 1), unsigned(contactShadows >> 33), light,
-        lighting & 1 ? "true" : "false", lighting & 2 ? "true" : "false");
+        lighting & 1 ? "true" : "false", lighting & 2 ? "true" : "false", lighting & 4 ? "true" : "false",
+        lighting & 8 ? "true" : "false", lighting & 16 ? "true" : "false");
     if (bytes > 0 && bytes < int(sizeof(json)) && SendHeader(client, static_cast<DWORD>(bytes))) {
         Send(client, json, static_cast<DWORD>(bytes));
     }
@@ -294,6 +304,27 @@ inline void Serve(SOCKET client)
         } else if (command == "reflection-filter on" || command == "reflection-filter off") {
             reflectionFilterRequest.store(command == "reflection-filter on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);
+        } else if (command == "ambient-occlusion on" || command == "ambient-occlusion off") {
+            occlusionRequest.store(command == "ambient-occlusion on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command == "temporal-noise on" || command == "temporal-noise off") {
+            temporalNoiseRequest.store(command == "temporal-noise on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command == "object-motion on" || command == "object-motion off") {
+            objectMotionRequest.store(command == "object-motion on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command.starts_with("indirect-strength ") || command.starts_with("occlusion-strength ")) {
+            // A strength from 0 to 8 for the indirect light, 0 to 1 for the occlusion
+            const bool occlusion = command[0] == 'o';
+            const auto text = std::string(command.substr(occlusion ? 19 : 18));
+            char* end = nullptr;
+            const double value = std::strtod(text.c_str(), &end);
+            if (text.empty() || *end || !(value >= 0) || value > (occlusion ? 1.0 : 8.0)) {
+                Error(client, "expected a strength in range");
+            } else {
+                (occlusion ? occlusionStrengthRequest : indirectStrengthRequest).store(int(value * 1000 + 0.5), std::memory_order_relaxed);
+                SendStatus(client, true);
+            }
         } else if (command == "log render") {
             SendFile(client, renderLog, MaxLogBytes, true);
         } else if (command == "log dxvk") {

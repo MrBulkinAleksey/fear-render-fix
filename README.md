@@ -121,10 +121,14 @@ While FSR runs, the material textures (diffuse, normal, specular, detail and ter
 
 ### Local contact shadows
 
-Supported opaque local lights in the original campaign use contact shadows automatically with Sikkmod v3 soft shadows enabled. Each light traces eight samples through the current packed depth and applies visibility to its own RGB contribution. The shadow fades in 44–56 game units from the light to keep its housing clear. `Ctrl+Shift+F7` toggles it. Set `[ContactShadows] Enabled = 0` to start with it off. It works with or without FSR. The first affected draw logs `contact-shadow-active`.
+Supported opaque local lights in the original campaign use contact shadows automatically with Sikkmod v3 soft shadows enabled. Each light traces twelve samples through the current packed depth and applies visibility to its own RGB contribution; `[ContactShadows] Strength = 0.9` sets how dark a full contact shadow is and `Length = 32` how far towards the light it looks, in game units. The shadow fades in 44–56 game units from the light to keep its housing clear. `Ctrl+Shift+F7` toggles it. Set `[ContactShadows] Enabled = 0` to start with it off. It works with or without FSR. The first affected draw logs `contact-shadow-active`.
 
 ### Indirect light and reflections
 
 `[Lighting] IndirectLight = 0.26` adds a screen-space diffuse bounce from the lit LDR scene. It runs before FSR and the HUD and needs Sikkmod's packed depth. Sixteen taps per pixel are traced at half resolution with a depth test along their path, in a pattern that turns every frame; the result is blended into a history reprojected with the camera, or with a moving object's own motion where the depth pass wrote it, and rejected where the depth does not match. The history is upsampled with depth weights and added to the scene. `0` starts with it off.
+
+`[Lighting] AmbientOcclusion = 0.6` darkens corners and the seams where surfaces meet, as FusionFix's GTAO does: three slices of four steps per pixel at half resolution, accumulated over frames with the bounce's reprojection, upsampled with depth weights and applied to the whole scene with Jimenez's multiple-bounce fit (the scene's luminance standing in for the albedo). `AmbientOcclusionRadius = 60` is in game units. `0` turns it off. Sikkmod's own GTAO only reaches the ambient and fill light; this one also covers the direct light, where the seams show.
+
+The live bridge takes `ambient-occlusion on|off`, `temporal-noise on|off`, `object-motion on|off`, `indirect-strength <0-8>` and `occlusion-strength <0-1>` for comparisons; `live_status` reports `ambient_occlusion`, `temporal_noise` and `object_motion`.
 
 `[Lighting] ReflectionFilter = 1` uses a half-resolution filtered scene source at reflection hits in supported Sikkmod v3 materials. The original SSR trace, mask and environment reflection stay in use. Set it to `0` for the original sampling.
