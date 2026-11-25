@@ -50,8 +50,10 @@ float4 ContactVisibility(float2 pixel : VPOS) : COLOR0
     float3 ray = Light.xyz - start;
     float3 worldRay = float3(dot(ClipToWorld[0].xyz, ray), dot(ClipToWorld[1].xyz, ray), dot(ClipToWorld[2].xyz, ray));
     float distance = length(worldRay);
+    // Keep the fixture and neighbouring receiver pixels clear, then fade the effect in over 12 units.
+    float sourceFade = saturate((distance - 44.0) / 12.0);
     float reach = min(Contact.x, distance - 12.0);
-    if (reach <= Contact.w) return 1;
+    if (sourceFade <= 0 || reach <= Contact.w) return 1;
     ray /= distance;
     float3 normal = ReceiverNormal(pixel, receiverUV, start);
     bool hasPlane = dot(normal, normal) > 0.5;
@@ -77,5 +79,5 @@ float4 ContactVisibility(float2 pixel : VPOS) : COLOR0
             occlusion = max(occlusion, thicknessFade * (1 - 0.65 * t / reach));
         }
     }
-    return 1 - Contact.z * occlusion;
+    return 1 - Contact.z * occlusion * sourceFade;
 }

@@ -43,7 +43,8 @@ The MCP server uses local port `5052` by default. Pass `--live-port` if the Linu
 - `live_request_capture` queues a capture for the next render boundary.
 - `live_request_fsr_replay` queues a two-frame FSR replay from the running game.
 - `live_set_fsr` turns FSR on every frame on or off; the status's `fsr` field shows `on`, `off` or `failed`.
-- `live_set_contact_shadows` enables or disables the corridor lamp's contact shadows at the next frame boundary. `live_status` reports the applied setting as `contact_shadows` and the number of affected draws from the previous frame as `contact_shadow_draws`.
+- `live_set_contact_shadows` enables or disables the selected lamp's contact shadows. `live_select_contact_shadow_light` takes rounded world coordinates from a `local-light` log record. Check `contact_shadows`, `contact_shadow_light` and `contact_shadow_draws` in `live_status` after a frame boundary.
+- `live_set_lighting_effect` independently controls `indirect_light` and `reflection_filter` for comparisons.
 - `live_log` reads the render or DXVK log directly from the game.
 - `live_read_memory` reads 1–256 bytes at an RVA inside the readable `FEAR.exe` image.
 - `live_collect` saves the latest completed render log, BMPs and the DXVK log when available in a `live-<pid>-<capture>` folder beside the configured local log.
@@ -104,4 +105,10 @@ Regular captures include `material-sampler` records with the game's original min
 
 ### Local contact shadows
 
-The test applies to the wall lamp by the pipes in the original campaign with Sikkmod v3 soft shadows. The lamp's opaque lighting shaders trace eight samples on a short ray through the current packed depth and apply the resulting visibility to their own RGB contribution. `Ctrl+Shift+F7` toggles it. Set `[ContactShadows] Enabled = 0` to start with it off. It works with or without FSR. The first affected draw logs `contact-shadow-active`.
+The test starts with the wall lamp by the pipes in the original campaign with Sikkmod v3 soft shadows. Its supported opaque lighting shaders trace eight samples on a short ray through the current packed depth and apply the resulting visibility to their own RGB contribution. The shadow fades in 44–56 game units from the lamp to keep its housing clear. `Ctrl+Shift+F7` toggles it. Set `[ContactShadows] Enabled = 0` to start with it off. It works with or without FSR. The first affected draw logs `contact-shadow-active`.
+
+### Indirect light and reflections
+
+`[Lighting] IndirectLight = 0.26` adds a short screen-space diffuse bounce from the lit LDR scene, with depth checks. It runs before FSR and the HUD, and needs Sikkmod's packed depth. `0` starts with it off. This is a single bounce from the current frame.
+
+`[Lighting] ReflectionFilter = 1` uses a half-resolution filtered scene source at reflection hits in supported Sikkmod v3 materials. The original SSR trace, mask and environment reflection stay in use. Set it to `0` for the original sampling.

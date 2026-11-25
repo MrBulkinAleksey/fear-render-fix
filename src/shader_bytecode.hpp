@@ -25,6 +25,7 @@ struct Metadata {
     int objectToWorld = -1;
     int objectSpaceLight = -1;
     int inverseLightRadius = -1;
+    int reflectionSceneSampler = -1;
     std::uint16_t materialSamplers = 0;
     bool depthEncodeRG = false;
     bool depthEncodeBA = false;
@@ -52,6 +53,8 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
     if (ReadValue<std::uint32_t>(table) != HeaderSize || offset < HeaderSize || offset > size ||
         count > (size - offset) / EntrySize) return;
 
+    int lastFrameSampler = -1;
+    bool environmentMask = false;
     for (unsigned i = 0; i < count; ++i) {
         const char* entry = table + offset + i * EntrySize;
         const auto nameOffset = ReadValue<std::uint32_t>(entry);
@@ -63,6 +66,8 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
         const auto registerCount = ReadValue<std::uint16_t>(entry + 8);
         if (registerSet == 3 && slot < 16 && registerCount == 1) {
             if (!std::strcmp(name, "sDepthMapSampler")) result.depthSampler = slot;
+            if (!std::strcmp(name, "sLastFrameMapSampler")) lastFrameSampler = slot;
+            if (!std::strcmp(name, "sEnvironmentMapMaskSampler")) environmentMask = true;
             if (!std::strcmp(name, "sDepth_EncodeMapRGSampler")) result.depthEncodeRG = true;
             if (!std::strcmp(name, "sDepth_EncodeMapBASampler")) result.depthEncodeBA = true;
             constexpr const char* materialSamplers[] = {
@@ -88,6 +93,7 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
         if (registerSet == 2 && slot < 256 && registerCount == 1 && !std::strcmp(name, "vObjectSpaceLightPos"))
             result.objectSpaceLight = slot;
     }
+    if (environmentMask && result.depthSampler >= 0) result.reflectionSceneSampler = lastFrameSampler;
 }
 
 inline Metadata Inspect(std::span<const std::uint32_t> shader)

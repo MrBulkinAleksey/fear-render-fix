@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +39,32 @@ inline std::atomic<int> fsrState = 0;
 inline std::atomic<int> contactShadowRequest = -1;
 // Enabled in bit 0, affected draws in the last frame in the remaining bits.
 inline std::atomic<unsigned> contactShadowStatus = 0;
+inline std::atomic<int> indirectLightRequest = -1;
+inline std::atomic<int> reflectionFilterRequest = -1;
+inline std::atomic<unsigned> lightingStatus = 0;
+
+using LightPosition = std::array<int, 3>;
+constexpr LightPosition CorridorLamp = {3524, -276, 216};
+constexpr int LightCoordinateLimit = 1 << 20;
+
+constexpr std::uint64_t PackLightPosition(const LightPosition& position)
+{
+    std::uint64_t packed = std::uint64_t{1} << 63;
+    for (std::size_t i = 0; i < position.size(); ++i)
+        packed |= std::uint64_t(position[i] + LightCoordinateLimit) << (i * 21);
+    return packed;
+}
+
+constexpr LightPosition UnpackLightPosition(std::uint64_t packed)
+{
+    LightPosition position{};
+    for (std::size_t i = 0; i < position.size(); ++i)
+        position[i] = int((packed >> (i * 21)) & 0x1fffff) - LightCoordinateLimit;
+    return position;
+}
+
+inline std::atomic<std::uint64_t> contactLightRequest = 0;
+inline std::atomic<std::uint64_t> contactLightPosition = PackLightPosition(CorridorLamp);
 inline HMODULE pluginModule = nullptr;
 inline const unsigned char* imageBase = nullptr;
 inline unsigned imageSize = 0;
@@ -186,18 +213,44 @@ inline void SendStatus(SOCKET client, bool accepted)
     const char* phase = state == CaptureState::Capturing ? "capturing" : state == CaptureState::Idle ? "idle" : "queued";
     const int fsr = fsrState.load(std::memory_order_relaxed);
     const unsigned contactShadows = contactShadowStatus.load(std::memory_order_relaxed);
-    char json[384];
+    const auto lighting = lightingStatus.load(std::memory_order_relaxed);
+    const auto position = UnpackLightPosition(contactLightPosition.load(std::memory_order_relaxed));
+    char json[512];
     const int bytes = std::snprintf(json, sizeof(json),
         "{\"process_id\":%u,\"capture_state\":\"%s\",\"capture_id\":%u,\"snapshots\":%u,"
         "\"accepted\":%s,\"last_frame_ms\":%lld,\"image_base\":\"0x%08X\",\"image_size\":%u,\"fsr\":\"%s\","
-        "\"contact_shadows\":%s,\"contact_shadow_draws\":%u}",
+        "\"contact_shadows\":%s,\"contact_shadow_draws\":%u,\"contact_shadow_light\":[%d,%d,%d],"
+        "\"indirect_light\":%s,\"reflection_filter\":%s}",
         unsigned(GetCurrentProcessId()), phase, unsigned(capture >> 32), unsigned(capture), accepted ? "true" : "false",
         tick ? static_cast<long long>(GetTickCount() - tick) : -1ll,
         static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(imageBase)), imageSize,
-        fsr == 2 ? "failed" : fsr == 1 ? "on" : "off", contactShadows & 1 ? "true" : "false", contactShadows >> 1);
+        fsr == 2 ? "failed" : fsr == 1 ? "on" : "off", contactShadows & 1 ? "true" : "false", contactShadows >> 1,
+        position[0], position[1], position[2], lighting & 1 ? "true" : "false", lighting & 2 ? "true" : "false");
     if (bytes > 0 && bytes < int(sizeof(json)) && SendHeader(client, static_cast<DWORD>(bytes))) {
         Send(client, json, static_cast<DWORD>(bytes));
     }
+}
+
+inline void SelectContactLight(SOCKET client, std::string_view args)
+{
+    LightPosition position{};
+    for (std::size_t i = 0; i < position.size(); ++i) {
+        const auto sep = args.find(' ');
+        const auto value = args.substr(0, sep);
+        if (value.empty() || (sep == std::string_view::npos) != (i + 1 == position.size())) {
+            Error(client, "expected three integer light coordinates");
+            return;
+        }
+        const auto result = std::from_chars(value.data(), value.data() + value.size(), position[i]);
+        if (result.ec != std::errc{} || result.ptr != value.data() + value.size() ||
+            position[i] < -LightCoordinateLimit || position[i] >= LightCoordinateLimit) {
+            Error(client, "invalid light coordinate");
+            return;
+        }
+        if (sep != std::string_view::npos) args.remove_prefix(sep + 1);
+    }
+    contactLightRequest.store(PackLightPosition(position), std::memory_order_relaxed);
+    SendStatus(client, true);
 }
 
 inline void Serve(SOCKET client)
@@ -221,6 +274,14 @@ inline void Serve(SOCKET client)
             SendStatus(client, true);
         } else if (command == "contact-shadows on" || command == "contact-shadows off") {
             contactShadowRequest.store(command == "contact-shadows on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command.starts_with("contact-light ")) {
+            SelectContactLight(client, command.substr(14));
+        } else if (command == "indirect-light on" || command == "indirect-light off") {
+            indirectLightRequest.store(command == "indirect-light on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command == "reflection-filter on" || command == "reflection-filter off") {
+            reflectionFilterRequest.store(command == "reflection-filter on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);
         } else if (command == "log render") {
             SendFile(client, renderLog, MaxLogBytes, true);

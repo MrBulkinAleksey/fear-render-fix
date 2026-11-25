@@ -21,7 +21,9 @@
 #include "fsr_client.hpp"
 #include "fsr_live_input.hpp"
 #include "fsr_live_launch.hpp"
+#include "indirect_light_bytecode.hpp"
 #include "material_filtering.hpp"
+#include "reflection_filter.hpp"
 #include "shader_bytecode.hpp"
 #include "surface_dump.hpp"
 
@@ -140,7 +142,12 @@ DWORD anisotropyOn = 8;
 DWORD capturedAnisotropy = 0;
 bool contactEnabled = false;
 unsigned contactShadowDraws = 0;
+live_server::LightPosition contactTarget = live_server::CorridorLamp;
 contact_shadows::Shaders contactShaders;
+bool indirectLightEnabled = false;
+float indirectLightStrength = 0.26f;
+bool reflectionFilterEnabled = false;
+reflection_filter::SceneCopy reflectionScene;
 
 using live_server::SiblingPath;
 
@@ -193,24 +200,27 @@ struct RenderScale {
 RenderScale scale;
 IDirect3D9Vtbl originalD3d;
 
-struct CasResources {
+struct SceneFilterResources {
     IDirect3DDevice9* device = nullptr;
     D3DSURFACE_DESC desc{};
     IDirect3DTexture9* input = nullptr;
     IDirect3DSurface9* surface = nullptr;
     IDirect3DStateBlock9* state = nullptr;
     IDirect3DPixelShader9* shader = nullptr;
+    IDirect3DPixelShader9* indirect = nullptr;
     bool ready = false;
     bool reported = false;
+    bool indirectReported = false;
 };
 
-CasResources cas;
+SceneFilterResources cas;
 float casStrength = 0.0f;
 
 void ReleaseCas()
 {
     if (cas.state) IDirect3DStateBlock9_Release(cas.state);
     if (cas.shader) IDirect3DPixelShader9_Release(cas.shader);
+    if (cas.indirect) IDirect3DPixelShader9_Release(cas.indirect);
     if (cas.surface) IDirect3DSurface9_Release(cas.surface);
     if (cas.input) IDirect3DTexture9_Release(cas.input);
     cas = {};
@@ -349,6 +359,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
     if (device == scale.device) EndScale();
     if (device == cas.device) ReleaseCas();
     contactShaders.Reset();
+    reflectionScene.Reset();
     D3DPRESENT_PARAMETERS real{};
     IDirect3D9* d3d = nullptr;
     D3DDEVICE_CREATION_PARAMETERS creation{};
@@ -520,22 +531,19 @@ bool DrawHud(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer)
     return SUCCEEDED(drawn);
 }
 
-bool PrepareCas(IDirect3DDevice9* device, const D3DSURFACE_DESC& desc)
+bool PrepareSceneFilter(IDirect3DDevice9* device, const D3DSURFACE_DESC& desc)
 {
     if (cas.device == device && cas.desc.Width == desc.Width && cas.desc.Height == desc.Height && cas.desc.Format == desc.Format)
         return cas.ready;
 
     ReleaseCas();
-    HRESULT result = IDirect3DDevice9_CreatePixelShader(device, CasPixelShader, &cas.shader);
-    if (SUCCEEDED(result)) {
-        result = IDirect3DDevice9_CreateTexture(device, desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
-            desc.Format, D3DPOOL_DEFAULT, &cas.input, nullptr);
-    }
+    HRESULT result = IDirect3DDevice9_CreateTexture(device, desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
+        desc.Format, D3DPOOL_DEFAULT, &cas.input, nullptr);
     if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(cas.input, 0, &cas.surface);
     if (SUCCEEDED(result)) result = IDirect3DDevice9_CreateStateBlock(device, D3DSBT_ALL, &cas.state);
     if (FAILED(result)) {
         ReleaseCas();
-        Log("error stage=cas-create hresult=0x%08X", unsigned(result));
+        Log("error stage=scene-filter-create hresult=0x%08X", unsigned(result));
     }
     cas.device = device;
     cas.desc = desc;
@@ -545,7 +553,8 @@ bool PrepareCas(IDirect3DDevice9* device, const D3DSURFACE_DESC& desc)
 
 // The scene target is already bound before the HUD. Keep the same target and depth attachment,
 // and sample a scratch copy so the pixel shader never reads the surface it writes to.
-void ApplyCas(IDirect3DDevice9* device, IDirect3DSurface9* source)
+void ApplySceneFilter(IDirect3DDevice9* device, IDirect3DSurface9* source,
+    IDirect3DTexture9* depth = nullptr, const float* indirectConstants = nullptr)
 {
     IDirect3DSurface9* target = nullptr;
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
@@ -554,14 +563,25 @@ void ApplyCas(IDirect3DDevice9* device, IDirect3DSurface9* source)
     if (!sceneStillBound) return;
 
     D3DSURFACE_DESC desc{};
-    if (FAILED(IDirect3DSurface9_GetDesc(source, &desc)) || !PrepareCas(device, desc)) return;
+    if (FAILED(IDirect3DSurface9_GetDesc(source, &desc)) || !PrepareSceneFilter(device, desc)) return;
+    auto*& shader = depth ? cas.indirect : cas.shader;
+    bool& reported = depth ? cas.indirectReported : cas.reported;
+    const char* name = depth ? "indirect-light" : "cas";
+    if (!shader) {
+        const HRESULT created = IDirect3DDevice9_CreatePixelShader(device, depth ? IndirectLightPixelShader : CasPixelShader, &shader);
+        if (FAILED(created)) {
+            if (!reported) Log("error stage=%s-shader hresult=0x%08X", name, unsigned(created));
+            reported = true;
+            return;
+        }
+    }
     D3DVIEWPORT9 previous{};
     HRESULT result = IDirect3DDevice9_GetViewport(device, &previous);
     if (SUCCEEDED(result)) result = original.StretchRect(device, source, nullptr, cas.surface, nullptr, D3DTEXF_NONE);
     if (SUCCEEDED(result)) result = IDirect3DStateBlock9_Capture(cas.state);
     if (FAILED(result)) {
-        if (!cas.reported) Log("error stage=cas-input hresult=0x%08X", unsigned(result));
-        cas.reported = true;
+        if (!reported) Log("error stage=%s-input hresult=0x%08X", name, unsigned(result));
+        reported = true;
         return;
     }
 
@@ -578,22 +598,27 @@ void ApplyCas(IDirect3DDevice9* device, IDirect3DSurface9* source)
 
     IDirect3DDevice9_SetViewport(device, &viewport);
     IDirect3DDevice9_SetVertexShader(device, nullptr);
-    IDirect3DDevice9_SetPixelShader(device, cas.shader);
+    IDirect3DDevice9_SetPixelShader(device, shader);
     IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_TEX1);
     IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, 0);
     IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
     original.SetTexture(device, 0, reinterpret_cast<IDirect3DBaseTexture9*>(cas.input));
-    IDirect3DDevice9_SetPixelShaderConstantF(device, 0, params, 1);
-    for (const auto& [state, value] : samplers) IDirect3DDevice9_SetSamplerState(device, 0, state, value);
+    if (depth) original.SetTexture(device, 1, reinterpret_cast<IDirect3DBaseTexture9*>(depth));
+    IDirect3DDevice9_SetPixelShaderConstantF(device, 0, depth ? indirectConstants : params, depth ? 3 : 1);
+    for (const auto& [state, value] : samplers) {
+        IDirect3DDevice9_SetSamplerState(device, 0, state, value);
+        if (depth) IDirect3DDevice9_SetSamplerState(device, 1, state, value);
+    }
     for (const auto& [state, value] : states) IDirect3DDevice9_SetRenderState(device, state, value);
     result = DrawFullscreenQuad(device, desc.Width, desc.Height);
 
     IDirect3DStateBlock9_Apply(cas.state);
     IDirect3DDevice9_SetViewport(device, &previous);
-    if (!cas.reported) {
-        if (SUCCEEDED(result)) Log("status stage=cas-active strength=%.3f size=%ux%u", casStrength, desc.Width, desc.Height);
-        else Log("error stage=cas-draw hresult=0x%08X", unsigned(result));
-        cas.reported = true;
+    if (!reported) {
+        if (SUCCEEDED(result)) Log("status stage=%s-active strength=%.3f size=%ux%u", name,
+            depth ? indirectLightStrength : casStrength, desc.Width, desc.Height);
+        else Log("error stage=%s-draw hresult=0x%08X", name, unsigned(result));
+        reported = true;
     }
 }
 
@@ -715,6 +740,7 @@ HRESULT WINAPI ObserveCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, 
 {
     LiveBeforeCopy(device, source, sourceRect, destination);
     const HRESULT result = original.StretchRect(device, source, sourceRect, destination, destinationRect, filter);
+    if (SUCCEEDED(result)) reflectionScene.Invalidate(destination);
     if (SUCCEEDED(result) && BeginObservation(device)) {
         RecordSurface(EventKind::CopySource, source);
         RecordSurface(EventKind::CopyDestination, destination);
@@ -920,6 +946,24 @@ private:
     contact_shadows::Binding binding_{original};
 };
 
+class ReflectionDraw {
+public:
+    explicit ReflectionDraw(IDirect3DDevice9* device);
+    ReflectionDraw(const ReflectionDraw&) = delete;
+    ReflectionDraw& operator=(const ReflectionDraw&) = delete;
+    ~ReflectionDraw()
+    {
+        if (!scene_) return;
+        original.SetTexture(device_, slot_, scene_);
+        IDirect3DBaseTexture9_Release(scene_);
+    }
+
+private:
+    IDirect3DDevice9* device_ = nullptr;
+    DWORD slot_ = 0;
+    IDirect3DBaseTexture9* scene_ = nullptr;
+};
+
 void LiveBeforeDraw(IDirect3DDevice9* device);
 
 HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
@@ -929,6 +973,7 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
     const JitterDraw jitter(device);
     const HudDraw hud(device);
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
+    const ReflectionDraw reflection(device);
     const ContactDraw contact(device);
     return original.DrawPrimitive(device, type, start, count);
 }
@@ -941,6 +986,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     const JitterDraw jitter(device);
     const HudDraw hud(device);
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
+    const ReflectionDraw reflection(device);
     const ContactDraw contact(device);
     return original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
 }
@@ -953,6 +999,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
     const JitterDraw jitter(device);
     const HudDraw hud(device);
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
+    const ReflectionDraw reflection(device);
     const ContactDraw contact(device);
     return original.DrawPrimitiveUP(device, type, count, vertices, stride);
 }
@@ -965,6 +1012,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
     const JitterDraw jitter(device);
     const HudDraw hud(device);
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
+    const ReflectionDraw reflection(device);
     const ContactDraw contact(device);
     return original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
 }
@@ -1463,7 +1511,7 @@ bool LiveActive()
 
 bool ScenePostProcessing()
 {
-    return LiveActive() || casStrength > 0.0f;
+    return LiveActive() || indirectLightEnabled || casStrength > 0.0f;
 }
 
 bool LiveWroteOutput()
@@ -1521,8 +1569,8 @@ bool LiveBackBuffer(IDirect3DDevice9* device)
 
 void LiveProbe(IDirect3DDevice9* device)
 {
-    const bool wantsCamera = LiveActive() && !live.cameraSeen;
-    const bool wantsDepth = (LiveActive() || contactEnabled) && !live.packedDepth;
+    const bool wantsCamera = (LiveActive() || indirectLightEnabled) && !live.cameraSeen;
+    const bool wantsDepth = (LiveActive() || contactEnabled || indirectLightEnabled) && !live.packedDepth;
     if (live.evaluated || (!wantsCamera && !wantsDepth) || !LiveBackBuffer(device)) return;
     IDirect3DPixelShader9* pixelShader = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixelShader)) || !pixelShader) return;
@@ -1560,6 +1608,71 @@ void LiveProbe(IDirect3DDevice9* device)
     if (vertex.objectToClip < 0 || vertex.objectToWorld < 0) return;
     live.cameraSeen = SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToClip, &live.camera.objectToClip[0][0], 4)) &&
         SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToWorld, &live.camera.objectToWorld[0][0], 3));
+}
+
+ReflectionDraw::ReflectionDraw(IDirect3DDevice9* device)
+{
+    if (!reflectionFilterEnabled || live.evaluated) return;
+    IDirect3DPixelShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return;
+    UseShaderTable(device);
+    const auto slot = LookupShader(shader).reflectionSceneSampler;
+    if (slot < 0 || !LiveBackBuffer(device)) return;
+
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    const bool mainScene = target == live.backBuffer;
+    IDirect3DSurface9_Release(target);
+    if (!mainScene) return;
+
+    IDirect3DBaseTexture9* texture = nullptr;
+    if (FAILED(IDirect3DDevice9_GetTexture(device, slot, &texture)) || !texture) return;
+    auto* filtered = reflectionScene.Filter(device, original, texture);
+    if (!filtered || FAILED(original.SetTexture(device, slot, reinterpret_cast<IDirect3DBaseTexture9*>(filtered)))) {
+        IDirect3DBaseTexture9_Release(texture);
+        return;
+    }
+    device_ = device;
+    slot_ = slot;
+    scene_ = texture;
+    static bool reported = false;
+    if (!reported) {
+        Log("status stage=reflection-filter-active slot=%lu", static_cast<unsigned long>(slot_));
+        reported = true;
+    }
+}
+
+void ApplyIndirectLight(IDirect3DDevice9* device, IDirect3DSurface9* source)
+{
+    if (!indirectLightEnabled || !live.cameraSeen || !live.packedDepth || !std::isfinite(live.clipDepthScale) ||
+        live.clipDepthScale <= 0.0f) return;
+    D3DSURFACE_DESC depth{};
+    if (FAILED(IDirect3DTexture9_GetLevelDesc(live.packedDepth, 0, &depth)) ||
+        depth.Width != live.width || depth.Height != live.height || depth.Format != D3DFMT_A8R8G8B8) return;
+
+    try {
+        const auto camera = fsr_live::RecoverCamera(live.camera);
+        const auto& w = camera.viewProjection[3];
+        const double forwardSquared = fsr_live::Dot3(w, w);
+        float inverseScale[2]{}, center[2]{};
+        for (unsigned i = 0; i < 2; ++i) {
+            auto axis = camera.viewProjection[i];
+            const double offset = fsr_live::Dot3(axis, w) / forwardSquared;
+            for (unsigned j = 0; j < 3; ++j) axis[j] -= offset * w[j];
+            const double scale = fsr_live::Dot3(axis, axis);
+            if (scale <= 1e-12) return;
+            inverseScale[i] = static_cast<float>(std::sqrt(forwardSquared / scale));
+            center[i] = static_cast<float>(offset) + (live.jitter ? live.jitterNdc[i] : 0.0f);
+        }
+        const float constants[3][4] = {
+            {1.0f / live.width, 1.0f / live.height, live.clipDepthScale, float(camera.zIntercept)},
+            {inverseScale[0], inverseScale[1], center[0], center[1]},
+            {float(camera.zFromW), indirectLightStrength, 120.0f, 2200.0f}
+        };
+        ApplySceneFilter(device, source, live.packedDepth, &constants[0][0]);
+    } catch (const std::runtime_error&) {
+        return;
+    }
 }
 
 bool PrepareContactConstants(const LocalLightTransforms& light)
@@ -1600,9 +1713,9 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
 
     LocalLightTransforms light;
     if (!ReadLocalLightTransforms(device, light)) return;
-    // The wall lamp by the pipes, identified in capture live-8024-1. The tolerance allows float roundoff.
-    if (std::abs(light.world[0] - 3524.0f) > 1.0f || std::abs(light.world[1] + 276.0f) > 1.0f ||
-        std::abs(light.world[2] - 216.0f) > 1.0f) return;
+    for (std::size_t i = 0; i < light.world.size(); ++i) {
+        if (std::abs(light.world[i] - float(contactTarget[i])) > 1.0f) return;
+    }
 
     DWORD blend = 0, src = 0, dst = 0;
     if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||
@@ -1893,9 +2006,10 @@ void LiveSceneEnd(IDirect3DDevice9* device)
 {
     live.sceneCopied = false;
     IDirect3DSurface9* source = live.backBuffer;
+    ApplyIndirectLight(device, source);
     if (LiveActive()) LiveEvaluate(device, source);
     else live.evaluated = true;
-    if (!LiveWroteOutput() && casStrength > 0.0f) ApplyCas(device, source);
+    if (!LiveWroteOutput() && casStrength > 0.0f) ApplySceneFilter(device, source);
     ScaleAfterCopy(device, source);
 }
 
@@ -2069,6 +2183,15 @@ bool PollCaptureRequest()
 void EndContactShadowFrame(bool togglePressed)
 {
     int requested = live_server::contactShadowRequest.exchange(-1, std::memory_order_relaxed);
+    const auto selected = live_server::contactLightRequest.exchange(0, std::memory_order_relaxed);
+    if (selected && live_server::UnpackLightPosition(selected) != contactTarget) {
+        contactTarget = live_server::UnpackLightPosition(selected);
+        live_server::contactLightPosition.store(selected, std::memory_order_relaxed);
+        contactReported = false;
+        contactShadowDraws = 0;
+        live.reset = true;
+        Log("status stage=contact-shadow-target world=%d,%d,%d", contactTarget[0], contactTarget[1], contactTarget[2]);
+    }
     if (togglePressed) requested = contactEnabled ? 0 : 1;
     if (requested >= 0 && bool(requested) != contactEnabled) {
         contactEnabled = requested != 0;
@@ -2079,6 +2202,25 @@ void EndContactShadowFrame(bool togglePressed)
     }
     live_server::contactShadowStatus.store((contactShadowDraws << 1) | unsigned(contactEnabled), std::memory_order_relaxed);
     contactShadowDraws = 0;
+}
+
+void EndLightingFrame()
+{
+    const int indirect = live_server::indirectLightRequest.exchange(-1, std::memory_order_relaxed);
+    const int reflection = live_server::reflectionFilterRequest.exchange(-1, std::memory_order_relaxed);
+    if (indirect >= 0 && bool(indirect) != indirectLightEnabled) {
+        indirectLightEnabled = bool(indirect);
+        live.reset = true;
+        Log("status stage=indirect-light enabled=%d", indirectLightEnabled);
+    }
+    if (reflection >= 0 && bool(reflection) != reflectionFilterEnabled) {
+        reflectionFilterEnabled = bool(reflection);
+        live.reset = true;
+        Log("status stage=reflection-filter enabled=%d", reflectionFilterEnabled);
+    }
+    reflectionScene.NewFrame();
+    live_server::lightingStatus.store(unsigned(indirectLightEnabled) | (unsigned(reflectionFilterEnabled) << 1),
+        std::memory_order_relaxed);
 }
 
 void FrameBoundary(IDirect3DDevice9* device, bool present)
@@ -2114,6 +2256,7 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     }
     anisotropyKeyWasDown = anisotropyKeyDown;
     EndContactShadowFrame(contactKeyDown && !contactKeyWasDown && foreground == GetCurrentProcessId());
+    EndLightingFrame();
     contactKeyWasDown = contactKeyDown;
     const bool keyPressed = keyDown && !keyWasDown;
     const bool replayKeyPressed = replayKeyDown && !replayKeyWasDown;
@@ -2280,6 +2423,15 @@ DWORD WINAPI Initialize(void* self)
         contactEnabled = GetPrivateProfileIntW(L"ContactShadows", L"Enabled", 0, path) != 0;
         live_server::contactShadowStatus.store(unsigned(contactEnabled), std::memory_order_relaxed);
         Log("status stage=contact-shadows enabled=%d toggle=Ctrl+Shift+F7", contactEnabled);
+        GetPrivateProfileStringW(L"Lighting", L"IndirectLight", L"0", sharpness, 32, path);
+        const float indirect = std::wcstof(sharpness, nullptr);
+        indirectLightEnabled = std::isfinite(indirect) && indirect > 0.0f;
+        if (indirectLightEnabled) indirectLightStrength = std::min(indirect, 1.0f);
+        reflectionFilterEnabled = GetPrivateProfileIntW(L"Lighting", L"ReflectionFilter", 0, path) != 0;
+        live_server::lightingStatus.store(unsigned(indirectLightEnabled) | (unsigned(reflectionFilterEnabled) << 1),
+            std::memory_order_relaxed);
+        Log("status stage=lighting-settings indirect=%d strength=%.3f reflection_filter=%d",
+            indirectLightEnabled, indirectLightStrength, reflectionFilterEnabled);
     }
 
     AcquireSRWLockExclusive(&captureLock);
