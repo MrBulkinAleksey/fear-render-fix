@@ -28,6 +28,7 @@
 #include "object_motion.hpp"
 #include "reflection_filter.hpp"
 #include "shader_bytecode.hpp"
+#include "skin_scatter_bytecode.hpp"
 #include "surface_dump.hpp"
 #include "temporal_noise.hpp"
 #include "vertex_jitter.hpp"
@@ -233,7 +234,8 @@ struct GBuffer {
     gbuffer::Shaders shaders;
     bool cleared = false, written = false; // this frame
     bool srgb = false;                     // the ambient pass wrote through sRGB conversion: read the targets back with it
-    bool failed = false, reported = false;
+    unsigned skinnedDraws = 0;             // this frame's skinned models in it (the skin scatter runs only with some)
+    bool failed = false, reported = false, skinnedReported = false;
 };
 GBuffer gbufferTargets;
 
@@ -271,6 +273,9 @@ bool occlusionEnabled = false;
 float occlusionStrength = 1.0f;
 float occlusionRadius = 200.0f;  // game units (FusionFix uses 1.125 m)
 float occlusionThin = 0.5f;      // thin occluder compensation, FusionFix's default
+float skinScatterStrength = 1.0f; // skin_scatter.hlsl: 0 off, 1 the full scatter
+float skinScatterWidth = 1.5f;    // how far red light travels under skin, in game units (100 = 1 m)
+bool skinScatterMask = false;     // debug view: skin in red, the rest dimmed
 float indirectLightStrength = 8.0f;
 bool reflectionFilterEnabled = false;
 reflection_filter::SceneCopy reflectionScene;
@@ -334,6 +339,7 @@ struct SceneFilterResources {
     IDirect3DStateBlock9* state = nullptr;
     IDirect3DPixelShader9* shader = nullptr;
     IDirect3DPixelShader9* indirect[4]{}; // trace, temporal, composite, ambient occlusion trace
+    IDirect3DPixelShader9* skin = nullptr;  // skin_scatter.hlsl, both directions
     bool ready = false;
     bool reported = false;
     bool indirectReported = false;
@@ -348,6 +354,7 @@ void ReleaseCas()
     if (cas.shader) IDirect3DPixelShader9_Release(cas.shader);
     for (auto* shader : cas.indirect)
         if (shader) IDirect3DPixelShader9_Release(shader);
+    if (cas.skin) IDirect3DPixelShader9_Release(cas.skin);
     if (cas.surface) IDirect3DSurface9_Release(cas.surface);
     if (cas.input) IDirect3DTexture9_Release(cas.input);
     cas = {};
@@ -765,6 +772,11 @@ struct IndirectTargets {
     unsigned history = 1;          // 1 or 2: the one holding the last frame's result; the other is written (3 more for AO)
     bool historyValid = false;
     bool failed = false;
+    // Full resolution, the scene's format: the skin scatter's first direction
+    IDirect3DTexture9* scatter = nullptr;
+    IDirect3DSurface9* scatterSurface = nullptr;
+    D3DSURFACE_DESC scatterDesc{};
+    bool scatterFailed = false, scatterReported = false;
 };
 IndirectTargets indirect;
 
@@ -774,6 +786,8 @@ void ReleaseIndirect()
         if (indirect.surfaces[i]) IDirect3DSurface9_Release(indirect.surfaces[i]);
         if (indirect.textures[i]) IDirect3DTexture9_Release(indirect.textures[i]);
     }
+    if (indirect.scatterSurface) IDirect3DSurface9_Release(indirect.scatterSurface);
+    if (indirect.scatter) IDirect3DTexture9_Release(indirect.scatter);
     indirect = {};
 }
 
@@ -865,12 +879,15 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbufferFlag, 1);
 
     const unsigned written = 3 - indirect.history; // 1 or 2
-    const auto pass = [&](unsigned shader, IDirect3DSurface9* output, UINT width, UINT height) {
+    const auto draw = [&](IDirect3DPixelShader9* shader, IDirect3DSurface9* output, UINT width, UINT height) {
         if (FAILED(original.SetRenderTarget(device, 0, output))) return E_FAIL;
         const D3DVIEWPORT9 viewport{0, 0, width, height, 0, 1};
         IDirect3DDevice9_SetViewport(device, &viewport);
-        IDirect3DDevice9_SetPixelShader(device, cas.indirect[shader]);
+        IDirect3DDevice9_SetPixelShader(device, shader);
         return DrawFullscreenQuad(device, width, height);
+    };
+    const auto pass = [&](unsigned shader, IDirect3DSurface9* output, UINT width, UINT height) {
+        return draw(cas.indirect[shader], output, width, height);
     };
     // Each effect: its trace, then the trace blended into its history. The temporal shader serves both.
     const auto effect = [&](unsigned trace, unsigned first) {
@@ -887,6 +904,45 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         original.SetTexture(device, 3, bounce ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[written]) : nullptr);
         original.SetTexture(device, 5, occlusion ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[3 + written]) : nullptr);
         result = pass(2, source, desc.Width, desc.Height);
+    }
+    // Skin scatter, on the finished scene: only with skinned models in the G-buffer this frame
+    if (SUCCEEDED(result) && gbuffer && gbufferTargets.skinnedDraws && (skinScatterStrength > 0 || skinScatterMask) &&
+        !indirect.scatterFailed) {
+        HRESULT scattered = S_OK;
+        if (!indirect.scatter || indirect.scatterDesc.Width != desc.Width || indirect.scatterDesc.Height != desc.Height ||
+            indirect.scatterDesc.Format != desc.Format) {
+            if (indirect.scatterSurface) IDirect3DSurface9_Release(indirect.scatterSurface);
+            if (indirect.scatter) IDirect3DTexture9_Release(indirect.scatter);
+            indirect.scatterSurface = nullptr;
+            indirect.scatter = nullptr;
+            scattered = IDirect3DDevice9_CreateTexture(device, desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, desc.Format,
+                D3DPOOL_DEFAULT, &indirect.scatter, nullptr);
+            if (SUCCEEDED(scattered)) scattered = IDirect3DTexture9_GetSurfaceLevel(indirect.scatter, 0, &indirect.scatterSurface);
+            indirect.scatterDesc = desc;
+        }
+        if (SUCCEEDED(scattered) && !cas.skin) scattered = IDirect3DDevice9_CreatePixelShader(device, SkinScatterPixelShader, &cas.skin);
+        // The scene as the composite left it, into the input copy that s0 still samples
+        if (SUCCEEDED(scattered)) scattered = original.StretchRect(device, source, nullptr, cas.surface, nullptr, D3DTEXF_NONE);
+        if (SUCCEEDED(scattered)) {
+            const float across[4] = {1, 0, skinScatterWidth, skinScatterMask ? 0.0f : skinScatterStrength};
+            IDirect3DDevice9_SetPixelShaderConstantF(device, 14, across, 1);
+            original.SetTexture(device, 0, reinterpret_cast<IDirect3DBaseTexture9*>(cas.input));
+            scattered = draw(cas.skin, indirect.scatterSurface, desc.Width, desc.Height);
+        }
+        if (SUCCEEDED(scattered)) {
+            const float down[4] = {0, 1, skinScatterWidth, skinScatterMask ? -1.0f : skinScatterStrength};
+            IDirect3DDevice9_SetPixelShaderConstantF(device, 14, down, 1);
+            original.SetTexture(device, 0, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.scatter));
+            scattered = draw(cas.skin, source, desc.Width, desc.Height);
+        }
+        if (FAILED(scattered)) {
+            Log("error stage=skin-scatter hresult=0x%08X", unsigned(scattered));
+            indirect.scatterFailed = true;
+        } else if (!indirect.scatterReported) {
+            Log("status stage=skin-scatter-active strength=%.2f width=%.2f skinned_draws=%u", skinScatterStrength,
+                skinScatterWidth, gbufferTargets.skinnedDraws);
+            indirect.scatterReported = true;
+        }
     }
     for (DWORD stage = 0; stage < 8; ++stage) original.SetTexture(device, stage, nullptr);
     original.SetRenderTarget(device, 0, source);
@@ -2531,15 +2587,19 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
         g.width = live.width;
         g.height = live.height;
     }
+    // Characters, the arms and the weapon in hand: skinned vertex shaders, marked for the skin scatter
+    IDirect3DVertexShader9* vertex = nullptr;
+    const bool skinned = SUCCEEDED(IDirect3DDevice9_GetVertexShader(device, &vertex)) && vertex && LookupShader(vertex).skinned;
     // After the targets: making them anew forgets the shader copies too
-    auto* patched = g.shaders.Get(device, shader, metadata);
+    auto* patched = g.shaders.Get(device, shader, metadata, skinned);
     if (!patched) {
-        static std::array<std::uint64_t, 8> logged{};
-        if (std::find(logged.begin(), logged.end(), metadata.hash) == logged.end()) {
+        static std::array<std::uint64_t, 16> logged{};
+        const std::uint64_t key = metadata.hash ^ (skinned ? 1 : 0);
+        if (std::find(logged.begin(), logged.end(), key) == logged.end()) {
             if (auto free = std::find(logged.begin(), logged.end(), 0ull); free != logged.end()) {
-                *free = metadata.hash;
-                Log("status stage=gbuffer-skipped shader=0x%016llX reason=no-tangent-frame-or-diffuse-read",
-                    static_cast<unsigned long long>(metadata.hash));
+                *free = key;
+                Log("status stage=gbuffer-skipped shader=0x%016llX skinned=%d reason=no-tangent-frame-or-diffuse-read",
+                    static_cast<unsigned long long>(metadata.hash), skinned);
             }
         }
         return false;
@@ -2573,6 +2633,13 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
     shader_ = shader;
     g.written = true;
     g.srgb = srgb != 0;
+    if (skinned) {
+        ++g.skinnedDraws;
+        if (!g.skinnedReported) {
+            Log("status stage=gbuffer-skinned shader=0x%016llX", static_cast<unsigned long long>(metadata.hash));
+            g.skinnedReported = true;
+        }
+    }
     if (!g.reported) {
         Log("status stage=gbuffer-active shader=0x%016llX size=%ux%u srgb=%d", static_cast<unsigned long long>(metadata.hash),
             g.width, g.height, g.srgb);
@@ -3309,6 +3376,7 @@ void LiveEndFrame(bool togglePressed)
     else motion.history.Clear();
     motion.cleared = motion.written = false;
     gbufferTargets.cleared = gbufferTargets.written = false;
+    gbufferTargets.skinnedDraws = 0;
     live.evaluated = false;
     live.sceneCopied = false;
     live.previousWroteOutput = live.wroteOutput;
@@ -3425,6 +3493,18 @@ void EndLightingFrame()
     if (const int milli = live_server::occlusionRadiusRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
         occlusionRadius = std::max(milli / 1000.0f, 10.0f);
         Log("status stage=ambient-occlusion radius=%.1f", occlusionRadius);
+    }
+    if (const int milli = live_server::skinScatterRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
+        skinScatterStrength = milli / 1000.0f;
+        Log("status stage=skin-scatter strength=%.2f", skinScatterStrength);
+    }
+    if (const int milli = live_server::skinWidthRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
+        skinScatterWidth = milli / 1000.0f;
+        Log("status stage=skin-scatter width=%.2f", skinScatterWidth);
+    }
+    if (const int mask = live_server::skinMaskRequest.exchange(-1, std::memory_order_relaxed); mask >= 0) {
+        skinScatterMask = mask != 0;
+        Log("status stage=skin-scatter mask=%d", mask);
     }
     if (const int milli = live_server::occlusionThinRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
         occlusionThin = milli / 1000.0f;
@@ -3683,6 +3763,13 @@ DWORD WINAPI Initialize(void* self)
         if (std::isfinite(thin)) occlusionThin = std::clamp(thin, 0.0f, 4.0f);
         Log("status stage=ambient-occlusion enabled=%d strength=%.3f radius=%.1f", occlusionEnabled, occlusionStrength,
             occlusionRadius);
+        GetPrivateProfileStringW(L"Lighting", L"SkinScatter", L"1", sharpness, 32, path);
+        const float skin = std::wcstof(sharpness, nullptr);
+        skinScatterStrength = std::isfinite(skin) ? std::clamp(skin, 0.0f, 1.0f) : 0.0f;
+        GetPrivateProfileStringW(L"Lighting", L"SkinScatterWidth", L"1.5", sharpness, 32, path);
+        const float skinWidth = std::wcstof(sharpness, nullptr);
+        if (std::isfinite(skinWidth)) skinScatterWidth = std::clamp(skinWidth, 0.2f, 8.0f);
+        Log("status stage=skin-scatter strength=%.2f width=%.2f", skinScatterStrength, skinScatterWidth);
         reflectionFilterEnabled = GetPrivateProfileIntW(L"Lighting", L"ReflectionFilter", 1, path) != 0;
         temporalNoiseEnabled = GetPrivateProfileIntW(L"FSR", L"TemporalNoise", 1, path) != 0;
         motion.enabled = GetPrivateProfileIntW(L"FSR", L"ObjectMotion", 1, path) != 0;

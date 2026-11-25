@@ -61,6 +61,9 @@ inline std::atomic<int> indirectStrengthRequest = -1;
 inline std::atomic<int> occlusionStrengthRequest = -1;
 inline std::atomic<int> occlusionRadiusRequest = -1;
 inline std::atomic<int> occlusionThinRequest = -1;
+inline std::atomic<int> skinScatterRequest = -1;  // strength 0-1 in thousandths
+inline std::atomic<int> skinWidthRequest = -1;    // width 0.2-8 game units in thousandths
+inline std::atomic<int> skinMaskRequest = -1;     // 1 shows the skin mask, 0 the scene
 inline std::atomic<unsigned> lightingStatus = 0;
 
 using LightPosition = std::array<int, 3>;
@@ -412,6 +415,23 @@ inline void Serve(SOCKET client)
                 Error(client, "expected a strength in range");
             } else {
                 (occlusion ? occlusionStrengthRequest : indirectStrengthRequest).store(int(value * 1000 + 0.5), std::memory_order_relaxed);
+                SendStatus(client, true);
+            }
+        } else if (command == "skin-mask on" || command == "skin-mask off") {
+            skinMaskRequest.store(command == "skin-mask on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command.starts_with("skin-scatter ")) {
+            // Strength 0-1 and width in game units 0.2-8
+            const std::string text(command.substr(13));
+            char* end = nullptr;
+            const double strength = std::strtod(text.c_str(), &end);
+            char* last = nullptr;
+            const double width = std::strtod(end, &last);
+            if (end == text.c_str() || last == end || *last || !(strength >= 0) || strength > 1 || !(width >= 0.2) || width > 8) {
+                Error(client, "expected strength 0-1 and width 0.2-8 game units");
+            } else {
+                skinScatterRequest.store(int(strength * 1000 + 0.5), std::memory_order_relaxed);
+                skinWidthRequest.store(int(width * 1000 + 0.5), std::memory_order_relaxed);
                 SendStatus(client, true);
             }
         } else if (command == "log render") {

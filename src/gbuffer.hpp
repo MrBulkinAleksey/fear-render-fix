@@ -4,8 +4,9 @@
 // blending, before the lights add up. A copy of its pixel shader also writes, to two more render targets:
 //   oC1 = (world normal * 0.5 + 0.5, 1)   right after Sikkmod turns the normal map's normal into world space with
 //                                          three dp3 against the interpolated tangent frame
-//   oC2 = (diffuse map's colour, 1)        right after the shader reads the diffuse map
-// Alpha 1 marks a written pixel; everything the ambient pass does not draw (sky, effects, translucency) stays 0.
+//   oC2 = (diffuse map's colour, mark)     right after the shader reads the diffuse map; the mark is 1 for the world,
+//                                          SkinnedMark for a skinned model (characters, the arms and weapon in hand)
+// Alpha over 0.5 marks a written pixel; everything the ambient pass does not draw (sky, effects, translucency) stays 0.
 // The indirect light and ambient occlusion read the normals and albedo there; the engine's own lighting is untouched.
 
 #include <d3d9.h>
@@ -15,12 +16,16 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
-#include <unordered_map>
+#include <map>
+#include <utility>
 #include <vector>
 
 #include "shader_bytecode.hpp"
 
 namespace gbuffer {
+
+// The albedo alpha of a skinned model's pixels; 8-bit alpha keeps it exactly (sRGB conversion leaves alpha alone)
+constexpr float SkinnedMark = 0.75f;
 
 constexpr DWORD RegisterType(DWORD token)
 {
@@ -32,7 +37,7 @@ constexpr DWORD Register(DWORD type, DWORD index)
     return 0x80000000 | ((type & 7) << 28) | ((type & 0x18) << 8) | index;
 }
 
-inline std::vector<DWORD> Link(std::span<const DWORD> source, int diffuse)
+inline std::vector<DWORD> Link(std::span<const DWORD> source, int diffuse, float albedoMark)
 {
     constexpr DWORD Version = 0xffff0300, End = 0xffff;
     if (source.size() < 2 || source[0] != Version || diffuse < 0) return {};
@@ -165,12 +170,12 @@ inline std::vector<DWORD> Link(std::span<const DWORD> source, int diffuse)
 
     const DWORD frameDest = source[normalSite + 1] & 0x7ff;
     const DWORD diffuseDest = source[diffuseSite + 1] & 0x7ff;
-    constexpr DWORD Identity = 0xe4 << 16, X = 0x00 << 16, Y = 0x55 << 16;
+    constexpr DWORD Identity = 0xe4 << 16, X = 0x00 << 16, Y = 0x55 << 16, Z = 0xaa << 16;
     const DWORD half = Register(D3DSPR_CONST, constant);
     const DWORD normalOut = Register(D3DSPR_COLOROUT, 1), albedoOut = Register(D3DSPR_COLOROUT, 2);
 
     std::vector<DWORD> out(source.begin(), source.begin() + firstInstruction);
-    float literal[4] = {0.5f, 1.0f, 0.0f, 0.0f};
+    float literal[4] = {0.5f, 1.0f, albedoMark, 0.0f};
     DWORD bits[4];
     std::memcpy(bits, literal, sizeof(bits));
     out.insert(out.end(), {0x05000051, Register(D3DSPR_CONST, constant) | 0x000f0000, bits[0], bits[1], bits[2], bits[3]});
@@ -188,7 +193,7 @@ inline std::vector<DWORD> Link(std::span<const DWORD> source, int diffuse)
         if (offset == diffuseSite) {
             out.insert(out.end(), {
                 0x02000001, albedoOut | (0x7 << 16), Register(D3DSPR_TEMP, diffuseDest) | Identity,  // mov oC2.xyz, diffuse
-                0x02000001, albedoOut | (0x8 << 16), half | Y,                                       // mov oC2.w, 1
+                0x02000001, albedoOut | (0x8 << 16), half | Z,                                       // mov oC2.w, mark
             });
         }
         offset += length;
@@ -207,27 +212,29 @@ public:
         device_ = nullptr;
     }
 
-    IDirect3DPixelShader9* Get(IDirect3DDevice9* device, IDirect3DPixelShader9* source, const shader_bytecode::Metadata& metadata)
+    // A skinned model's draw gets its own copy, which marks its albedo with SkinnedMark
+    IDirect3DPixelShader9* Get(IDirect3DDevice9* device, IDirect3DPixelShader9* source, const shader_bytecode::Metadata& metadata,
+        bool skinned)
     {
         if (device != device_) {
             Reset();
             device_ = device;
         }
-        auto [entry, inserted] = patches_.try_emplace(metadata.hash, nullptr);
+        auto [entry, inserted] = patches_.try_emplace(std::pair{metadata.hash, skinned}, nullptr);
         if (!inserted) return entry->second;
         UINT size = 0;
         if (FAILED(IDirect3DPixelShader9_GetFunction(source, nullptr, &size)) || !size || size > 65536 || size % sizeof(DWORD))
             return nullptr;
         std::vector<DWORD> original(size / sizeof(DWORD));
         if (FAILED(IDirect3DPixelShader9_GetFunction(source, original.data(), &size))) return nullptr;
-        const auto patched = Link(original, metadata.diffuseSampler);
+        const auto patched = Link(original, metadata.diffuseSampler, skinned ? SkinnedMark : 1.0f);
         if (patched.empty() || FAILED(IDirect3DDevice9_CreatePixelShader(device, patched.data(), &entry->second)))
             entry->second = nullptr;
         return entry->second;
     }
 
 private:
-    std::unordered_map<std::uint64_t, IDirect3DPixelShader9*> patches_;
+    std::map<std::pair<std::uint64_t, bool>, IDirect3DPixelShader9*> patches_;
     IDirect3DDevice9* device_ = nullptr;
 };
 
