@@ -1402,6 +1402,7 @@ struct LiveFsr {
     unsigned frames = 0, evaluatedFrames = 0, noDepth = 0, noCamera = 0, noCopy = 0;
     bool sceneCopied = false;      // the game copied the scene; FSR runs at the first HUD draw after it
     unsigned jitteredDraws = 0, unjitteredDraws = 0, afterCopyDraws = 0;
+    bool reportedDecalJitter = false;
     std::array<std::uint64_t, 8> sceneEndShaders{};   // vertex shaders of the draws that ended the scene, logged once
     std::array<std::uint64_t, 8> unjitteredShaders{}; // vertex shaders drawing the scene without the shift, logged once
     std::array<std::uint64_t, 8> afterCopyShaders{};  // vertex shaders of depth-tested draws after FSR's input, logged once
@@ -1514,9 +1515,25 @@ void LiveProbe(IDirect3DDevice9* device)
         SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToWorld, &live.camera.objectToWorld[0][0], 3));
 }
 
+bool IsProjectedMultiplyDecal(IDirect3DDevice9* device)
+{
+    IDirect3DPixelShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader ||
+        LookupShader(shader).hash != shader_bytecode::ProjectedMultiplyDecal) return false;
+
+    const std::pair<D3DRENDERSTATETYPE, DWORD> states[] = {
+        {D3DRS_ZENABLE, D3DZB_TRUE}, {D3DRS_ZWRITEENABLE, FALSE}, {D3DRS_ZFUNC, D3DCMP_LESSEQUAL},
+        {D3DRS_ALPHABLENDENABLE, TRUE}, {D3DRS_SRCBLEND, D3DBLEND_ZERO}, {D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR}};
+    for (const auto& [state, expected] : states) {
+        DWORD value = 0;
+        if (FAILED(IDirect3DDevice9_GetRenderState(device, state, &value)) || value != expected) return false;
+    }
+    return true;
+}
+
 // The sub-pixel shift on one scene draw into a target of the render size, before the scene ends: added to
 // the first two rows of a perspective mObjectToClip (so no full-screen pass) or to a
-// perspective fixed-function projection, and taken back after the draw
+// fixed-function scene projection, and taken back after the draw
 JitterDraw::JitterDraw(IDirect3DDevice9* device)
 {
     if (!live.jitter || !live.width || !LiveActive()) return;
@@ -1526,6 +1543,7 @@ JitterDraw::JitterDraw(IDirect3DDevice9* device)
     }
     IDirect3DSurface9* target = nullptr;
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    const bool mainScene = target == live.backBuffer;
     D3DSURFACE_DESC desc{};
     const HRESULT described = IDirect3DSurface9_GetDesc(target, &desc);
     IDirect3DSurface9_Release(target);
@@ -1565,8 +1583,11 @@ JitterDraw::JitterDraw(IDirect3DDevice9* device)
     D3DMATRIX projection{};
     if (FAILED(IDirect3DDevice9_GetFVF(device, &fvf)) || (fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW ||
         FAILED(IDirect3DDevice9_GetTransform(device, D3DTS_PROJECTION, &projection))) return;
-    // Perspective only: an orthographic projection draws in screen space
-    if (projection.m[3][3] != 0.0f || projection.m[2][3] == 0.0f) {
+    // Projected multiply decals have a non-perspective fixed-function transform but still test against the
+    // scene's depth. Give them the same clip-space offset as the geometry they cover.
+    const bool perspective = projection.m[3][3] == 0.0f && projection.m[2][3] != 0.0f;
+    const bool projectedDecal = !perspective && mainScene && IsProjectedMultiplyDecal(device);
+    if (!perspective && !projectedDecal) {
         Unjittered(device, 0);
         return;
     }
@@ -1579,6 +1600,10 @@ JitterDraw::JitterDraw(IDirect3DDevice9* device)
         device_ = device;
         fixedFunction_ = true;
         ++live.jitteredDraws;
+        if (projectedDecal && !live.reportedDecalJitter) {
+            live.reportedDecalJitter = true;
+            Log("status stage=fsr-decal-jitter pixel_shader=0x%016llX", static_cast<unsigned long long>(shader_bytecode::ProjectedMultiplyDecal));
+        }
     }
 }
 

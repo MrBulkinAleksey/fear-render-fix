@@ -12,6 +12,8 @@ constexpr std::uint64_t SikkmodShadowBlur = 0x5a334d45dbd7f6be;
 // Sikkmod v3 depth-writing vertex shaders from rigid/solid/specular_{bump,alphatest_bump}.fxo.
 constexpr std::uint64_t SikkmodBumpDepth = 0xd727774dec97ffb7;
 constexpr std::uint64_t SikkmodAlphaTestDepth = 0xbdfa437f728c65e8;
+// Pixel shader of the fixed-function, depth-tested multiply decal draw observed in the Steam campaign.
+constexpr std::uint64_t ProjectedMultiplyDecal = 0x7dd956ce328313e8;
 
 struct Metadata {
     std::uint64_t hash = 0;
