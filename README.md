@@ -97,6 +97,10 @@ At the end of the scene, before the HUD, the plugin copies the scene and the pac
 
 The render log shows `fsr-helper-ready`, `fsr-configured` and every 600 frames `fsr-stats` with the frames FSR ran on, the reasons it skipped others and the plugin's CPU time. The helper adds `[Helper]` lines with its GPU time. A failure is logged as `error stage=fsr-...`, and FSR stays off until the game restarts.
 
+### Object motion
+
+FSR gets the motion of moving objects, not only the camera's. Sikkmod's depth pass draws every opaque object with its own `mObjectToClip`; while FSR runs, a copy of its pixel shader also writes to a second render target how far the pixel's surface moved since the previous frame, from that object's previous `mObjectToClip` (found by the draw's vertex and index buffers, range and order). The helper uses it where it was written and the camera's motion elsewhere: sky, transparent effects, an object's first frame. Skinned characters move with their root transform; limbs animated within it get the motion of the root. `object-motion-active` names the first draw; `fsr-stats` counts `object_motion_draws` and those with a previous matrix (`object_motion_matched`). Set `[FSR] ObjectMotion = 0` for camera motion only. The plugin and `FEAR.FsrReplay.exe` must come from the same build.
+
 ### Temporal noise under FSR
 
 Sikkmod v3 seeds its GTAO slices, SSR ray starts and soft-shadow blur with interleaved gradient noise of the pixel. It is the same every frame, so FSR keeps it as a fixed pattern. With FSR on, a copy of each of those shaders adds a per-frame golden-ratio offset to the noise (one operand of its `dp2add`, the constant in `c223`), and FSR averages the noise out over frames. `temporal-noise-active` names the first shader. Frames without FSR keep the original noise. Set `[FSR] TemporalNoise = 0` to turn it off.

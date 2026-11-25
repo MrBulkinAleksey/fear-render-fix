@@ -23,6 +23,7 @@
 #include "fsr_live_launch.hpp"
 #include "indirect_light_bytecode.hpp"
 #include "material_filtering.hpp"
+#include "object_motion.hpp"
 #include "reflection_filter.hpp"
 #include "shader_bytecode.hpp"
 #include "surface_dump.hpp"
@@ -167,6 +168,45 @@ contact_shadows::Shaders contactShaders;
 vertex_jitter::Shaders vertexJitterShaders;
 temporal_noise::Shaders noiseShaders;
 bool temporalNoiseEnabled = true;
+
+// Object motion for FSR, see object_motion.hpp: a render target of the render size bound as the second target during
+// Sikkmod's depth-pass draws only
+struct ObjectMotion {
+    bool enabled = true;           // ini [FSR] ObjectMotion
+    object_motion::Shaders shaders;
+    object_motion::History history;
+    IDirect3DDevice9* device = nullptr;
+    IDirect3DTexture9* texture = nullptr;
+    IDirect3DSurface9* surface = nullptr;
+    UINT width = 0, height = 0;
+    bool bound = false;            // second render target now
+    bool cleared = false;          // this frame
+    bool written = false;          // this frame
+    unsigned draws = 0, matched = 0, skipped = 0; // since the last statistics line
+    std::array<std::uint64_t, 8> unsupported{};   // depth shaders without a motion copy, logged once
+    bool reported = false;
+};
+ObjectMotion motion;
+
+void UnbindMotion(IDirect3DDevice9* device)
+{
+    if (!motion.bound) return;
+    original.SetRenderTarget(device, 1, nullptr);
+    motion.bound = false;
+}
+
+void ReleaseMotion()
+{
+    motion.bound = false;
+    if (motion.surface) IDirect3DSurface9_Release(motion.surface);
+    if (motion.texture) IDirect3DTexture9_Release(motion.texture);
+    motion.surface = nullptr;
+    motion.texture = nullptr;
+    motion.width = motion.height = 0;
+    motion.shaders.Reset();
+    motion.history.Clear();
+    motion.cleared = motion.written = false;
+}
 bool indirectLightEnabled = false;
 float indirectLightStrength = 0.26f;
 bool reflectionFilterEnabled = false;
@@ -387,6 +427,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
     contactShaders.Reset();
     vertexJitterShaders.Reset();
     noiseShaders.Reset();
+    ReleaseMotion();
     reflectionScene.Reset();
     D3DPRESENT_PARAMETERS real{};
     IDirect3D9* d3d = nullptr;
@@ -710,6 +751,7 @@ bool BeginObservation(IDirect3DDevice9* device)
 
 HRESULT WINAPI ObserveRenderTarget(IDirect3DDevice9* device, DWORD slot, IDirect3DSurface9* surface)
 {
+    UnbindMotion(device);
     // After the scene the game's back buffer is the HUD layer
     if (slot == 0 && scale.hudPhase && device == scale.device && surface == scale.standIn) surface = scale.hudSurface;
     const HRESULT result = original.SetRenderTarget(device, slot, surface);
@@ -722,6 +764,7 @@ HRESULT WINAPI ObserveRenderTarget(IDirect3DDevice9* device, DWORD slot, IDirect
 
 HRESULT WINAPI ObserveDepthStencil(IDirect3DDevice9* device, IDirect3DSurface9* surface)
 {
+    UnbindMotion(device);
     const HRESULT result = original.SetDepthStencilSurface(device, surface);
     if (SUCCEEDED(result) && BeginObservation(device)) {
         RecordSurface(EventKind::DepthStencil, surface);
@@ -766,6 +809,7 @@ void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const R
 HRESULT WINAPI ObserveCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const RECT* sourceRect,
     IDirect3DSurface9* destination, const RECT* destinationRect, D3DTEXTUREFILTERTYPE filter)
 {
+    UnbindMotion(device);
     LiveBeforeCopy(device, source, sourceRect, destination);
     const HRESULT result = original.StretchRect(device, source, sourceRect, destination, destinationRect, filter);
     if (SUCCEEDED(result)) reflectionScene.Invalidate(destination);
@@ -1039,6 +1083,27 @@ private:
     contact_shadows::Binding binding_{original};
 };
 
+// The motion copy of a depth-pass draw, see object_motion.hpp. Any other draw takes the motion target away first.
+class MotionDraw {
+public:
+    MotionDraw(IDirect3DDevice9* device, std::uint64_t call);
+    MotionDraw(const MotionDraw&) = delete;
+    MotionDraw& operator=(const MotionDraw&) = delete;
+    ~MotionDraw()
+    {
+        if (!shader_) return;
+        IDirect3DDevice9_SetPixelShader(device_, shader_);
+        IDirect3DDevice9_SetPixelShaderConstantF(device_, object_motion::FirstConstant, saved_[0].data(), object_motion::ConstantCount);
+    }
+
+private:
+    IDirect3DDevice9* device_ = nullptr;
+    IDirect3DPixelShader9* shader_ = nullptr;
+    object_motion::Constants saved_{};
+
+    bool Apply(IDirect3DDevice9* device, std::uint64_t call);
+};
+
 // Sikkmod's GTAO, SSR and shadow-blur noise moved every frame while FSR accumulates frames, see temporal_noise.hpp
 class NoiseDraw {
 public:
@@ -1083,6 +1148,7 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
 {
     LiveBeforeDraw(device);
     ProbeDraw(device);
+    const MotionDraw motionDraw(device, (std::uint64_t(type) << 56) ^ (std::uint64_t(start) << 24) ^ count);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
@@ -1097,6 +1163,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
 {
     LiveBeforeDraw(device);
     ProbeDraw(device);
+    const MotionDraw motionDraw(device, (std::uint64_t(type) << 56) ^ (std::uint64_t(std::uint32_t(base)) << 40) ^ (std::uint64_t(minIndex) << 28) ^ (std::uint64_t(vertices) << 16) ^ (std::uint64_t(start) * 0x10001) ^ (std::uint64_t(count) << 4) ^ 1);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
@@ -1111,6 +1178,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
 {
     LiveBeforeDraw(device);
     ProbeDraw(device);
+    const MotionDraw motionDraw(device, 0);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
@@ -1125,6 +1193,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
 {
     LiveBeforeDraw(device);
     ProbeDraw(device);
+    const MotionDraw motionDraw(device, 0);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
@@ -1813,6 +1882,133 @@ ReflectionDraw::ReflectionDraw(IDirect3DDevice9* device)
     }
 }
 
+MotionDraw::MotionDraw(IDirect3DDevice9* device, std::uint64_t call)
+{
+    if (!Apply(device, call)) UnbindMotion(device);
+}
+
+bool MotionDraw::Apply(IDirect3DDevice9* device, std::uint64_t call)
+{
+    if (!motion.enabled || !LiveActive() || live.evaluated || !LiveBackBuffer(device)) return false;
+    IDirect3DPixelShader9* pixel = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return false;
+    UseShaderTable(device);
+    // LookupShader takes the references; the device keeps both shaders alive through the draw
+    const auto& pixelMetadata = LookupShader(pixel);
+    if (!pixelMetadata.depthEncodeRG || !pixelMetadata.depthEncodeBA) return false;
+    IDirect3DVertexShader9* vertex = nullptr;
+    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertex)) || !vertex) return false;
+    const auto& vertexMetadata = LookupShader(vertex);
+    const int scaleRegister = object_motion::DepthScaleRegister(vertexMetadata.hash);
+    if (scaleRegister < 0 || vertexMetadata.objectToClip < 0) return false;
+
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return false;
+    D3DSURFACE_DESC desc{};
+    const HRESULT described = IDirect3DSurface9_GetDesc(target, &desc);
+    const bool sceneDepth = SUCCEEDED(described) && target != live.backBuffer && desc.Width == live.width &&
+        desc.Height == live.height && desc.Format == D3DFMT_A8R8G8B8 && desc.MultiSampleType == D3DMULTISAMPLE_NONE;
+    DWORD blend = 0, srgb = 0;
+    IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend);
+    IDirect3DDevice9_GetRenderState(device, D3DRS_SRGBWRITEENABLE, &srgb);
+    if (!sceneDepth || blend || srgb) {
+        IDirect3DSurface9_Release(target);
+        return false;
+    }
+
+    if (motion.device != device || motion.width != desc.Width || motion.height != desc.Height) {
+        UnbindMotion(device);
+        ReleaseMotion();
+        motion.device = device;
+        HRESULT result = IDirect3DDevice9_CreateTexture(device, desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+            D3DPOOL_DEFAULT, &motion.texture, nullptr);
+        if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(motion.texture, 0, &motion.surface);
+        if (FAILED(result)) {
+            Log("error stage=object-motion-target hresult=0x%08X", unsigned(result));
+            ReleaseMotion();
+            motion.enabled = false;
+            IDirect3DSurface9_Release(target);
+            return false;
+        }
+        motion.width = desc.Width;
+        motion.height = desc.Height;
+    }
+    if (!motion.cleared) {
+        // Zero is "no object motion": the camera's motion is used where no depth-pass draw writes
+        UnbindMotion(device);
+        D3DVIEWPORT9 viewport{};
+        DWORD scissor = FALSE;
+        IDirect3DDevice9_GetViewport(device, &viewport);
+        IDirect3DDevice9_GetRenderState(device, D3DRS_SCISSORTESTENABLE, &scissor);
+        original.SetRenderTarget(device, 0, motion.surface);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, FALSE);
+        original.Clear(device, 0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, scissor);
+        original.SetRenderTarget(device, 0, target);
+        IDirect3DDevice9_SetViewport(device, &viewport);
+        motion.cleared = true;
+    }
+    IDirect3DSurface9_Release(target);
+
+    auto* patched = motion.shaders.Get(device, pixel, pixelMetadata.hash);
+    if (!patched) {
+        ++motion.skipped;
+        DescribeDraw(device, vertexMetadata.hash, motion.unsupported, "object-motion-skipped");
+        return false;
+    }
+
+    // mObjectToClip before JitterDraw shifts it, as the helper's camera matrices are
+    object_motion::Matrix current{};
+    float scale[4]{};
+    if (FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertexMetadata.objectToClip, &current[0][0], 4)) ||
+        FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, scaleRegister, scale, 1)) || !(scale[0] > 0.0f)) return false;
+    const object_motion::Matrix* previous = nullptr;
+    if (call) {
+        IDirect3DVertexBuffer9* buffer = nullptr;
+        UINT offset = 0, stride = 0;
+        IDirect3DIndexBuffer9* indices = nullptr;
+        IDirect3DDevice9_GetStreamSource(device, 0, &buffer, &offset, &stride);
+        IDirect3DDevice9_GetIndices(device, &indices);
+        std::uint64_t geometry = call * 0x100000001b3ull;
+        for (const std::uint64_t part : {std::uint64_t(reinterpret_cast<std::uintptr_t>(buffer)), std::uint64_t(offset),
+                 std::uint64_t(stride), std::uint64_t(reinterpret_cast<std::uintptr_t>(indices)), vertexMetadata.hash})
+            geometry = (geometry ^ part) * 0x100000001b3ull;
+        if (buffer) IDirect3DVertexBuffer9_Release(buffer);
+        if (indices) IDirect3DIndexBuffer9_Release(indices);
+        const auto key = motion.history.Key(geometry);
+        previous = motion.history.Previous(key);
+        motion.history.Store(key, current);
+    }
+    object_motion::Constants constants{};
+    if (!object_motion::Prepare(current, previous, 1.0f / scale[0], live.width, live.height, constants)) previous = nullptr;
+    if (!previous) constants[0] = constants[1] = constants[2] = {};
+
+    if (FAILED(IDirect3DDevice9_GetPixelShaderConstantF(device, object_motion::FirstConstant, saved_[0].data(),
+            object_motion::ConstantCount)) ||
+        FAILED(IDirect3DDevice9_SetPixelShaderConstantF(device, object_motion::FirstConstant, constants[0].data(),
+            object_motion::ConstantCount))) return false;
+    if (!motion.bound) {
+        if (FAILED(original.SetRenderTarget(device, 1, motion.surface))) {
+            IDirect3DDevice9_SetPixelShaderConstantF(device, object_motion::FirstConstant, saved_[0].data(), object_motion::ConstantCount);
+            return false;
+        }
+        motion.bound = true;
+    }
+    IDirect3DDevice9_SetPixelShader(device, patched);
+    device_ = device;
+    shader_ = pixel;
+    motion.written = true;
+    ++motion.draws;
+    motion.matched += previous != nullptr;
+    if (!motion.reported) {
+        Log("status stage=object-motion-active vertex_shader=0x%016llX pixel_shader=0x%016llX size=%ux%u",
+            static_cast<unsigned long long>(vertexMetadata.hash), static_cast<unsigned long long>(pixelMetadata.hash),
+            motion.width, motion.height);
+        motion.reported = true;
+    }
+    return true;
+}
+
 NoiseDraw::NoiseDraw(IDirect3DDevice9* device)
 {
     if (!temporalNoiseEnabled || !live.jitter || live.evaluated || !LiveActive()) return;
@@ -2310,6 +2506,7 @@ bool HudStarts(IDirect3DDevice9* device)
 void LiveBeforeDraw(IDirect3DDevice9* device)
 {
     if (!live.sceneCopied || live.evaluated || !ScenePostProcessing() || !HudStarts(device)) return;
+    UnbindMotion(device);
     if (LiveActive()) {
         std::uint64_t hash = 0;
         IDirect3DVertexShader9* vertexShader = nullptr;
@@ -2350,8 +2547,11 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
     const std::uint64_t value = live.value + 1;
     IDirect3DSurface9* target = source;
     if (scaled && (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target)) || !target)) return;
+    // The motion target holds this frame's objects only once a depth-pass draw wrote it
+    IDirect3DTexture9* objectMotion = motion.written && motion.texture && motion.width == live.width &&
+        motion.height == live.height ? motion.texture : nullptr;
     live.bridge->Flush();
-    const bool submitted = live.bridge->SubmitFrame(source, live.packedDepth, target, value);
+    const bool submitted = live.bridge->SubmitFrame(source, live.packedDepth, objectMotion, target, value);
     if (scaled) IDirect3DSurface9_Release(target);
     if (!submitted) {
         static unsigned reported = 0;
@@ -2374,6 +2574,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
     shared.sharpness = live.sharpness;
     shared.jitterX = live.jitterPixels[0];
     shared.jitterY = live.jitterPixels[1];
+    shared.objectMotion = objectMotion != nullptr;
     if (!live.helper.Post(fsr_link::Command::Evaluate)) {
         LiveFail("evaluate", live.helper.failure, static_cast<long>(live.helper.error));
         return;
@@ -2410,15 +2611,20 @@ void LiveEndFrame(bool togglePressed)
         }
         if (live.frames >= 600) {
             Log("status stage=fsr-stats frames=%u evaluated=%u no_scene_copy=%u no_depth=%u no_camera=%u game_cpu_ms=%.3f "
-                "game_cpu_max_ms=%.3f jittered_draws=%u unjittered_draws=%u after_copy_depth_draws=%u",
+                "game_cpu_max_ms=%.3f jittered_draws=%u unjittered_draws=%u after_copy_depth_draws=%u "
+                "object_motion_draws=%u object_motion_matched=%u object_motion_skipped=%u",
                 live.frames, live.evaluatedFrames, live.noCopy, live.noDepth, live.noCamera,
                 live.evaluatedFrames ? live.cpuMs / live.evaluatedFrames : 0.0, live.cpuMaxMs, live.jitteredDraws, live.unjitteredDraws,
-                live.afterCopyDraws);
+                live.afterCopyDraws, motion.draws, motion.matched, motion.skipped);
+            motion.draws = motion.matched = motion.skipped = 0;
             live.frames = live.evaluatedFrames = live.noCopy = live.noDepth = live.noCamera = 0;
             live.jitteredDraws = live.unjitteredDraws = live.afterCopyDraws = 0;
             live.cpuMs = live.cpuMaxMs = 0.0;
         }
     }
+    if (LiveActive() && motion.enabled) motion.history.EndFrame();
+    else motion.history.Clear();
+    motion.cleared = motion.written = false;
     live.evaluated = false;
     live.sceneCopied = false;
     live.previousWroteOutput = live.wroteOutput;
@@ -2573,14 +2779,24 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
 HRESULT WINAPI ObservePresent(IDirect3DDevice9* device, const RECT* source, const RECT* destination,
     HWND window, const RGNDATA* dirtyRegion)
 {
+    UnbindMotion(device);
     LiveBeforePresent(device);
     ScalePresent(device);
     FrameBoundary(device, true);
     return original.Present(device, source, destination, window, dirtyRegion);
 }
 
+// Clear writes every bound render target: the motion target must not be one of them
+HRESULT WINAPI ObserveClear(IDirect3DDevice9* device, DWORD count, const D3DRECT* rects, DWORD flags, D3DCOLOR color,
+    float z, DWORD stencil)
+{
+    UnbindMotion(device);
+    return original.Clear(device, count, rects, flags, color, z, stencil);
+}
+
 HRESULT WINAPI ObserveEndScene(IDirect3DDevice9* device)
 {
+    UnbindMotion(device);
     FrameBoundary(device, false);
     return original.EndScene(device);
 }
@@ -2700,6 +2916,8 @@ DWORD WINAPI Initialize(void* self)
         if (indirectLightEnabled) indirectLightStrength = std::min(indirect, 1.0f);
         reflectionFilterEnabled = GetPrivateProfileIntW(L"Lighting", L"ReflectionFilter", 0, path) != 0;
         temporalNoiseEnabled = GetPrivateProfileIntW(L"FSR", L"TemporalNoise", 1, path) != 0;
+        motion.enabled = GetPrivateProfileIntW(L"FSR", L"ObjectMotion", 1, path) != 0;
+        Log("status stage=object-motion enabled=%d", motion.enabled);
         Log("status stage=temporal-noise enabled=%d", temporalNoiseEnabled);
         live_server::lightingStatus.store(unsigned(indirectLightEnabled) | (unsigned(reflectionFilterEnabled) << 1),
             std::memory_order_relaxed);
@@ -2724,6 +2942,8 @@ DWORD WINAPI Initialize(void* self)
     const bool up = InstallHook(table->DrawPrimitiveUP, original.DrawPrimitiveUP, ObserveDrawPrimitiveUP);
     const bool indexedUp = InstallHook(table->DrawIndexedPrimitiveUP, original.DrawIndexedPrimitiveUP, ObserveDrawIndexedPrimitiveUP);
     const bool end = InstallHook(table->EndScene, original.EndScene, ObserveEndScene);
+    const bool clear = InstallHook(table->Clear, original.Clear, ObserveClear);
+    Log("status stage=clear-hook installed=%d", clear);
     const bool present = InstallHook(table->Present, original.Present, ObservePresent);
     Log("status stage=hooks render_target=%d depth=%d texture=%d copy=%d present=%d endscene=%d",
         rt, depth, texture, copy, present, end);

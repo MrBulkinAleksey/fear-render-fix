@@ -93,14 +93,15 @@ private:
         float hasPrevious;
         std::uint32_t width;
         std::uint32_t height;
-        std::uint32_t padding[2];
+        std::uint32_t objectMotion;
+        std::uint32_t padding;
     };
     static_assert(sizeof(PrepareConstants) == 24 * 4);
 
-    // Descriptor heap: the prepare pass reads 0-1 and writes 2-4, the finish pass reads 5-6 and writes 7-9
+    // Descriptor heap: the prepare pass reads 0-2 and writes 3-5, the finish pass reads 6-8 and writes 9-11
     enum Descriptor : unsigned {
-        SharedColorRead, SharedDepthRead, ColorWrite, DepthWrite, MotionWrite,
-        UpscaledRead, NullRead, SharedOutputWrite, NullWrite1, NullWrite2, DescriptorCount
+        SharedColorRead, SharedDepthRead, SharedMotionRead, ColorWrite, DepthWrite, MotionWrite,
+        UpscaledRead, NullRead, NullRead2, SharedOutputWrite, NullWrite1, NullWrite2, DescriptorCount
     };
 
     HANDLE mapping_, request_, response_, game_;
@@ -250,7 +251,7 @@ private:
     void CreatePipelines()
     {
         D3D12_DESCRIPTOR_RANGE ranges[2]{};
-        ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
+        ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0};
         ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 0};
         D3D12_ROOT_PARAMETER parameters[3]{};
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -365,6 +366,7 @@ private:
         constexpr auto rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
         sharedTextures_[fsr_link::Color] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::PackedDepth] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
+        sharedTextures_[fsr_link::ObjectMotion] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::Output] = Texture2D(outputWidth, outputHeight, rgba, true, true, D3D12_RESOURCE_STATE_COMMON);
         constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         color_ = Texture2D(width, height, rgba, true, false, write);
@@ -374,11 +376,13 @@ private:
 
         Read(SharedColorRead, sharedTextures_[fsr_link::Color].Get(), rgba);
         Read(SharedDepthRead, sharedTextures_[fsr_link::PackedDepth].Get(), rgba);
+        Read(SharedMotionRead, sharedTextures_[fsr_link::ObjectMotion].Get(), rgba);
         Write(ColorWrite, color_.Get(), rgba);
         Write(DepthWrite, depth_.Get(), DXGI_FORMAT_R32_FLOAT);
         Write(MotionWrite, motion_.Get(), DXGI_FORMAT_R32G32_FLOAT);
         Read(UpscaledRead, upscaled_.Get(), rgba);
         Read(NullRead, nullptr, rgba);
+        Read(NullRead2, nullptr, rgba);
         Write(SharedOutputWrite, sharedTextures_[fsr_link::Output].Get(), rgba);
         Write(NullWrite1, nullptr, DXGI_FORMAT_R32_FLOAT);
         Write(NullWrite2, nullptr, DXGI_FORMAT_R32G32_FLOAT);
@@ -526,6 +530,7 @@ private:
         prepare.hasPrevious = reset ? 0.0f : 1.0f;
         prepare.width = width_;
         prepare.height = height_;
+        prepare.objectMotion = shared_->objectMotion != 0;
 
         auto* list = BeginList();
         const bool timed = timestamps_ && timestampReadback_;
@@ -533,6 +538,7 @@ private:
 
         ID3D12Resource* sharedColor = sharedTextures_[fsr_link::Color].Get();
         ID3D12Resource* sharedDepth = sharedTextures_[fsr_link::PackedDepth].Get();
+        ID3D12Resource* sharedMotion = sharedTextures_[fsr_link::ObjectMotion].Get();
         ID3D12Resource* sharedOutput = sharedTextures_[fsr_link::Output].Get();
         constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
         constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -540,7 +546,8 @@ private:
         D3D12_RESOURCE_BARRIER barriers[6];
         Transition(barriers[0], sharedColor, common, read);
         Transition(barriers[1], sharedDepth, common, read);
-        list->ResourceBarrier(2, barriers);
+        Transition(barriers[2], sharedMotion, common, read);
+        list->ResourceBarrier(3, barriers);
 
         ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
         list->SetDescriptorHeaps(1, heaps);
@@ -556,7 +563,8 @@ private:
         Transition(barriers[2], motion_.Get(), write, read);
         Transition(barriers[3], sharedColor, read, common);
         Transition(barriers[4], sharedDepth, read, common);
-        list->ResourceBarrier(5, barriers);
+        Transition(barriers[5], sharedMotion, read, common);
+        list->ResourceBarrier(6, barriers);
 
         upscaler_.Dispatch(list, color_.Get(), depth_.Get(), motion_.Get(), upscaled_.Get(),
             {width_, height_, outputWidth_, outputHeight_, static_cast<float>(camera.nearPlane), static_cast<float>(camera.farPlane),

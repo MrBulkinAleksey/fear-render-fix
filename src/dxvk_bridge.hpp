@@ -256,15 +256,17 @@ public:
     // Copies the scene and the packed depth into the shared textures and signals the input fence at value, then queues the
     // copy of the helper's output into target behind the output fence at the same value. Flush first; no D3D9 call may come
     // in between.
+    // objectMotion may be null: the helper then uses the camera's motion everywhere.
     template <typename Surface, typename Texture>
-    bool SubmitFrame(Surface* scene, Texture* packedDepth, Surface* target, uint64_t value)
+    bool SubmitFrame(Surface* scene, Texture* packedDepth, Texture* objectMotion, Surface* target, uint64_t value)
     {
-        GameImage color, depth, destination;
-        if (!GetGameImage(scene, color) || !GetGameImage(packedDepth, depth) || !GetGameImage(target, destination)) {
+        GameImage color, depth, moving, destination;
+        if (!GetGameImage(scene, color) || !GetGameImage(packedDepth, depth) || !GetGameImage(target, destination) ||
+            (objectMotion && !GetGameImage(objectMotion, moving))) {
             return Fail("game-image-lookup");
         }
         if (!Matches(color, width_, height_) || !Matches(depth, width_, height_) ||
-            !Matches(destination, outputWidth_, outputHeight_)) {
+            (objectMotion && !Matches(moving, width_, height_)) || !Matches(destination, outputWidth_, outputHeight_)) {
             result = static_cast<int>(color.info.format) * 1000 + static_cast<int>(depth.info.format);
             return Fail("game-image-format");
         }
@@ -272,7 +274,7 @@ public:
         auto& slot = NextSlot();
         VkCommandBuffer inputs = slot.inputs;
         Begin(inputs);
-        VkImageMemoryBarrier before[4], after[4];
+        VkImageMemoryBarrier before[6], after[6];
         unsigned count = 0;
         const auto shareInput = [&](const GameImage& source, unsigned index) {
             before[count] = ImageBarrier(source.image, source.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -287,6 +289,7 @@ public:
         };
         shareInput(color, fsr_link::Color);
         shareInput(depth, fsr_link::PackedDepth);
+        if (objectMotion) shareInput(moving, fsr_link::ObjectMotion);
         vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
             0, nullptr, count, before);
         const VkImageCopy inputCopy = FullCopy(width_, height_);
@@ -294,6 +297,10 @@ public:
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inputCopy);
         vk_.vkCmdCopyImage(inputs, depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images_[fsr_link::PackedDepth].image,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inputCopy);
+        if (objectMotion) {
+            vk_.vkCmdCopyImage(inputs, moving.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images_[fsr_link::ObjectMotion].image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inputCopy);
+        }
         vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
             0, nullptr, count, after);
         vk_.vkEndCommandBuffer(inputs);

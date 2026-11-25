@@ -10,11 +10,13 @@ cbuffer Constants : register(b0)
     float clipScale;              // packed depth code to clip z
     float hasPrevious;
     uint2 size;                   // render size
-    uint2 padding;
+    uint objectMotion;            // objectMotionBgra holds this frame's moving objects
+    uint padding;
 };
 
 Texture2D<float4> sceneBgra : register(t0);
 Texture2D<float4> packedDepth : register(t1);
+Texture2D<float4> objectMotionBgra : register(t2);
 RWTexture2D<unorm float4> colorOut : register(u0);
 RWTexture2D<float> depthOut : register(u1);
 RWTexture2D<float2> motionOut : register(u2);
@@ -37,7 +39,14 @@ void Prepare(uint3 id : SV_DispatchThreadID)
     depthOut[id.xy] = valid ? z : 1;
 
     float2 motion = 0;
-    if (hasPrevious > 0)
+    // Moving objects: object_motion.hlsl wrote (x high, x low, y high, y low) bytes of 1/32 pixel from -1024 into the
+    // D3D9 target, here read with B in .r. All zero: no object there, the camera's motion follows.
+    const uint4 moved = objectMotion ? (uint4)round(saturate(objectMotionBgra[id.xy]) * 255.0) : 0;
+    if (hasPrevious > 0 && any(moved != 0))
+    {
+        motion = float2((moved.b << 8) | moved.g, (moved.r << 8) | moved.a) / 32.0 - 1024.0;
+    }
+    else if (hasPrevious > 0)
     {
         // D3D9 pixel centres sit on integer coordinates, as in the captured frames
         const float2 ndc = float2(id.x * (2.0 / size.x) - 1, 1 - id.y * (2.0 / size.y));
