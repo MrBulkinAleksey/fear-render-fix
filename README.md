@@ -117,7 +117,7 @@ While FSR runs, the material textures (diffuse, normal, specular, detail and ter
 
 ### Contrast Adaptive Sharpening
 
-`[TextureQuality] CAS = 0.25` sets the strength of FusionFix's FidelityFX CAS pass on gameplay frames where FSR does not produce output. The pass runs before the HUD. Set `CAS = 0` to disable it or `CAS = 1` for full strength. With FSR active, `[FSR] Sharpness` controls FSR's RCAS instead.
+`[TextureQuality] CAS = 0.75` sets the strength of FusionFix's FidelityFX CAS pass on gameplay frames where FSR does not produce output. The pass runs before the HUD. Set `CAS = 0` to disable it or `CAS = 1` for full strength. With FSR active, `[FSR] Sharpness` controls FSR's RCAS instead.
 
 ### Local contact shadows
 
@@ -125,9 +125,9 @@ Supported opaque local lights in the original campaign use contact shadows autom
 
 ### Indirect light and reflections
 
-`[Lighting] IndirectLight = 0.26` adds a screen-space diffuse bounce from the lit LDR scene. It runs before FSR and the HUD and needs Sikkmod's packed depth. Sixteen taps per pixel are traced at half resolution with a depth test along their path, in a pattern that turns every frame; the result is blended into a history reprojected with the camera, or with a moving object's own motion where the depth pass wrote it, and rejected where the depth does not match. The history is upsampled with depth weights and added to the scene. `0` starts with it off.
+`[Lighting] IndirectLight = 3` adds a screen-space diffuse bounce from the lit LDR scene. It runs before FSR and the HUD and needs Sikkmod's packed depth. Sixteen taps per pixel are traced at half resolution with a depth test along their path, in a pattern that turns every frame; the result is blended into a history reprojected with the camera, or with a moving object's own motion where the depth pass wrote it, and rejected where the depth does not match. The history is upsampled with depth weights and added to the scene. `0` starts with it off.
 
-`[Lighting] AmbientOcclusion = 0.6` darkens corners and the seams where surfaces meet, as FusionFix's GTAO does: three slices of four steps per pixel at half resolution, accumulated over frames with the bounce's reprojection, upsampled with depth weights and applied to the whole scene with Jimenez's multiple-bounce fit (the scene's luminance standing in for the albedo). `AmbientOcclusionRadius = 110` is in game units (FusionFix's 1.125 m) and `AmbientOcclusionThin = 0.5` its thin occluder compensation. `0` turns it off. Sikkmod's own GTAO only reaches the ambient and fill light; this one also covers the direct light, where the seams show.
+`[Lighting] AmbientOcclusion = 1` darkens corners and the seams where surfaces meet, as FusionFix's GTAO does: three slices of four steps per pixel at half resolution, accumulated over frames with the bounce's reprojection, upsampled with depth weights and applied to the whole scene with Jimenez's multiple-bounce fit (the scene's luminance standing in for the albedo). `AmbientOcclusionRadius = 200` is in game units (FusionFix uses 1.125 m) and `AmbientOcclusionThin = 0.5` its thin occluder compensation. `0` turns it off. Sikkmod's own GTAO only reaches the ambient and fill light; this one also covers the direct light, where the seams show.
 
 The live bridge takes `ambient-occlusion on|off`, `temporal-noise on|off`, `object-motion on|off`, `indirect-strength <0-8>`, `occlusion-strength <0-1>`, `occlusion-radius <10-400>` and `occlusion-thin <0-4>` for comparisons; `live_status` reports `ambient_occlusion`, `temporal_noise` and `object_motion`.
 

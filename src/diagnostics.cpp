@@ -213,10 +213,10 @@ bool indirectLightEnabled = false;
 unsigned indirectFrame = 0;
 // FusionFix's GTAO over the whole scene: the seams where surfaces meet darken as much as they are closed in
 bool occlusionEnabled = false;
-float occlusionStrength = 0.6f;
-float occlusionRadius = 110.0f;  // game units, FusionFix's 1.125 m
+float occlusionStrength = 1.0f;
+float occlusionRadius = 200.0f;  // game units (FusionFix uses 1.125 m)
 float occlusionThin = 0.5f;      // thin occluder compensation, FusionFix's default
-float indirectLightStrength = 0.26f;
+float indirectLightStrength = 3.0f;
 bool reflectionFilterEnabled = false;
 reflection_filter::SceneCopy reflectionScene;
 
@@ -3129,13 +3129,13 @@ DWORD WINAPI Initialize(void* self)
         GetPrivateProfileStringW(L"FSR", L"Sharpness", L"0", sharpness, 32, path);
         const float value = std::wcstof(sharpness, nullptr);
         live.sharpness = std::isfinite(value) ? std::fmin(std::fmax(value, 0.0f), 1.0f) : 0.0f;
-        live.enabled = GetPrivateProfileIntW(L"FSR", L"Enabled", 0, path) != 0;
+        live.enabled = GetPrivateProfileIntW(L"FSR", L"Enabled", 1, path) != 0;
         scale.wanted = GetPrivateProfileIntW(L"FSR", L"Upscale", 0, path) != 0;
         scale.requestedWidth = GetPrivateProfileIntW(L"FSR", L"OutputWidth", 0, path);
         scale.requestedHeight = GetPrivateProfileIntW(L"FSR", L"OutputHeight", 0, path);
         Log("status stage=fsr-settings enabled=%d sharpness=%.2f upscale=%d output=%ux%u", live.enabled, live.sharpness,
             scale.wanted, scale.requestedWidth, scale.requestedHeight);
-        const auto level = static_cast<int>(GetPrivateProfileIntW(L"TextureQuality", L"Anisotropy", 0, path));
+        const auto level = static_cast<int>(GetPrivateProfileIntW(L"TextureQuality", L"Anisotropy", 8, path));
         if (level >= 2) anisotropy = anisotropyOn = static_cast<DWORD>(std::min(level, 16));
         Log("status stage=material-anisotropy level=%lu toggle=Ctrl+Shift+F11", static_cast<unsigned long>(anisotropy));
         wchar_t bias[32]{};
@@ -3146,11 +3146,11 @@ DWORD WINAPI Initialize(void* self)
         const float upscaler = std::wcstof(bias, nullptr);
         upscalerLodBias = std::isfinite(upscaler) ? std::clamp(upscaler, -2.0f, 0.0f) : -1.0f;
         Log("status stage=texture-lod-bias base=%.2f upscaler=%.2f", textureLodBias, upscalerLodBias);
-        GetPrivateProfileStringW(L"TextureQuality", L"CAS", L"0", sharpness, 32, path);
+        GetPrivateProfileStringW(L"TextureQuality", L"CAS", L"0.75", sharpness, 32, path);
         const float casValue = std::wcstof(sharpness, nullptr);
         casStrength = std::isfinite(casValue) ? std::clamp(casValue, 0.0f, 1.0f) : 0.0f;
         Log("status stage=cas-settings strength=%.3f", casStrength);
-        contactEnabled = GetPrivateProfileIntW(L"ContactShadows", L"Enabled", 0, path) != 0;
+        contactEnabled = GetPrivateProfileIntW(L"ContactShadows", L"Enabled", 1, path) != 0;
         GetPrivateProfileStringW(L"ContactShadows", L"Strength", L"0.9", sharpness, 32, path);
         const float contact = std::wcstof(sharpness, nullptr);
         if (std::isfinite(contact)) contactStrength = std::clamp(contact, 0.0f, 1.0f);
@@ -3160,15 +3160,15 @@ DWORD WINAPI Initialize(void* self)
         Log("status stage=contact-shadow-settings strength=%.2f length=%.1f", contactStrength, contactLength);
         live_server::contactShadowStatus.store(unsigned(contactEnabled), std::memory_order_relaxed);
         Log("status stage=contact-shadows enabled=%d toggle=Ctrl+Shift+F7", contactEnabled);
-        GetPrivateProfileStringW(L"Lighting", L"IndirectLight", L"0", sharpness, 32, path);
+        GetPrivateProfileStringW(L"Lighting", L"IndirectLight", L"3", sharpness, 32, path);
         const float indirect = std::wcstof(sharpness, nullptr);
         indirectLightEnabled = std::isfinite(indirect) && indirect > 0.0f;
         if (indirectLightEnabled) indirectLightStrength = std::min(indirect, 8.0f);
-        GetPrivateProfileStringW(L"Lighting", L"AmbientOcclusion", L"0.6", sharpness, 32, path);
+        GetPrivateProfileStringW(L"Lighting", L"AmbientOcclusion", L"1", sharpness, 32, path);
         const float occlusion = std::wcstof(sharpness, nullptr);
         occlusionEnabled = std::isfinite(occlusion) && occlusion > 0.0f;
         if (occlusionEnabled) occlusionStrength = std::min(occlusion, 1.0f);
-        GetPrivateProfileStringW(L"Lighting", L"AmbientOcclusionRadius", L"110", sharpness, 32, path);
+        GetPrivateProfileStringW(L"Lighting", L"AmbientOcclusionRadius", L"200", sharpness, 32, path);
         const float radius = std::wcstof(sharpness, nullptr);
         if (std::isfinite(radius)) occlusionRadius = std::clamp(radius, 10.0f, 400.0f);
         GetPrivateProfileStringW(L"Lighting", L"AmbientOcclusionThin", L"0.5", sharpness, 32, path);
@@ -3176,7 +3176,7 @@ DWORD WINAPI Initialize(void* self)
         if (std::isfinite(thin)) occlusionThin = std::clamp(thin, 0.0f, 4.0f);
         Log("status stage=ambient-occlusion enabled=%d strength=%.3f radius=%.1f", occlusionEnabled, occlusionStrength,
             occlusionRadius);
-        reflectionFilterEnabled = GetPrivateProfileIntW(L"Lighting", L"ReflectionFilter", 0, path) != 0;
+        reflectionFilterEnabled = GetPrivateProfileIntW(L"Lighting", L"ReflectionFilter", 1, path) != 0;
         temporalNoiseEnabled = GetPrivateProfileIntW(L"FSR", L"TemporalNoise", 1, path) != 0;
         motion.enabled = GetPrivateProfileIntW(L"FSR", L"ObjectMotion", 1, path) != 0;
         Log("status stage=object-motion enabled=%d", motion.enabled);
