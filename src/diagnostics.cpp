@@ -1297,6 +1297,9 @@ private:
     std::array<float, 16> savedConstants_{};
 };
 
+// The share of the grain's relief a material keeps (DetailStrength sets it): none where it has a visible highlight
+float detailRelief = 1.0f;
+
 // How much grain the material of a draw takes, from its diffuse and normal maps (detail_texture::Score): concrete and
 // plaster all of it, paint, metal and tiles little or none. A texture that cannot be read, such as the scope's view
 // the game renders into a target, gets none.
@@ -1330,6 +1333,7 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
     // Unread or unreadable (the scope's view): none; any readable surface keeps the floor
     if (colour < 0.0f && bumps < 0.0f) return 0.0f;
     float strength = std::max({detailSettings.floor, colour, bumps});
+    detailRelief = 1.0f;
     // A shiny material (plastic, paint, metal) keeps only a little: its specular map's gloss or level is high
     if (metadata.specularSampler >= 0) {
         IDirect3DBaseTexture9* texture = nullptr;
@@ -1341,6 +1345,7 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
                         detail_texture::Smoothstep(s.levelLow, s.levelHigh, measured->shine),
                     detail_texture::Smoothstep(s.shineLow, s.shineHigh, measured->shine));
                 strength *= 1.0f - shiny * (1.0f - detailSettings.shiny);
+                detailRelief = 1.0f - detail_texture::Smoothstep(s.reliefLow, s.reliefHigh, measured->shine);
                 if (fresh && detailScoresLogged < 64) {
                     ++detailScoresLogged;
                     Log("status stage=detail-texture-score map=specular gloss=%.4f shine=%.4f shiny=%.2f", measured->gloss,
@@ -2327,7 +2332,7 @@ DetailDraw::DetailDraw(IDirect3DDevice9* device)
         }
         IDirect3DBaseTexture9_Release(diffuse);
     }
-    const auto constants = detail_texture::Constants(detailSettings, strength, width, height, bicubicEnabled,
+    const auto constants = detail_texture::Constants(detailSettings, strength, detailRelief, width, height, bicubicEnabled,
         specularAntialias, specularAntialiasLimit);
     constants_ = patched.constants;
     for (std::size_t i = 0; i < constants_.size(); ++i) {

@@ -130,6 +130,9 @@ struct Settings {
     float shineLow = 0.3f, shineHigh = 0.5f;
     float levelLow = 0.08f, levelHigh = 0.2f;
     float shiny = 0.15f; // the share of the grain a fully shiny material keeps: metal just slightly rough
+    // The grain's relief catches any highlight: it fades out by the specular map's mean light alone, from much lower
+    // than the colour's (FEAR's concrete has 0.07-0.14, a glossy painted cabinet 0.23)
+    float reliefLow = 0.12f, reliefHigh = 0.25f;
 };
 
 // Sikkmod's glass shaders (rigid and skeletal glass*.fxo) read the diffuse map as roughness: no grain on glass
@@ -162,10 +165,10 @@ constexpr DWORD Register(DWORD type, DWORD index)
 
 // The constants of a draw (Patched::constant, four of them): the grain at strength (0-1) of the settings' albedo and
 // bumps; the diffuse map's size for the bicubic filter (a huge size turns it off); specular AA strength and limit
-inline std::array<float, 16> Constants(const Settings& settings, float strength, float width, float height,
+inline std::array<float, 16> Constants(const Settings& settings, float strength, float relief, float width, float height,
     bool bicubic, float antialias, float antialiasLimit)
 {
-    const float albedo = settings.albedo * strength, bumps = settings.bumps * strength;
+    const float albedo = settings.albedo * strength, bumps = settings.bumps * strength * relief;
     // The grain follows the diffuse map's own texels: its tiling is per 512 texels, so a large or stretched texture
     // gets as many grains per texel as a 512 one, and the grain stays finer than the texture's pattern up close
     const float texels = std::max(width, height);
