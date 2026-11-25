@@ -117,6 +117,11 @@ struct Settings {
     float tiling = 8.0f;   // detail repeats per repeat of the material's texture coordinates
     float albedo = 0.15f;  // the grain's share of the diffuse colour
     float bumps = 0.5f;    // the grain's share of the normal
+    // From a texture's scores to the grain's strength, measured on FEAR's own textures (fine contrast mostly
+    // 0.02-0.08, normal lean 0.01-0.15): none below the low end, all of it above the high end, never under the floor
+    float colourLow = 0.015f, colourHigh = 0.06f;
+    float bumpsLow = 0.03f, bumpsHigh = 0.15f;
+    float floor = 0.25f;
 };
 
 struct Patched {
@@ -378,7 +383,7 @@ private:
     bool failed_ = false;
 };
 
-// How much a texture wants the grain, from one of its levels of about 128 texels: for a diffuse map the fine
+// How much a texture wants the grain, from one of its levels of about 256 texels: for a diffuse map the fine
 // contrast of its light (each texel against its four neighbours, relative to the mean), for a normal map how far its
 // normals lean on average. Concrete and plaster score high, paint, metal and tiles low.
 struct Score {
@@ -459,7 +464,7 @@ inline Score Measure(IDirect3DBaseTexture9* base)
     if (FAILED(IDirect3DTexture9_GetLevelDesc(texture, 0, &desc))) return score;
     UINT level = 0;
     const UINT levels = IDirect3DTexture9_GetLevelCount(texture);
-    while (level + 1 < levels && std::max(desc.Width >> level, desc.Height >> level) > 128) ++level;
+    while (level + 1 < levels && std::max(desc.Width >> level, desc.Height >> level) > 256) ++level;
     std::vector<float> rgb;
     UINT width = 0, height = 0;
     if (!ReadLevel(texture, level, rgb, width, height) || width < 8 || height < 8) return score;

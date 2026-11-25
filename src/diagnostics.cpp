@@ -1306,8 +1306,9 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
         const auto* measured = detailScores.Get(texture, fresh);
         float value = -1.0f;
         if (measured && measured->readable) {
-            value = normal ? detail_texture::Smoothstep(0.08f, 0.30f, measured->bumps)
-                           : detail_texture::Smoothstep(0.03f, 0.12f, measured->colour);
+            const auto& s = detailSettings;
+            value = normal ? detail_texture::Smoothstep(s.bumpsLow, s.bumpsHigh, measured->bumps)
+                           : detail_texture::Smoothstep(s.colourLow, s.colourHigh, measured->colour);
         }
         if (fresh && detailScoresLogged < 64) {
             ++detailScoresLogged;
@@ -1322,7 +1323,9 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
         return value;
     };
     const float colour = score(metadata.diffuseSampler, false), bumps = score(metadata.normalSampler, true);
-    return std::max({colour, bumps, 0.0f});
+    // Unread or unreadable (the scope's view): none; any readable surface keeps the floor
+    if (colour < 0.0f && bumps < 0.0f) return 0.0f;
+    return std::max({detailSettings.floor, colour, bumps});
 }
 
 // Sikkmod's GTAO, SSR and shadow-blur noise moved every frame while FSR accumulates frames, see temporal_noise.hpp
@@ -3035,6 +3038,19 @@ void EndLightingFrame()
     toggle(live_server::temporalNoiseRequest, temporalNoiseEnabled, "temporal-noise");
     toggle(live_server::objectMotionRequest, motion.enabled, "object-motion");
     toggle(live_server::detailRequest, detailEnabled, "detail-textures");
+    if (live_server::detailTuneReady.exchange(false, std::memory_order_acquire)) {
+        const auto& t = live_server::detailTune;
+        detailSettings.colourLow = t[0];
+        detailSettings.colourHigh = std::max(t[1], t[0] + 1e-4f);
+        detailSettings.bumpsLow = t[2];
+        detailSettings.bumpsHigh = std::max(t[3], t[2] + 1e-4f);
+        detailSettings.floor = t[4];
+        detailSettings.albedo = t[5];
+        detailSettings.bumps = t[6];
+        detailSettings.tiling = t[7];
+        Log("status stage=detail-textures tune colour=%.4f-%.4f bumps=%.4f-%.4f floor=%.2f albedo=%.2f grain_bumps=%.2f tiling=%.1f",
+            t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
+    }
     if (const int milli = live_server::indirectStrengthRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
         indirectLightStrength = milli / 1000.0f;
         Log("status stage=indirect-light strength=%.3f", indirectLightStrength);

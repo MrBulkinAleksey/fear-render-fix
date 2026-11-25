@@ -47,6 +47,9 @@ inline std::atomic<int> occlusionRequest = -1;
 inline std::atomic<int> temporalNoiseRequest = -1;
 inline std::atomic<int> objectMotionRequest = -1;
 inline std::atomic<int> detailRequest = -1;
+// detail-tune: colour low, high, bumps low, high, floor, albedo, bumps, tiling; read by the render thread once ready
+inline std::array<float, 8> detailTune{};
+inline std::atomic<bool> detailTuneReady = false;
 // Strengths in thousandths, -1 for no request
 inline std::atomic<int> indirectStrengthRequest = -1;
 inline std::atomic<int> occlusionStrengthRequest = -1;
@@ -316,6 +319,30 @@ inline void Serve(SOCKET client)
         } else if (command == "detail-textures on" || command == "detail-textures off") {
             detailRequest.store(command == "detail-textures on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);
+        } else if (command.starts_with("detail-tune ")) {
+            std::array<float, 8> values{};
+            const std::string text(command.substr(12));
+            const char* cursor = text.c_str();
+            bool ok = true;
+            for (auto& value : values) {
+                char* end = nullptr;
+                const double parsed = std::strtod(cursor, &end);
+                if (end == cursor || !(parsed >= 0) || parsed > 64) {
+                    ok = false;
+                    break;
+                }
+                value = float(parsed);
+                cursor = end;
+            }
+            if (!ok || *cursor) {
+                Error(client, "expected 8 numbers: colour low high, bumps low high, floor, albedo, bumps, tiling");
+            } else if (!detailTuneReady.load(std::memory_order_acquire)) {
+                detailTune = values;
+                detailTuneReady.store(true, std::memory_order_release);
+                SendStatus(client, true);
+            } else {
+                Error(client, "a tune is still waiting for the next frame");
+            }
         } else if (command == "object-motion on" || command == "object-motion off") {
             objectMotionRequest.store(command == "object-motion on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);
