@@ -26,6 +26,7 @@
 #include "reflection_filter.hpp"
 #include "shader_bytecode.hpp"
 #include "surface_dump.hpp"
+#include "temporal_noise.hpp"
 #include "vertex_jitter.hpp"
 
 namespace {
@@ -164,6 +165,8 @@ std::array<std::array<float, 3>, 256> contactSources{};
 unsigned contactSourceCount = 0;
 contact_shadows::Shaders contactShaders;
 vertex_jitter::Shaders vertexJitterShaders;
+temporal_noise::Shaders noiseShaders;
+bool temporalNoiseEnabled = true;
 bool indirectLightEnabled = false;
 float indirectLightStrength = 0.26f;
 bool reflectionFilterEnabled = false;
@@ -383,6 +386,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
     ReleaseLiveDepth();
     contactShaders.Reset();
     vertexJitterShaders.Reset();
+    noiseShaders.Reset();
     reflectionScene.Reset();
     D3DPRESENT_PARAMETERS real{};
     IDirect3D9* d3d = nullptr;
@@ -1035,6 +1039,26 @@ private:
     contact_shadows::Binding binding_{original};
 };
 
+// Sikkmod's GTAO, SSR and shadow-blur noise moved every frame while FSR accumulates frames, see temporal_noise.hpp
+class NoiseDraw {
+public:
+    explicit NoiseDraw(IDirect3DDevice9* device);
+    NoiseDraw(const NoiseDraw&) = delete;
+    NoiseDraw& operator=(const NoiseDraw&) = delete;
+    ~NoiseDraw()
+    {
+        if (!shader_) return;
+        IDirect3DDevice9_SetPixelShader(device_, shader_);
+        IDirect3DDevice9_SetPixelShaderConstantF(device_, constant_, saved_, 1);
+    }
+
+private:
+    IDirect3DDevice9* device_ = nullptr;
+    IDirect3DPixelShader9* shader_ = nullptr;
+    DWORD constant_ = 0;
+    float saved_[4]{};
+};
+
 class ReflectionDraw {
 public:
     explicit ReflectionDraw(IDirect3DDevice9* device);
@@ -1064,6 +1088,7 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
     const ReflectionDraw reflection(device);
     const ContactDraw contact(device);
+    const NoiseDraw noise(device);
     return original.DrawPrimitive(device, type, start, count);
 }
 
@@ -1077,6 +1102,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
     const ReflectionDraw reflection(device);
     const ContactDraw contact(device);
+    const NoiseDraw noise(device);
     return original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
 }
 
@@ -1090,6 +1116,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
     const ReflectionDraw reflection(device);
     const ContactDraw contact(device);
+    const NoiseDraw noise(device);
     return original.DrawPrimitiveUP(device, type, count, vertices, stride);
 }
 
@@ -1103,6 +1130,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
     const ReflectionDraw reflection(device);
     const ContactDraw contact(device);
+    const NoiseDraw noise(device);
     return original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
 }
 
@@ -1781,6 +1809,35 @@ ReflectionDraw::ReflectionDraw(IDirect3DDevice9* device)
     static bool reported = false;
     if (!reported) {
         Log("status stage=reflection-filter-active slot=%lu", static_cast<unsigned long>(slot_));
+        reported = true;
+    }
+}
+
+NoiseDraw::NoiseDraw(IDirect3DDevice9* device)
+{
+    if (!temporalNoiseEnabled || !live.jitter || live.evaluated || !LiveActive()) return;
+    IDirect3DPixelShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return;
+    UseShaderTable(device);
+    // LookupShader takes the reference; the device keeps the shader alive through the draw
+    const auto& metadata = LookupShader(shader);
+    if (metadata.depthSampler < 0 || !metadata.hash) return;
+    const auto& patched = noiseShaders.Get(device, shader, metadata.hash);
+    if (!patched.shader) return;
+    const float offset[4] = {temporal_noise::Offset(live.jitterIndex), 0.0f, 0.0f, 0.0f};
+    if (FAILED(IDirect3DDevice9_GetPixelShaderConstantF(device, patched.constant, saved_, 1)) ||
+        FAILED(IDirect3DDevice9_SetPixelShaderConstantF(device, patched.constant, offset, 1))) return;
+    if (FAILED(IDirect3DDevice9_SetPixelShader(device, patched.shader))) {
+        IDirect3DDevice9_SetPixelShaderConstantF(device, patched.constant, saved_, 1);
+        return;
+    }
+    device_ = device;
+    shader_ = shader;
+    constant_ = patched.constant;
+    static bool reported = false;
+    if (!reported) {
+        Log("status stage=temporal-noise-active shader=0x%016llX constant=c%lu", static_cast<unsigned long long>(metadata.hash),
+            static_cast<unsigned long>(patched.constant));
         reported = true;
     }
 }
@@ -2642,6 +2699,8 @@ DWORD WINAPI Initialize(void* self)
         indirectLightEnabled = std::isfinite(indirect) && indirect > 0.0f;
         if (indirectLightEnabled) indirectLightStrength = std::min(indirect, 1.0f);
         reflectionFilterEnabled = GetPrivateProfileIntW(L"Lighting", L"ReflectionFilter", 0, path) != 0;
+        temporalNoiseEnabled = GetPrivateProfileIntW(L"FSR", L"TemporalNoise", 1, path) != 0;
+        Log("status stage=temporal-noise enabled=%d", temporalNoiseEnabled);
         live_server::lightingStatus.store(unsigned(indirectLightEnabled) | (unsigned(reflectionFilterEnabled) << 1),
             std::memory_order_relaxed);
         Log("status stage=lighting-settings indirect=%d strength=%.3f reflection_filter=%d",
