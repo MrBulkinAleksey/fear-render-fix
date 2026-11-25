@@ -1237,7 +1237,7 @@ void LiveProbe(IDirect3DDevice9* device)
 }
 
 // The sub-pixel shift on one scene draw into a target of the render size, before the copy of the finished scene: added to
-// the first two rows of mObjectToClip (shader geometry with an object-to-world transform, so no full-screen pass) or to a
+// the first two rows of a perspective mObjectToClip (so no full-screen pass) or to a
 // perspective fixed-function projection, and taken back after the draw
 JitterDraw::JitterDraw(IDirect3DDevice9* device)
 {
@@ -1253,11 +1253,18 @@ JitterDraw::JitterDraw(IDirect3DDevice9* device)
     if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertexShader))) return;
     if (vertexShader) {
         const auto& vertex = LookupShader(vertexShader);
-        if (vertex.objectToClip < 0 || vertex.objectToWorld < 0) {
+        if (vertex.objectToClip < 0) {
             Unjittered(vertex.hash);
             return;
         }
         if (FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToClip, &saved_[0][0], 4))) return;
+        // Perspective only: w that does not depend on the position is a full-screen or screen-space pass. Sikkmod's
+        // depth pass has mObjectToClip without mObjectToWorld and must move with the rest, or every later pass that
+        // tests against its depth misses by the frame's shift
+        if (saved_[3][0] == 0.0f && saved_[3][1] == 0.0f && saved_[3][2] == 0.0f) {
+            Unjittered(vertex.hash);
+            return;
+        }
         float shifted[4][4];
         std::memcpy(shifted, saved_, sizeof(shifted));
         for (unsigned i = 0; i < 4; ++i) {
