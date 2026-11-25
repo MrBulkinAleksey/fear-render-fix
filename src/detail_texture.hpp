@@ -115,7 +115,7 @@ inline std::vector<std::vector<std::uint32_t>> MakeLevels()
 }
 
 struct Settings {
-    float tiling = 8.0f;   // detail repeats per repeat of the material's texture coordinates
+    float tiling = 8.0f;   // detail repeats per 512 texels of the diffuse map
     float albedo = 0.3f;   // the grain's share of the diffuse colour
     float bumps = 0.75f;   // the grain's share of the normal
     // From a texture's scores to the grain's strength, measured on FEAR's own textures (fine contrast mostly
@@ -166,8 +166,12 @@ inline std::array<float, 16> Constants(const Settings& settings, float strength,
     bool bicubic, float antialias, float antialiasLimit)
 {
     const float albedo = settings.albedo * strength, bumps = settings.bumps * strength;
+    // The grain follows the diffuse map's own texels: its tiling is per 512 texels, so a large or stretched texture
+    // gets as many grains per texel as a 512 one, and the grain stays finer than the texture's pattern up close
+    const float texels = std::max(width, height);
+    const float tiling = settings.tiling * (texels >= 1 ? texels / 512.0f : 1.0f);
     if (!bicubic || width < 1 || height < 1) width = height = 1.0e6f;
-    return {settings.tiling, 2 * albedo, 1 - albedo, 0, bumps, -0.5f * bumps, 0, 0,
+    return {tiling, 2 * albedo, 1 - albedo, 0, bumps, -0.5f * bumps, 0, 0,
         width, height, 1 / width, 1 / height, antialias, antialiasLimit, 0, 0};
 }
 
