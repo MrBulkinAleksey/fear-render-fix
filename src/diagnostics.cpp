@@ -16,6 +16,7 @@
 
 #include "cas_bytecode.hpp"
 #include "contact_shadows.hpp"
+#include "detail_texture.hpp"
 #include "dxvk_bridge.hpp"
 #include "fsr_camera.hpp"
 #include "fsr_client.hpp"
@@ -169,6 +170,9 @@ unsigned contactSourceCount = 0;
 contact_shadows::Shaders contactShaders;
 vertex_jitter::Shaders vertexJitterShaders;
 temporal_noise::Shaders noiseShaders;
+detail_texture::Shaders detailShaders;
+bool detailEnabled = true;
+detail_texture::Settings detailSettings;
 bool temporalNoiseEnabled = true;
 
 // Object motion for FSR, see object_motion.hpp: a render target of the render size bound as the second target during
@@ -438,6 +442,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
     contactShaders.Reset();
     vertexJitterShaders.Reset();
     noiseShaders.Reset();
+    detailShaders.Reset();
     ReleaseMotion();
     reflectionScene.Reset();
     D3DPRESENT_PARAMETERS real{};
@@ -1256,6 +1261,32 @@ private:
     bool Apply(IDirect3DDevice9* device, std::uint64_t call);
 };
 
+// FusionFix's detail textures on the scene's materials, see detail_texture.hpp
+class DetailDraw {
+public:
+    explicit DetailDraw(IDirect3DDevice9* device);
+    DetailDraw(const DetailDraw&) = delete;
+    DetailDraw& operator=(const DetailDraw&) = delete;
+    ~DetailDraw()
+    {
+        if (!shader_) return;
+        IDirect3DDevice9_SetPixelShader(device_, shader_);
+        original.SetTexture(device_, slot_, texture_);
+        if (texture_) IDirect3DBaseTexture9_Release(texture_);
+        for (std::size_t i = 0; i < States.size(); ++i) IDirect3DDevice9_SetSamplerState(device_, slot_, States[i], saved_[i]);
+    }
+
+    static constexpr std::array<D3DSAMPLERSTATETYPE, 8> States = {D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MAGFILTER,
+        D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER, D3DSAMP_MAXANISOTROPY, D3DSAMP_SRGBTEXTURE, D3DSAMP_MIPMAPLODBIAS};
+
+private:
+    IDirect3DDevice9* device_ = nullptr;
+    IDirect3DPixelShader9* shader_ = nullptr;
+    IDirect3DBaseTexture9* texture_ = nullptr;
+    DWORD slot_ = 0;
+    std::array<DWORD, States.size()> saved_{};
+};
+
 // Sikkmod's GTAO, SSR and shadow-blur noise moved every frame while FSR accumulates frames, see temporal_noise.hpp
 class NoiseDraw {
 public:
@@ -1306,6 +1337,7 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device),
         TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
+    const DetailDraw detail(device);
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     return original.DrawPrimitive(device, type, start, count);
@@ -1322,6 +1354,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device),
         TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
+    const DetailDraw detail(device);
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     return original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
@@ -1338,6 +1371,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device),
         TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
+    const DetailDraw detail(device);
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     return original.DrawPrimitiveUP(device, type, count, vertices, stride);
@@ -1354,6 +1388,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device),
         TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
+    const DetailDraw detail(device);
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     return original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
@@ -2188,6 +2223,42 @@ bool MotionDraw::Apply(IDirect3DDevice9* device, std::uint64_t call)
         motion.reported = true;
     }
     return true;
+}
+
+DetailDraw::DetailDraw(IDirect3DDevice9* device)
+{
+    if (!detailEnabled) return;
+    IDirect3DPixelShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return;
+    UseShaderTable(device);
+    // LookupShader takes the reference; the device keeps the shader alive through the draw
+    const auto& metadata = LookupShader(shader);
+    if (metadata.diffuseSampler < 0 || metadata.depthEncodeRG || !metadata.hash || !LiveBackBuffer(device)) return;
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    const bool mainScene = target == live.backBuffer;
+    IDirect3DSurface9_Release(target);
+    if (!mainScene) return;
+    const auto& patched = detailShaders.Get(device, shader, metadata, detailSettings);
+    auto* detail = detailShaders.Texture(device);
+    if (!patched.shader || !detail) return;
+
+    slot_ = patched.sampler;
+    for (std::size_t i = 0; i < States.size(); ++i) IDirect3DDevice9_GetSamplerState(device, slot_, States[i], &saved_[i]);
+    IDirect3DDevice9_GetTexture(device, slot_, &texture_);
+    const DWORD values[States.size()] = {D3DTADDRESS_WRAP, D3DTADDRESS_WRAP, D3DTEXF_LINEAR, D3DTEXF_ANISOTROPIC,
+        D3DTEXF_LINEAR, 4, FALSE, 0};
+    for (std::size_t i = 0; i < States.size(); ++i) IDirect3DDevice9_SetSamplerState(device, slot_, States[i], values[i]);
+    original.SetTexture(device, slot_, reinterpret_cast<IDirect3DBaseTexture9*>(detail));
+    IDirect3DDevice9_SetPixelShader(device, patched.shader);
+    device_ = device;
+    shader_ = shader;
+    static bool reported = false;
+    if (!reported) {
+        Log("status stage=detail-textures-active shader=0x%016llX sampler=s%lu", static_cast<unsigned long long>(metadata.hash),
+            static_cast<unsigned long>(slot_));
+        reported = true;
+    }
 }
 
 NoiseDraw::NoiseDraw(IDirect3DDevice9* device)
@@ -3179,6 +3250,18 @@ DWORD WINAPI Initialize(void* self)
         reflectionFilterEnabled = GetPrivateProfileIntW(L"Lighting", L"ReflectionFilter", 1, path) != 0;
         temporalNoiseEnabled = GetPrivateProfileIntW(L"FSR", L"TemporalNoise", 1, path) != 0;
         motion.enabled = GetPrivateProfileIntW(L"FSR", L"ObjectMotion", 1, path) != 0;
+        detailEnabled = GetPrivateProfileIntW(L"TextureQuality", L"DetailTextures", 1, path) != 0;
+        const auto readFloat = [&](const wchar_t* key, float fallback, float low, float high) {
+            wchar_t text[32]{};
+            GetPrivateProfileStringW(L"TextureQuality", key, L"", text, 32, path);
+            const float value = text[0] ? std::wcstof(text, nullptr) : fallback;
+            return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
+        };
+        detailSettings.tiling = readFloat(L"DetailTiling", 8.0f, 1.0f, 64.0f);
+        detailSettings.albedo = readFloat(L"DetailAlbedo", 0.15f, 0.0f, 1.0f);
+        detailSettings.bumps = readFloat(L"DetailBumps", 0.5f, 0.0f, 2.0f);
+        Log("status stage=detail-textures enabled=%d tiling=%.1f albedo=%.2f bumps=%.2f", detailEnabled, detailSettings.tiling,
+            detailSettings.albedo, detailSettings.bumps);
         Log("status stage=object-motion enabled=%d", motion.enabled);
         Log("status stage=temporal-noise enabled=%d", temporalNoiseEnabled);
         live_server::lightingStatus.store(unsigned(indirectLightEnabled) | (unsigned(reflectionFilterEnabled) << 1),

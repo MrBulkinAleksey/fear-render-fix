@@ -1,0 +1,381 @@
+#pragma once
+
+// FusionFix's detail textures for Sikkmod's materials: a fine grain the diffuse and normal maps lack up close. The
+// detail texture is tiled noise: height in blue around 0.5, its slopes in red and green. Each mip is the average of
+// the one above, so the grain fades to flat grey and leaves distant surfaces alone.
+//
+// A copy of every scene shader that reads sDiffuseMapSampler (and sNormalMapSampler) with a plain texld outside flow
+// control reads the detail texture at the same coordinates times a tiling, right after:
+//   diffuse.rgb *= 1 + (height - 0.5) * 2 * albedo          normal.xy += (slopes - 0.5) * bumps
+// in every lighting pass of the material (ambient, fill and each light), so all of its light gets the same grain.
+// The copy keeps the constant table, so the later passes (contact shadows, temporal noise) still recognise it.
+
+#include <d3d9.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "shader_bytecode.hpp"
+
+namespace detail_texture {
+
+constexpr int Size = 256;
+
+// The levels, largest first, as A8R8G8B8 (FusionFix's MakeDetailLevels): white noise blurred at four sizes, which
+// unlike value noise shows no grid, normalised, as height; its central differences as slopes
+inline std::vector<std::vector<std::uint32_t>> MakeLevels()
+{
+    constexpr int N = Size;
+    std::vector<float> sum(N * N, 0.0f), noise(N * N), blurred(N * N);
+    std::uint32_t state = 0x9E3779B9u;
+    const auto next = [&state]() {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return static_cast<float>(state / 4294967296.0);
+    };
+    const auto normalize = [](std::vector<float>& v) {
+        double mean = 0.0, variance = 0.0;
+        for (const auto x : v) mean += x;
+        mean /= double(v.size());
+        for (const auto x : v) variance += (x - mean) * (x - mean);
+        const double deviation = std::sqrt(variance / double(v.size()));
+        for (auto& x : v) x = static_cast<float>((x - mean) / deviation);
+    };
+    constexpr std::pair<float, float> octaves[] = {{0.7f, 0.2f}, {1.4f, 0.3f}, {2.8f, 0.3f}, {5.6f, 0.2f}};
+    for (const auto [sigma, weight] : octaves) {
+        for (auto& x : noise) x = next();
+        const int r = static_cast<int>(std::ceil(sigma * 3.0f));
+        std::vector<float> kernel(2 * r + 1);
+        float kernelSum = 0.0f;
+        for (int i = -r; i <= r; ++i) kernelSum += kernel[i + r] = std::exp(-0.5f * (i / sigma) * (i / sigma));
+        for (auto& k : kernel) k /= kernelSum;
+        // Gaussian blur, rows then columns, wrapping around so that the texture tiles
+        for (int y = 0; y < N; ++y)
+            for (int x = 0; x < N; ++x) {
+                float acc = 0.0f;
+                for (int i = -r; i <= r; ++i) acc += kernel[i + r] * noise[y * N + (x + i + N) % N];
+                blurred[y * N + x] = acc;
+            }
+        for (int y = 0; y < N; ++y)
+            for (int x = 0; x < N; ++x) {
+                float acc = 0.0f;
+                for (int i = -r; i <= r; ++i) acc += kernel[i + r] * blurred[((y + i + N) % N) * N + x];
+                noise[y * N + x] = acc;
+            }
+        normalize(noise);
+        for (int i = 0; i < N * N; ++i) sum[i] += weight * noise[i];
+    }
+    normalize(sum);
+    std::vector<float> height(N * N);
+    for (int i = 0; i < N * N; ++i) height[i] = std::clamp(0.5f + sum[i] * 0.18f, 0.0f, 1.0f);
+
+    std::vector<std::vector<float>> levels(1, std::vector<float>(N * N * 3));
+    for (int y = 0; y < N; ++y)
+        for (int x = 0; x < N; ++x) {
+            const float dx = height[y * N + (x + 1) % N] - height[y * N + (x + N - 1) % N];
+            const float dy = height[((y + 1) % N) * N + x] - height[((y + N - 1) % N) * N + x];
+            auto* texel = &levels[0][(y * N + x) * 3];
+            texel[0] = std::clamp(0.5f - dx, 0.0f, 1.0f);
+            texel[1] = std::clamp(0.5f - dy, 0.0f, 1.0f);
+            texel[2] = height[y * N + x];
+        }
+    for (int size = N / 2; size >= 1; size /= 2) {
+        const auto& above = levels.back();
+        std::vector<float> level(size * size * 3);
+        for (int y = 0; y < size; ++y)
+            for (int x = 0; x < size; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    const auto at = [&](int ax, int ay) { return above[(ay * size * 2 + ax) * 3 + c]; };
+                    level[(y * size + x) * 3 + c] =
+                        0.25f * (at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1));
+                }
+        levels.push_back(std::move(level));
+    }
+    std::vector<std::vector<std::uint32_t>> out;
+    for (const auto& level : levels) {
+        std::vector<std::uint32_t> texels(level.size() / 3);
+        for (std::size_t i = 0; i < texels.size(); ++i) {
+            const auto byte = [&](int c) {
+                return static_cast<std::uint32_t>(std::lround(std::clamp(level[i * 3 + c], 0.0f, 1.0f) * 255.0f));
+            };
+            texels[i] = 0xFF000000u | (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        }
+        out.push_back(std::move(texels));
+    }
+    return out;
+}
+
+struct Settings {
+    float tiling = 8.0f;   // detail repeats per repeat of the material's texture coordinates
+    float albedo = 0.15f;  // the grain's share of the diffuse colour
+    float bumps = 0.5f;    // the grain's share of the normal
+};
+
+struct Patched {
+    std::vector<DWORD> tokens;
+    DWORD sampler = 0;
+    unsigned diffuseSites = 0, normalSites = 0;
+};
+
+constexpr DWORD RegisterType(DWORD token)
+{
+    return ((token >> 28) & 7) | ((token >> 8) & 0x18);
+}
+
+constexpr DWORD Register(DWORD type, DWORD index)
+{
+    return 0x80000000 | ((type & 7) << 28) | ((type & 0x18) << 8) | index;
+}
+
+inline DWORD Bits(float value)
+{
+    DWORD bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+inline Patched Link(std::span<const DWORD> source, int diffuse, int normal, const Settings& settings)
+{
+    constexpr DWORD Version = 0xffff0300, End = 0xffff;
+    if (source.size() < 2 || source[0] != Version || diffuse < 0) return {};
+    std::array<bool, 32> temps{};
+    std::array<bool, 224> constants{};
+    std::array<bool, 16> samplers{};
+    struct Site { std::size_t offset; bool diffuse; };
+    std::vector<Site> sites;
+    std::size_t firstInstruction = 0, end = 0;
+    int depth = 0;
+    for (std::size_t offset = 1; offset < source.size();) {
+        const DWORD token = source[offset];
+        if (token == End) {
+            end = offset;
+            break;
+        }
+        const auto length = shader_bytecode::TokenLength(source, offset);
+        if (!length) return {};
+        const DWORD opcode = token & 0xffff;
+        if (opcode == 0xfffe) {
+            offset += length;
+            continue;
+        }
+        const bool literal = opcode == D3DSIO_DEF || opcode == D3DSIO_DEFI || opcode == D3DSIO_DEFB;
+        const bool declaration = opcode == D3DSIO_DCL;
+        if (!literal && !declaration && !firstInstruction) firstInstruction = offset;
+        if (opcode == D3DSIO_IF || opcode == D3DSIO_IFC || opcode == D3DSIO_LOOP || opcode == D3DSIO_REP) ++depth;
+        if (opcode == D3DSIO_ENDIF || opcode == D3DSIO_ENDLOOP || opcode == D3DSIO_ENDREP) --depth;
+        for (std::size_t p = declaration ? 2 : 1; p < (literal ? 2 : length); ++p) {
+            const DWORD operand = source[offset + p];
+            if (!(operand & 0x80000000)) continue;
+            const DWORD type = RegisterType(operand), reg = operand & 0x7ff;
+            if (type == D3DSPR_TEMP && reg < temps.size()) temps[reg] = true;
+            if (type == D3DSPR_CONST && reg < constants.size()) constants[reg] = true;
+            if (type == D3DSPR_SAMPLER && reg < samplers.size()) samplers[reg] = true;
+        }
+        // A plain texld (no projection or bias) of the diffuse or normal map outside flow control, into a temporary
+        if (opcode == D3DSIO_TEX && !(token & 0x00ff0000) && length == 4 && depth == 0) {
+            const DWORD destination = source[offset + 1], coordinate = source[offset + 2], sampler = source[offset + 3];
+            const int slot = RegisterType(sampler) == D3DSPR_SAMPLER ? int(sampler & 0x7ff) : -1;
+            const bool isDiffuse = slot == diffuse, isNormal = slot == normal && normal >= 0;
+            const DWORD mask = (destination >> 16) & 0xf;
+            if ((isDiffuse || isNormal) && RegisterType(destination) == D3DSPR_TEMP && !(coordinate & 0x2000) &&
+                ((destination >> 20) & 0xf) == 0 && (mask & (isDiffuse ? 0x7 : 0x3)) == (isDiffuse ? 0x7u : 0x3u))
+                sites.push_back({offset, isDiffuse});
+        }
+        offset += length;
+    }
+    if (!end || end + 1 != source.size() || !firstInstruction || sites.empty() ||
+        std::none_of(sites.begin(), sites.end(), [](const Site& site) { return site.diffuse; })) return {};
+    // Registers clear of the later passes: contact shadows own r30-r31, c200-c223 and s15. Below r30: a temporary the
+    // shader never uses, or one whose value is dead at every site: the next instruction touching it, at the top level,
+    // overwrites all four components without reading it. A shader that already uses r30 or r31 is one contact shadows
+    // leave alone, so a free one of those is the last choice.
+    const auto deadAfter = [&](DWORD candidate, std::size_t site) {
+        // The site's texld reads its coordinates after the inserted scaling, and its result feeds the grain
+        if ((source[site + 1] & 0x7ff) == candidate) return false;
+        int level = 0;
+        for (std::size_t offset = site; offset < end;) {
+            const auto length = shader_bytecode::TokenLength(source, offset);
+            const DWORD opcode = source[offset] & 0xffff;
+            if (opcode == D3DSIO_IF || opcode == D3DSIO_IFC || opcode == D3DSIO_LOOP || opcode == D3DSIO_REP) ++level;
+            if (opcode == D3DSIO_ENDIF || opcode == D3DSIO_ENDLOOP || opcode == D3DSIO_ENDREP) --level;
+            bool reads = false, writes = false, full = false;
+            if (opcode != 0xfffe && opcode != D3DSIO_DCL && opcode != D3DSIO_DEF && opcode != D3DSIO_DEFI && opcode != D3DSIO_DEFB) {
+                for (std::size_t p = 1; p < length; ++p) {
+                    const DWORD operand = source[offset + p];
+                    if (!(operand & 0x80000000) || RegisterType(operand) != D3DSPR_TEMP || (operand & 0x7ff) != candidate) continue;
+                    // The first parameter of an instruction with a result is its destination
+                    const bool destination = p == 1 && opcode != D3DSIO_IF && opcode != D3DSIO_IFC && opcode != D3DSIO_BREAKC &&
+                        opcode != D3DSIO_BREAKP && opcode != D3DSIO_TEXKILL && opcode != D3DSIO_REP && opcode != D3DSIO_LOOP;
+                    if (destination) {
+                        writes = true;
+                        full = ((operand >> 16) & 0xf) == 0xf;
+                    } else {
+                        reads = true;
+                    }
+                }
+            }
+            if (reads) return false;
+            if (writes) return full && level == 0;
+            offset += length;
+        }
+        return true; // never touched again
+    };
+    DWORD temp = 0;
+    while (temp < 30 && temps[temp]) ++temp;
+    if (temp >= 30) {
+        for (temp = 0; temp < 30; ++temp)
+            if (std::all_of(sites.begin(), sites.end(), [&](const Site& site) { return deadAfter(temp, site.offset); })) break;
+    }
+    if (temp >= 30) {
+        temp = 30;
+        while (temp < temps.size() && temps[temp]) ++temp;
+        if (temp >= temps.size()) return {};
+    }
+    DWORD constant = 199;
+    while (constant > 0 && (constants[constant] || constants[constant - 1])) --constant;
+    if (constant < 2) return {};
+    DWORD sampler = 14;
+    while (sampler > 0 && samplers[sampler]) --sampler;
+    if (samplers[sampler]) return {};
+
+    // c[constant - 1]: tiling, 2 * albedo, 1 - albedo; c[constant]: bumps, -bumps / 2
+    const DWORD tiles = constant - 1, bumps = constant;
+    Patched result;
+    result.sampler = sampler;
+    auto& out = result.tokens;
+    out.assign(source.begin(), source.begin() + firstInstruction);
+    const DWORD literals[] = {
+        0x05000051, Register(D3DSPR_CONST, tiles) | 0x000f0000, Bits(settings.tiling), Bits(2 * settings.albedo),
+        Bits(1 - settings.albedo), 0,
+        0x05000051, Register(D3DSPR_CONST, bumps) | 0x000f0000, Bits(settings.bumps), Bits(-0.5f * settings.bumps), 0, 0,
+        0x0200001f, 0x90000000, Register(D3DSPR_SAMPLER, sampler) | 0x000f0000,
+    };
+    out.insert(out.end(), std::begin(literals), std::end(literals));
+
+    constexpr DWORD Identity = 0xe4 << 16, X = 0x00 << 16, Y = 0x55 << 16, Z = 0xaa << 16;
+    const DWORD t = Register(D3DSPR_TEMP, temp);
+    std::size_t next = 0;
+    for (std::size_t offset = firstInstruction; offset < end;) {
+        const auto length = shader_bytecode::TokenLength(source, offset);
+        const bool site = next < sites.size() && sites[next].offset == offset;
+        if (site) {
+            // The detail coordinates first: the texld may overwrite its own coordinate register
+            const DWORD scale[] = {0x03000005, t | (0x3 << 16), source[offset + 2], Register(D3DSPR_CONST, tiles) | X};
+            out.insert(out.end(), std::begin(scale), std::end(scale));
+        }
+        out.insert(out.end(), source.begin() + offset, source.begin() + offset + length);
+        if (site) {
+            const DWORD target = source[offset + 1] & 0x7ff;
+            const DWORD fetch[] = {0x03000042, t | (0xf << 16), t | Identity, Register(D3DSPR_SAMPLER, sampler) | Identity};
+            out.insert(out.end(), std::begin(fetch), std::end(fetch));
+            if (sites[next].diffuse) {
+                const DWORD grain[] = {
+                    0x04000004, t | (0x1 << 16), t | Z, Register(D3DSPR_CONST, tiles) | Y, Register(D3DSPR_CONST, tiles) | Z,
+                    0x03000005, Register(D3DSPR_TEMP, target) | (0x7 << 16), Register(D3DSPR_TEMP, target) | Identity, t | X,
+                };
+                out.insert(out.end(), std::begin(grain), std::end(grain));
+                ++result.diffuseSites;
+            } else {
+                const DWORD slope[] = {
+                    0x04000004, t | (0x3 << 16), t | Identity, Register(D3DSPR_CONST, bumps) | X, Register(D3DSPR_CONST, bumps) | Y,
+                    0x03000002, Register(D3DSPR_TEMP, target) | (0x3 << 16), Register(D3DSPR_TEMP, target) | Identity, t | Identity,
+                };
+                out.insert(out.end(), std::begin(slope), std::end(slope));
+                ++result.normalSites;
+            }
+            ++next;
+        }
+        offset += length;
+    }
+    out.push_back(End);
+    return result;
+}
+
+class Shaders {
+public:
+    struct Entry {
+        IDirect3DPixelShader9* shader = nullptr;
+        DWORD sampler = 0;
+    };
+
+    void Reset()
+    {
+        for (const auto& [hash, entry] : patches_)
+            if (entry.shader) IDirect3DPixelShader9_Release(entry.shader);
+        patches_.clear();
+        if (texture_) IDirect3DTexture9_Release(texture_);
+        texture_ = nullptr;
+        device_ = nullptr;
+    }
+
+    const Entry& Get(IDirect3DDevice9* device, IDirect3DPixelShader9* source, const shader_bytecode::Metadata& metadata,
+        const Settings& settings)
+    {
+        if (device != device_) {
+            Reset();
+            device_ = device;
+        }
+        auto [entry, inserted] = patches_.try_emplace(metadata.hash);
+        if (!inserted) return entry->second;
+        UINT size = 0;
+        if (FAILED(IDirect3DPixelShader9_GetFunction(source, nullptr, &size)) || !size || size > 65536 || size % sizeof(DWORD))
+            return entry->second;
+        std::vector<DWORD> original(size / sizeof(DWORD));
+        if (FAILED(IDirect3DPixelShader9_GetFunction(source, original.data(), &size))) return entry->second;
+        const auto patched = Link(original, metadata.diffuseSampler, metadata.normalSampler, settings);
+        if (patched.tokens.empty() ||
+            FAILED(IDirect3DDevice9_CreatePixelShader(device, patched.tokens.data(), &entry->second.shader))) {
+            entry->second = {};
+            return entry->second;
+        }
+        entry->second.sampler = patched.sampler;
+        return entry->second;
+    }
+
+    // Made once per device, in the managed pool so a device reset keeps it
+    IDirect3DTexture9* Texture(IDirect3DDevice9* device)
+    {
+        if (device != device_) {
+            Reset();
+            device_ = device;
+        }
+        if (texture_ || failed_) return texture_;
+        const auto levels = MakeLevels();
+        if (FAILED(IDirect3DDevice9_CreateTexture(device, Size, Size, UINT(levels.size()), 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED,
+                &texture_, nullptr))) {
+            texture_ = nullptr;
+            failed_ = true;
+            return nullptr;
+        }
+        for (UINT level = 0; level < levels.size(); ++level) {
+            const int size = Size >> level;
+            D3DLOCKED_RECT locked{};
+            if (FAILED(IDirect3DTexture9_LockRect(texture_, level, &locked, nullptr, 0))) {
+                IDirect3DTexture9_Release(texture_);
+                texture_ = nullptr;
+                failed_ = true;
+                return nullptr;
+            }
+            for (int y = 0; y < size; ++y)
+                std::memcpy(static_cast<std::uint8_t*>(locked.pBits) + y * locked.Pitch, &levels[level][y * size], size * 4);
+            IDirect3DTexture9_UnlockRect(texture_, level);
+        }
+        return texture_;
+    }
+
+private:
+    std::unordered_map<std::uint64_t, Entry> patches_;
+    IDirect3DDevice9* device_ = nullptr;
+    IDirect3DTexture9* texture_ = nullptr;
+    bool failed_ = false;
+};
+
+} // namespace detail_texture

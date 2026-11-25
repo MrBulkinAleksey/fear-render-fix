@@ -115,6 +115,10 @@ Regular captures include `material-sampler` records with the game's original min
 
 While FSR runs, the material textures (diffuse, normal, specular, detail and terrain layers, emissive and mask maps named in the pixel shader's constant table) get a negative mip bias: `log2(render width / output width)`, which gives them the mips of the output size, plus `[TextureQuality] UpscalerLodBias = -1`, the extra detail FSR resolves over its jittered frames. `[TextureQuality] LodBias` (0 to -2) is added always, with or without FSR. A bias the game set itself is kept and added to. As in FusionFix's texture LOD bias.
 
+### Detail textures
+
+As FusionFix's detail textures: up close, the scene's materials get a fine grain their diffuse and normal maps lack. The detail texture is tiled noise made at startup (height and slopes, its mips fading to flat grey, so distant surfaces stay as they were). A copy of every scene shader that reads `sDiffuseMapSampler` (and `sNormalMapSampler`) reads it at the same coordinates times `[TextureQuality] DetailTiling = 8`, right after those maps, in every lighting pass of the material, and multiplies the colour by `1 + (height - 0.5) * 2 * DetailAlbedo` (0.15) and adds the slopes times `DetailBumps` (0.5) to the normal. `DetailTextures = 0` turns it off. `detail-textures-active` names the first shader.
+
 ### Contrast Adaptive Sharpening
 
 `[TextureQuality] CAS = 0.75` sets the strength of FusionFix's FidelityFX CAS pass on gameplay frames where FSR does not produce output. The pass runs before the HUD. Set `CAS = 0` to disable it or `CAS = 1` for full strength. With FSR active, `[FSR] Sharpness` controls FSR's RCAS instead.

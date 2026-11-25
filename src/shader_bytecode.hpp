@@ -26,6 +26,8 @@ struct Metadata {
     int reflectionSceneSampler = -1;
     std::uint16_t materialSamplers = 0;
     std::uint16_t textureSamplers = 0; // every material texture, the mip bias's slots
+    int diffuseSampler = -1;
+    int normalSampler = -1;
 
     bool depthEncodeRG = false;
     bool depthEncodeBA = false;
@@ -66,6 +68,8 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
         const auto registerCount = ReadValue<std::uint16_t>(entry + 8);
         if (registerSet == 3 && slot < 16 && registerCount == 1) {
             if (!std::strcmp(name, "sDepthMapSampler")) result.depthSampler = slot;
+            if (!std::strcmp(name, "sDiffuseMapSampler")) result.diffuseSampler = slot;
+            if (!std::strcmp(name, "sNormalMapSampler")) result.normalSampler = slot;
             if (!std::strcmp(name, "sLastFrameMapSampler")) lastFrameSampler = slot;
             if (!std::strcmp(name, "sEnvironmentMapMaskSampler")) environmentMask = true;
             if (!std::strcmp(name, "sDepth_EncodeMapRGSampler")) result.depthEncodeRG = true;
