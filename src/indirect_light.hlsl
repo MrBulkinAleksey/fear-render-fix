@@ -20,7 +20,7 @@ float4 Reproject[4] : register(c4); // previous clip position from this frame's 
 float4 Movement : register(c8);    // object motion present, unused, unused, blend of a new frame
 float4 Occlusion : register(c9);   // ambient occlusion: radius in game units, strength, thin occluders, unused
 float4 WorldToView[3] : register(c10); // rows: the view's right, up and forward axes in world space
-float4 GBuffer : register(c13);    // 1 when the G-buffer holds this frame
+float4 GBuffer : register(c13);    // x 1 when the G-buffer holds this frame, y 1 when its albedo reads back linear
 
 float ViewZ(float2 uv)
 {
@@ -281,8 +281,9 @@ float4 IndirectLight(float2 uv : TEXCOORD0) : COLOR0
 
     float fade = saturate((Settings.w - z) / (0.25 * Settings.w));
     // Light a surface receives comes back by its albedo: in linear terms the diffuse map's colour squared; without the
-    // G-buffer, an estimate from the lit colour as before
-    float3 receiver = known ? material.rgb * material.rgb : sqrt(max(base.rgb, 0.025));
+    // G-buffer, an estimate from the lit colour as before. Read through sRGB conversion it is linear already.
+    float3 linearAlbedo = GBuffer.y > 0 ? material.rgb : material.rgb * material.rgb;
+    float3 receiver = known ? linearAlbedo : sqrt(max(base.rgb, 0.025));
     float3 color = sqrt(saturate(base.rgb * base.rgb * darken + min(bounce, 0.25) * receiver * Settings.y * fade));
     return float4(color, base.a);
 }

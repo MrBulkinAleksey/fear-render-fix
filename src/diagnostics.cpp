@@ -860,7 +860,8 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         original.SetTexture(device, stage, textures[stage]);
     }
     IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 14);
-    const float gbufferFlag[4] = {gbuffer ? 1.0f : 0.0f, 0, 0, 0};
+    // y: the albedo comes back linear (written through sRGB conversion and read with it), x alone: as the shader had it
+    const float gbufferFlag[4] = {gbuffer ? 1.0f : 0.0f, gbuffer && gbufferTargets.srgb ? 1.0f : 0.0f, 0, 0};
     IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbufferFlag, 1);
 
     const unsigned written = 3 - indirect.history; // 1 or 2
