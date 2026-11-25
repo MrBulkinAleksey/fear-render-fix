@@ -88,3 +88,13 @@ With `Upscale = 1` the swap chain gets the screen's size (or `OutputWidth` × `O
 At the end of the scene, before the HUD, the plugin copies the scene and the packed depth into textures it shares with `FEAR.FsrReplay.exe --serve` on DXVK's own Vulkan queue. The helper decodes depth and camera motion on the GPU, runs FSR and hands the result back through a shared fence. The game copies it into the back buffer. The CPU of neither process waits for the GPU.
 
 The render log shows `fsr-helper-ready`, `fsr-configured` and every 600 frames `fsr-stats` with the frames FSR ran on, the reasons it skipped others and the plugin's CPU time. The helper adds `[Helper]` lines with its GPU time. A failure is logged as `error stage=fsr-...`, and FSR stays off until the game restarts.
+
+### Material anisotropy
+
+`[TextureQuality] Anisotropy = 8` enhances minification on the normal and specular samplers identified by the active pixel shader's constant table. The device's maximum caps the requested level. Set `Anisotropy = 0` to start with the game's settings. `Ctrl+Shift+F11` toggles the override for an in-game comparison, using 8x when no level is configured. This works with FSR on or off.
+
+Regular captures include `material-sampler` records with the game's original minification filter, mip filter and anisotropy level. `local-light` records identify the main scene's point or projector shader pairs, project the lights to capture pixels, and report whether Sikkmod's shadow blur had already exposed the packed depth.
+
+### Contrast Adaptive Sharpening
+
+`[TextureQuality] CAS = 0.25` sets the strength of FusionFix's FidelityFX CAS pass on gameplay frames where FSR does not produce output. The pass runs before the HUD. Set `CAS = 0` to disable it or `CAS = 1` for full strength. With FSR active, `[FSR] Sharpness` controls FSR's RCAS instead.

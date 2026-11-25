@@ -14,10 +14,12 @@
 #include <cwchar>
 #include <new>
 
+#include "cas_bytecode.hpp"
 #include "dxvk_bridge.hpp"
 #include "fsr_client.hpp"
 #include "fsr_live_input.hpp"
 #include "fsr_live_launch.hpp"
+#include "material_filtering.hpp"
 #include "shader_bytecode.hpp"
 #include "surface_dump.hpp"
 
@@ -69,6 +71,26 @@ struct DepthEncoder {
     float inverseScale = 0.0f;
 };
 
+struct MaterialSample {
+    std::uint64_t shader;
+    unsigned slot;
+    material_filtering::Sampler sampler;
+};
+
+struct LightSample {
+    std::uint64_t pixelShader;
+    std::uint64_t vertexShader;
+    float position[3];
+    float radius;
+    float screen[2];
+    float clipW;
+    bool depthReady;
+    bool afterSceneCopy;
+    DWORD srcBlend;
+    DWORD dstBlend;
+    DWORD stencil;
+};
+
 struct ReplayCapture {
     bool requested = false;
     unsigned frames = 0;
@@ -103,8 +125,16 @@ bool presentObserved = false;
 bool keyWasDown = false;
 bool replayKeyWasDown = false;
 bool fsrKeyWasDown = false;
+bool anisotropyKeyWasDown = false;
 bool requestSeen = false;
 ReplayCapture replayCapture;
+std::array<MaterialSample, 32> materialSamples;
+std::array<LightSample, 32> lightSamples;
+unsigned materialSampleCount = 0;
+unsigned lightSampleCount = 0;
+DWORD anisotropy = 0;
+DWORD anisotropyOn = 8;
+DWORD capturedAnisotropy = 0;
 
 using live_server::SiblingPath;
 
@@ -156,6 +186,29 @@ struct RenderScale {
 
 RenderScale scale;
 IDirect3D9Vtbl originalD3d;
+
+struct CasResources {
+    IDirect3DDevice9* device = nullptr;
+    D3DSURFACE_DESC desc{};
+    IDirect3DTexture9* input = nullptr;
+    IDirect3DSurface9* surface = nullptr;
+    IDirect3DStateBlock9* state = nullptr;
+    IDirect3DPixelShader9* shader = nullptr;
+    bool ready = false;
+    bool reported = false;
+};
+
+CasResources cas;
+float casStrength = 0.0f;
+
+void ReleaseCas()
+{
+    if (cas.state) IDirect3DStateBlock9_Release(cas.state);
+    if (cas.shader) IDirect3DPixelShader9_Release(cas.shader);
+    if (cas.surface) IDirect3DSurface9_Release(cas.surface);
+    if (cas.input) IDirect3DTexture9_Release(cas.input);
+    cas = {};
+}
 
 bool LiveWroteOutput();
 
@@ -288,6 +341,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
 {
     // Reset fails while a default pool resource or a state block of the device lives
     if (device == scale.device) EndScale();
+    if (device == cas.device) ReleaseCas();
     D3DPRESENT_PARAMETERS real{};
     IDirect3D9* d3d = nullptr;
     D3DDEVICE_CREATION_PARAMETERS creation{};
@@ -401,6 +455,17 @@ private:
     void Set(D3DRENDERSTATETYPE state, DWORD value) { IDirect3DDevice9_SetRenderState(device_, state, value); }
 };
 
+HRESULT DrawFullscreenQuad(IDirect3DDevice9* device, UINT width, UINT height)
+{
+    struct Vertex {
+        float x, y, z, rhw, u, v;
+    };
+    const float right = float(width) - 0.5f, bottom = float(height) - 0.5f;
+    const Vertex quad[4] = {
+        {-0.5f, -0.5f, 0, 1, 0, 0}, {right, -0.5f, 0, 1, 1, 0}, {-0.5f, bottom, 0, 1, 0, 1}, {right, bottom, 0, 1, 1, 1}};
+    return original.DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vertex));
+}
+
 // The HUD layer, premultiplied, over FSR's output in the real back buffer
 bool DrawHud(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer)
 {
@@ -438,13 +503,7 @@ bool DrawHud(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer)
         {D3DRS_SRGBWRITEENABLE, FALSE}, {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_CLIPPLANEENABLE, 0}};
     for (const auto& [state, value] : states) IDirect3DDevice9_SetRenderState(device, state, value);
 
-    struct Vertex {
-        float x, y, z, rhw, u, v;
-    };
-    const float right = float(scale.outputWidth) - 0.5f, bottom = float(scale.outputHeight) - 0.5f;
-    const Vertex quad[4] = {
-        {-0.5f, -0.5f, 0, 1, 0, 0}, {right, -0.5f, 0, 1, 1, 0}, {-0.5f, bottom, 0, 1, 0, 1}, {right, bottom, 0, 1, 1, 1}};
-    const HRESULT drawn = original.DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vertex));
+    const HRESULT drawn = DrawFullscreenQuad(device, scale.outputWidth, scale.outputHeight);
 
     IDirect3DStateBlock9_Apply(scale.state);
     original.SetRenderTarget(device, 0, scale.standIn);
@@ -452,6 +511,83 @@ bool DrawHud(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer)
     if (depth) IDirect3DSurface9_Release(depth);
     IDirect3DDevice9_SetViewport(device, &viewport);
     return SUCCEEDED(drawn);
+}
+
+bool PrepareCas(IDirect3DDevice9* device, const D3DSURFACE_DESC& desc)
+{
+    if (cas.device == device && cas.desc.Width == desc.Width && cas.desc.Height == desc.Height && cas.desc.Format == desc.Format)
+        return cas.ready;
+
+    ReleaseCas();
+    HRESULT result = IDirect3DDevice9_CreatePixelShader(device, CasPixelShader, &cas.shader);
+    if (SUCCEEDED(result)) {
+        result = IDirect3DDevice9_CreateTexture(device, desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
+            desc.Format, D3DPOOL_DEFAULT, &cas.input, nullptr);
+    }
+    if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(cas.input, 0, &cas.surface);
+    if (SUCCEEDED(result)) result = IDirect3DDevice9_CreateStateBlock(device, D3DSBT_ALL, &cas.state);
+    if (FAILED(result)) {
+        ReleaseCas();
+        Log("error stage=cas-create hresult=0x%08X", unsigned(result));
+    }
+    cas.device = device;
+    cas.desc = desc;
+    cas.ready = SUCCEEDED(result);
+    return cas.ready;
+}
+
+// The scene target is already bound before the HUD. Keep the same target and depth attachment,
+// and sample a scratch copy so the pixel shader never reads the surface it writes to.
+void ApplyCas(IDirect3DDevice9* device, IDirect3DSurface9* source)
+{
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    const bool sceneStillBound = target == source;
+    IDirect3DSurface9_Release(target);
+    if (!sceneStillBound) return;
+
+    D3DSURFACE_DESC desc{};
+    if (FAILED(IDirect3DSurface9_GetDesc(source, &desc)) || !PrepareCas(device, desc)) return;
+    D3DVIEWPORT9 previous{};
+    HRESULT result = IDirect3DDevice9_GetViewport(device, &previous);
+    if (SUCCEEDED(result)) result = original.StretchRect(device, source, nullptr, cas.surface, nullptr, D3DTEXF_NONE);
+    if (SUCCEEDED(result)) result = IDirect3DStateBlock9_Capture(cas.state);
+    if (FAILED(result)) {
+        if (!cas.reported) Log("error stage=cas-input hresult=0x%08X", unsigned(result));
+        cas.reported = true;
+        return;
+    }
+
+    const D3DVIEWPORT9 viewport{0, 0, desc.Width, desc.Height, 0, 1};
+    const float params[4] = {1.0f / float(desc.Width), 1.0f / float(desc.Height), -1.0f / (8.0f - 3.0f * casStrength), 0};
+    const std::pair<D3DSAMPLERSTATETYPE, DWORD> samplers[] = {
+        {D3DSAMP_MINFILTER, D3DTEXF_POINT}, {D3DSAMP_MAGFILTER, D3DTEXF_POINT}, {D3DSAMP_MIPFILTER, D3DTEXF_NONE},
+        {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP}, {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}, {D3DSAMP_SRGBTEXTURE, FALSE}};
+    const std::pair<D3DRENDERSTATETYPE, DWORD> states[] = {
+        {D3DRS_ZENABLE, FALSE}, {D3DRS_ZWRITEENABLE, FALSE}, {D3DRS_STENCILENABLE, FALSE}, {D3DRS_ALPHATESTENABLE, FALSE},
+        {D3DRS_ALPHABLENDENABLE, FALSE}, {D3DRS_CULLMODE, D3DCULL_NONE}, {D3DRS_FOGENABLE, FALSE}, {D3DRS_LIGHTING, FALSE},
+        {D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_COLORWRITEENABLE, 0xf}, {D3DRS_SRGBWRITEENABLE, FALSE},
+        {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_CLIPPLANEENABLE, 0}};
+
+    IDirect3DDevice9_SetViewport(device, &viewport);
+    IDirect3DDevice9_SetVertexShader(device, nullptr);
+    IDirect3DDevice9_SetPixelShader(device, cas.shader);
+    IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_TEX1);
+    IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, 0);
+    IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    original.SetTexture(device, 0, reinterpret_cast<IDirect3DBaseTexture9*>(cas.input));
+    IDirect3DDevice9_SetPixelShaderConstantF(device, 0, params, 1);
+    for (const auto& [state, value] : samplers) IDirect3DDevice9_SetSamplerState(device, 0, state, value);
+    for (const auto& [state, value] : states) IDirect3DDevice9_SetRenderState(device, state, value);
+    result = DrawFullscreenQuad(device, desc.Width, desc.Height);
+
+    IDirect3DStateBlock9_Apply(cas.state);
+    IDirect3DDevice9_SetViewport(device, &previous);
+    if (!cas.reported) {
+        if (SUCCEEDED(result)) Log("status stage=cas-active strength=%.3f size=%ux%u", casStrength, desc.Width, desc.Height);
+        else Log("error stage=cas-draw hresult=0x%08X", unsigned(result));
+        cas.reported = true;
+    }
 }
 
 // At Present: the real back buffer gets the frame
@@ -697,18 +833,55 @@ void SampleDepthEncoder(IDirect3DDevice9* device)
 
 void LiveProbe(IDirect3DDevice9* device);
 
+void SampleMaterialSamplers(IDirect3DDevice9* device, const shader_bytecode::Metadata& shader)
+{
+    for (auto slots = shader.materialSamplers; slots && materialSampleCount < materialSamples.size(); slots &= slots - 1) {
+        const unsigned slot = std::countr_zero(slots);
+        material_filtering::Sampler sampler;
+        if (!sampler.Read(device, slot)) continue;
+        const auto end = materialSamples.begin() + materialSampleCount;
+        if (std::none_of(materialSamples.begin(), end, [&](const MaterialSample& sample) {
+            return sample.shader == shader.hash && sample.slot == slot && sample.sampler.minFilter == sampler.minFilter &&
+                sample.sampler.mipFilter == sampler.mipFilter && sample.sampler.maxAnisotropy == sampler.maxAnisotropy;
+        })) {
+            materialSamples[materialSampleCount++] = {shader.hash, slot, sampler};
+        }
+    }
+}
+
+void SampleLocalLight(IDirect3DDevice9* device, const shader_bytecode::Metadata& pixel);
+std::uint16_t ActiveMaterialSamplers(IDirect3DDevice9* device);
+
+DWORD MaterialAnisotropy(IDirect3DDevice9* device)
+{
+    if (anisotropy <= 1) return 0;
+    static IDirect3DDevice9* capsDevice = nullptr;
+    static DWORD limit = 1;
+    if (device != capsDevice) {
+        capsDevice = device;
+        limit = material_filtering::AnisotropyLimit(device);
+        Log("status stage=material-anisotropy-caps max=%lu", static_cast<unsigned long>(limit));
+    }
+    return std::min(anisotropy, limit);
+}
+
 void ProbeDraw(IDirect3DDevice9* device)
 {
     LiveProbe(device);
     if (!BeginObservation(device)) return;
     const bool needDepth = depthSample.shader.hash != shader_bytecode::SikkmodShadowBlur;
-    if (needDepth || !geometryTransforms.recorded || !depthEncoder.shader) {
+    if (needDepth || !geometryTransforms.recorded || !depthEncoder.shader ||
+        (!replayCapture.requested && (materialSampleCount < materialSamples.size() || lightSampleCount < lightSamples.size()))) {
         const auto metadata = GetPixelShaderMetadata(device);
         if (needDepth) SampleShaderDepth(device, metadata);
         if (!geometryTransforms.recorded && metadata.depthSampler >= 0 && metadata.hash != shader_bytecode::SikkmodShadowBlur) {
             SampleGeometryTransforms(device);
         }
         if (!depthEncoder.shader && metadata.depthEncodeRG && metadata.depthEncodeBA) SampleDepthEncoder(device);
+        if (!replayCapture.requested) {
+            SampleMaterialSamplers(device, metadata);
+            SampleLocalLight(device, metadata);
+        }
     }
     ReleaseSRWLockExclusive(&captureLock);
 }
@@ -740,6 +913,7 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
     ProbeDraw(device);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
+    const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
     return original.DrawPrimitive(device, type, start, count);
 }
 
@@ -750,6 +924,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     ProbeDraw(device);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
+    const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
     return original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
 }
 
@@ -760,6 +935,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
     ProbeDraw(device);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
+    const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
     return original.DrawPrimitiveUP(device, type, count, vertices, stride);
 }
 
@@ -770,6 +946,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
     ProbeDraw(device);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
+    const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device));
     return original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
 }
 
@@ -777,6 +954,9 @@ void BeginFrame(IDirect3DDevice9* device)
 {
     eventCount = 0;
     droppedEvents = 0;
+    materialSampleCount = 0;
+    lightSampleCount = 0;
+    capturedAnisotropy = anisotropy;
     capturedDevice = device;
     capturing.store(true, std::memory_order_relaxed);
 
@@ -906,6 +1086,22 @@ void FinishCapture(IDirect3DDevice9* device, const char* boundary)
         const auto& shader = geometryTransforms.shader;
         LogTransform("object-to-clip", shader.hash, shader.objectToClip, geometryTransforms.objectToClip);
         LogTransform("object-to-world", shader.hash, shader.objectToWorld, geometryTransforms.objectToWorld);
+    }
+    for (unsigned i = 0; i < materialSampleCount; ++i) {
+        const auto& sample = materialSamples[i];
+        Log("material-sampler shader=0x%016llX slot=%u min=%lu mip=%lu max_anisotropy=%lu requested=%lu",
+            static_cast<unsigned long long>(sample.shader), sample.slot, static_cast<unsigned long>(sample.sampler.minFilter),
+            static_cast<unsigned long>(sample.sampler.mipFilter), static_cast<unsigned long>(sample.sampler.maxAnisotropy),
+            static_cast<unsigned long>(capturedAnisotropy));
+    }
+    for (unsigned i = 0; i < lightSampleCount; ++i) {
+        const auto& sample = lightSamples[i];
+        Log("local-light vertex_shader=0x%016llX pixel_shader=0x%016llX world=%.3f,%.3f,%.3f radius=%.3f "
+            "screen=%.2f,%.2f clip_w=%.3f depth_ready=%d scene_copied=%d src_blend=%lu dst_blend=%lu stencil=%lu",
+            static_cast<unsigned long long>(sample.vertexShader), static_cast<unsigned long long>(sample.pixelShader),
+            sample.position[0], sample.position[1], sample.position[2], sample.radius, sample.screen[0], sample.screen[1],
+            sample.clipW, sample.depthReady, sample.afterSceneCopy, static_cast<unsigned long>(sample.srcBlend),
+            static_cast<unsigned long>(sample.dstBlend), static_cast<unsigned long>(sample.stencil));
     }
     unsigned artifacts = 0;
     if (SaveSnapshot(depthSample.snapshot, live_server::Depth)) artifacts |= live_server::Depth.bit;
@@ -1101,6 +1297,77 @@ const shader_bytecode::Metadata& LookupShader(Shader* shader)
     }
 }
 
+void UseShaderTable(IDirect3DDevice9* device)
+{
+    if (device == shaderTableDevice) return;
+    ClearShaderTable();
+    shaderTableDevice = device;
+}
+
+std::uint16_t ActiveMaterialSamplers(IDirect3DDevice9* device)
+{
+    if (anisotropy <= 1) return 0;
+    IDirect3DPixelShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return 0;
+    UseShaderTable(device);
+    return LookupShader(shader).materialSamplers;
+}
+
+void SampleLocalLight(IDirect3DDevice9* device, const shader_bytecode::Metadata& pixel)
+{
+    if (pixel.inverseLightRadius < 0 || !captureBackBuffer || lightSampleCount == lightSamples.size()) return;
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    const bool mainScene = target == captureBackBuffer;
+    IDirect3DSurface9_Release(target);
+    if (!mainScene) return;
+
+    IDirect3DVertexShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &shader)) || !shader) return;
+    UseShaderTable(device);
+    const auto& vertex = LookupShader(shader);
+    if (vertex.objectSpaceLight < 0 || vertex.objectToWorld < 0 || vertex.objectToClip < 0) return;
+
+    float local[4]{}, toWorld[3][4]{}, toClip[4][4]{}, inverseRadius[4]{};
+    if (FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectSpaceLight, local, 1)) ||
+        FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToWorld, &toWorld[0][0], 3)) ||
+        FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToClip, &toClip[0][0], 4)) ||
+        !ReadShaderConstant(device, pixel.inverseLightRadius, inverseRadius) ||
+        !std::isfinite(inverseRadius[0]) || inverseRadius[0] <= 0) return;
+
+    const auto transform = [&](const float (&row)[4]) {
+        return row[0] * local[0] + row[1] * local[1] + row[2] * local[2] + row[3];
+    };
+    LightSample sample{};
+    sample.pixelShader = pixel.hash;
+    sample.vertexShader = vertex.hash;
+    for (unsigned i = 0; i < 3; ++i) {
+        sample.position[i] = transform(toWorld[i]);
+        if (!std::isfinite(sample.position[i])) return;
+    }
+    sample.radius = 1.0f / inverseRadius[0];
+    if (!std::isfinite(sample.radius)) return;
+    sample.clipW = transform(toClip[3]);
+    if (sample.clipW > 0) {
+        sample.screen[0] = (0.5f + 0.5f * transform(toClip[0]) / sample.clipW) * backBufferWidth;
+        sample.screen[1] = (0.5f - 0.5f * transform(toClip[1]) / sample.clipW) * backBufferHeight;
+    }
+    sample.depthReady = depthSample.shader.hash == shader_bytecode::SikkmodShadowBlur && depthSample.hasClipDepthScale;
+    sample.afterSceneCopy = sceneCopy.queued;
+    const auto end = lightSamples.begin() + lightSampleCount;
+    if (std::any_of(lightSamples.begin(), end, [&](const LightSample& previous) {
+        return previous.pixelShader == sample.pixelShader && previous.vertexShader == sample.vertexShader &&
+            previous.depthReady == sample.depthReady && previous.afterSceneCopy == sample.afterSceneCopy &&
+            std::abs(previous.position[0] - sample.position[0]) < 0.5f &&
+            std::abs(previous.position[1] - sample.position[1]) < 0.5f &&
+            std::abs(previous.position[2] - sample.position[2]) < 0.5f;
+    })) return;
+    IDirect3DDevice9_GetRenderState(device, D3DRS_SRCBLEND, &sample.srcBlend);
+    IDirect3DDevice9_GetRenderState(device, D3DRS_DESTBLEND, &sample.dstBlend);
+    IDirect3DDevice9_GetRenderState(device, D3DRS_STENCILENABLE, &sample.stencil);
+    lightSamples[lightSampleCount++] = sample;
+}
+
 struct LiveFsr {
     bool enabled = false;          // wanted: ini, Ctrl+Shift+F10 or the live bridge
     bool failed = false;           // gave up until the game restarts
@@ -1148,6 +1415,11 @@ bool LiveActive()
     return live.enabled && !live.failed;
 }
 
+bool ScenePostProcessing()
+{
+    return LiveActive() || casStrength > 0.0f;
+}
+
 bool LiveWroteOutput()
 {
     return live.wroteOutput;
@@ -1186,10 +1458,7 @@ bool LiveBackBuffer(IDirect3DDevice9* device)
     if (live.width) return true;
     if (live.backBufferChecked) return false;
     live.backBufferChecked = true;
-    if (device != shaderTableDevice) {
-        ClearShaderTable();
-        shaderTableDevice = device;
-    }
+    UseShaderTable(device);
     IDirect3DSurface9* surface = nullptr;
     if (FAILED(IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &surface)) || !surface) return false;
     D3DSURFACE_DESC desc{};
@@ -1462,7 +1731,7 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
 // over it before the HUD, so FSR waits for the first HUD draw after the copy (or Present)
 void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const RECT* sourceRect, IDirect3DSurface9* destination)
 {
-    if (!LiveActive() || live.evaluated || live.sceneCopied || !source || !LiveBackBuffer(device) || source != live.backBuffer ||
+    if (!ScenePostProcessing() || live.evaluated || live.sceneCopied || !source || !LiveBackBuffer(device) || source != live.backBuffer ||
         destination == source || sourceRect) return;
     D3DSURFACE_DESC desc{};
     if (!destination || FAILED(IDirect3DSurface9_GetDesc(destination, &desc)) || desc.Width < live.width || desc.Height < live.height) return;
@@ -1471,12 +1740,14 @@ void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const R
 
 void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source);
 
-// The scene is finished: FSR takes it, and with upscaling the game's back buffer becomes the HUD layer
+// The scene is finished. FSR writes its output or CAS sharpens the original scene in place before the HUD.
 void LiveSceneEnd(IDirect3DDevice9* device)
 {
     live.sceneCopied = false;
     IDirect3DSurface9* source = live.backBuffer;
-    LiveEvaluate(device, source);
+    if (LiveActive()) LiveEvaluate(device, source);
+    else live.evaluated = true;
+    if (!LiveWroteOutput() && casStrength > 0.0f) ApplyCas(device, source);
     ScaleAfterCopy(device, source);
 }
 
@@ -1511,18 +1782,20 @@ void DescribeDraw(IDirect3DDevice9* device, std::uint64_t shader, std::array<std
 // Before every draw: the first HUD draw after the scene's copy ends the scene
 void LiveBeforeDraw(IDirect3DDevice9* device)
 {
-    if (!live.sceneCopied || live.evaluated || !LiveActive() || !HudStarts(device)) return;
-    std::uint64_t hash = 0;
-    IDirect3DVertexShader9* vertexShader = nullptr;
-    if (SUCCEEDED(IDirect3DDevice9_GetVertexShader(device, &vertexShader)) && vertexShader) hash = LookupShader(vertexShader).hash;
-    DescribeDraw(device, hash, live.sceneEndShaders, "fsr-scene-end");
+    if (!live.sceneCopied || live.evaluated || !ScenePostProcessing() || !HudStarts(device)) return;
+    if (LiveActive()) {
+        std::uint64_t hash = 0;
+        IDirect3DVertexShader9* vertexShader = nullptr;
+        if (SUCCEEDED(IDirect3DDevice9_GetVertexShader(device, &vertexShader)) && vertexShader) hash = LookupShader(vertexShader).hash;
+        DescribeDraw(device, hash, live.sceneEndShaders, "fsr-scene-end");
+    }
     LiveSceneEnd(device);
 }
 
 // At Present, when no HUD draw came after the scene's copy
 void LiveBeforePresent(IDirect3DDevice9* device)
 {
-    if (live.sceneCopied && !live.evaluated && LiveActive()) LiveSceneEnd(device);
+    if (live.sceneCopied && !live.evaluated && ScenePostProcessing()) LiveSceneEnd(device);
 }
 
 void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
@@ -1663,11 +1936,18 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     const bool keyDown = modifiers && (GetAsyncKeyState(VK_F8) & 0x8000);
     const bool replayKeyDown = modifiers && (GetAsyncKeyState(VK_F9) & 0x8000);
     const bool fsrKeyDown = modifiers && (GetAsyncKeyState(VK_F10) & 0x8000);
+    const bool anisotropyKeyDown = modifiers && (GetAsyncKeyState(VK_F11) & 0x8000);
     const bool fsrKeyPressed = fsrKeyDown && !fsrKeyWasDown;
     fsrKeyWasDown = fsrKeyDown;
     DWORD foreground = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
     LiveEndFrame(fsrKeyPressed && foreground == GetCurrentProcessId());
+    if (anisotropyKeyDown && !anisotropyKeyWasDown && foreground == GetCurrentProcessId()) {
+        anisotropy = anisotropy ? 0 : anisotropyOn;
+        live.reset = true;
+        Log("status stage=material-anisotropy level=%lu", static_cast<unsigned long>(anisotropy));
+    }
+    anisotropyKeyWasDown = anisotropyKeyDown;
     const bool keyPressed = keyDown && !keyWasDown;
     const bool replayKeyPressed = replayKeyDown && !replayKeyWasDown;
     keyWasDown = keyDown;
@@ -1823,6 +2103,13 @@ DWORD WINAPI Initialize(void* self)
         scale.requestedHeight = GetPrivateProfileIntW(L"FSR", L"OutputHeight", 0, path);
         Log("status stage=fsr-settings enabled=%d sharpness=%.2f upscale=%d output=%ux%u", live.enabled, live.sharpness,
             scale.wanted, scale.requestedWidth, scale.requestedHeight);
+        const auto level = static_cast<int>(GetPrivateProfileIntW(L"TextureQuality", L"Anisotropy", 0, path));
+        if (level >= 2) anisotropy = anisotropyOn = static_cast<DWORD>(std::min(level, 16));
+        Log("status stage=material-anisotropy level=%lu toggle=Ctrl+Shift+F11", static_cast<unsigned long>(anisotropy));
+        GetPrivateProfileStringW(L"TextureQuality", L"CAS", L"0", sharpness, 32, path);
+        const float casValue = std::wcstof(sharpness, nullptr);
+        casStrength = std::isfinite(casValue) ? std::clamp(casValue, 0.0f, 1.0f) : 0.0f;
+        Log("status stage=cas-settings strength=%.3f", casStrength);
     }
 
     AcquireSRWLockExclusive(&captureLock);

@@ -21,6 +21,9 @@ struct Metadata {
     int farPlane = -1;
     int objectToClip = -1;
     int objectToWorld = -1;
+    int objectSpaceLight = -1;
+    int inverseLightRadius = -1;
+    std::uint16_t materialSamplers = 0;
     bool depthEncodeRG = false;
     bool depthEncodeBA = false;
 };
@@ -60,14 +63,28 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
             if (!std::strcmp(name, "sDepthMapSampler")) result.depthSampler = slot;
             if (!std::strcmp(name, "sDepth_EncodeMapRGSampler")) result.depthEncodeRG = true;
             if (!std::strcmp(name, "sDepth_EncodeMapBASampler")) result.depthEncodeBA = true;
+            constexpr const char* materialSamplers[] = {
+                "sNormalMapSampler", "sDetailNormalMapSampler", "sNormalMapDetailSampler",
+                "sFabricNormalMapSampler", "sTerrainNormalMapSampler", "sTerrainDetailNormalMapSampler",
+                "sSpecularMapSampler", "sSpecularMapDetailSampler", "sTerrainSpecularMapSampler"
+            };
+            for (const char* material : materialSamplers) {
+                if (!std::strcmp(name, material)) {
+                    result.materialSamplers |= std::uint16_t(1u << slot);
+                    break;
+                }
+            }
         } else if (registerSet == 2 && slot < 224 && registerCount == 1) {
             if (!std::strcmp(name, "vScene_ScreenRes")) result.screenRes = slot;
             if (!std::strcmp(name, "fScene_NearZ")) result.nearPlane = slot;
             if (!std::strcmp(name, "fScene_FarZ")) result.farPlane = slot;
+            if (!std::strcmp(name, "fInvLightRadius")) result.inverseLightRadius = slot;
         } else if (registerSet == 2 && slot + registerCount <= 256) {
             if (registerCount == 4 && !std::strcmp(name, "mObjectToClip")) result.objectToClip = slot;
             if (registerCount == 3 && !std::strcmp(name, "mObjectToWorld")) result.objectToWorld = slot;
         }
+        if (registerSet == 2 && slot < 256 && registerCount == 1 && !std::strcmp(name, "vObjectSpaceLightPos"))
+            result.objectSpaceLight = slot;
     }
 }
 

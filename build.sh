@@ -49,4 +49,5 @@ with ZipFile("dist/FEAR.RenderDiagnostics.zip", "w", ZIP_DEFLATED) as package:
     package.write("FEAR.RenderDiagnostics.ini", "plugins/FEAR.RenderDiagnostics.ini")
     package.writestr("Capture-Next-Frame.cmd", Path("Capture-Next-Frame.cmd").read_text().replace("\n", "\r\n"))
     package.write("README.md", "README.md")
+    package.write("LICENSE-CAS.txt", "LICENSE-CAS.txt")
 PY
