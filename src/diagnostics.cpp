@@ -139,6 +139,7 @@ DWORD anisotropy = 0;
 DWORD anisotropyOn = 8;
 DWORD capturedAnisotropy = 0;
 bool contactEnabled = false;
+unsigned contactShadowDraws = 0;
 contact_shadows::Shaders contactShaders;
 
 using live_server::SiblingPath;
@@ -1629,6 +1630,7 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
         contactBindingError = true;
         return;
     }
+    ++contactShadowDraws;
     if (!contactReported) {
         Log("status stage=contact-shadow-active shader=0x%016llX world=%.3f,%.3f,%.3f",
             static_cast<unsigned long long>(hash), light.world[0], light.world[1], light.world[2]);
@@ -2064,6 +2066,21 @@ bool PollCaptureRequest()
     return exists;
 }
 
+void EndContactShadowFrame(bool togglePressed)
+{
+    int requested = live_server::contactShadowRequest.exchange(-1, std::memory_order_relaxed);
+    if (togglePressed) requested = contactEnabled ? 0 : 1;
+    if (requested >= 0 && bool(requested) != contactEnabled) {
+        contactEnabled = requested != 0;
+        contactReported = false;
+        contactShadowDraws = 0;
+        live.reset = true;
+        Log("status stage=contact-shadows enabled=%d", contactEnabled);
+    }
+    live_server::contactShadowStatus.store((contactShadowDraws << 1) | unsigned(contactEnabled), std::memory_order_relaxed);
+    contactShadowDraws = 0;
+}
+
 void FrameBoundary(IDirect3DDevice9* device, bool present)
 {
     if (!TryAcquireSRWLockExclusive(&captureLock)) return;
@@ -2096,12 +2113,7 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
         Log("status stage=material-anisotropy level=%lu", static_cast<unsigned long>(anisotropy));
     }
     anisotropyKeyWasDown = anisotropyKeyDown;
-    if (contactKeyDown && !contactKeyWasDown && foreground == GetCurrentProcessId()) {
-        contactEnabled = !contactEnabled;
-        contactReported = false;
-        live.reset = true;
-        Log("status stage=contact-shadows enabled=%d", contactEnabled);
-    }
+    EndContactShadowFrame(contactKeyDown && !contactKeyWasDown && foreground == GetCurrentProcessId());
     contactKeyWasDown = contactKeyDown;
     const bool keyPressed = keyDown && !keyWasDown;
     const bool replayKeyPressed = replayKeyDown && !replayKeyWasDown;
@@ -2266,6 +2278,7 @@ DWORD WINAPI Initialize(void* self)
         casStrength = std::isfinite(casValue) ? std::clamp(casValue, 0.0f, 1.0f) : 0.0f;
         Log("status stage=cas-settings strength=%.3f", casStrength);
         contactEnabled = GetPrivateProfileIntW(L"ContactShadows", L"Enabled", 0, path) != 0;
+        live_server::contactShadowStatus.store(unsigned(contactEnabled), std::memory_order_relaxed);
         Log("status stage=contact-shadows enabled=%d toggle=Ctrl+Shift+F7", contactEnabled);
     }
 

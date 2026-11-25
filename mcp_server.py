@@ -132,7 +132,9 @@ def live_exchange(port: int, command: str, limit: int) -> bytes:
         raise ToolError(f"F.E.A.R. live bridge unreachable at 127.0.0.1:{port}: {error}") from error
 
 
-def live_state(port: int, command: Literal["status", "capture", "fsr-replay", "fsr on", "fsr off"] = "status") -> dict:
+def live_state(port: int, command: Literal[
+    "status", "capture", "fsr-replay", "fsr on", "fsr off", "contact-shadows on", "contact-shadows off",
+] = "status") -> dict:
     try:
         state = json.loads(live_exchange(port, command, 512))
         if not isinstance(state, dict):
@@ -142,6 +144,11 @@ def live_state(port: int, command: Literal["status", "capture", "fsr-replay", "f
                 raise ValueError(f"invalid {key}")
         if state["capture_state"] not in ("idle", "queued", "capturing") or state["snapshots"] & ~LIVE_SNAPSHOT_MASK:
             raise ValueError("invalid capture state")
+        if "contact_shadows" in state:
+            if type(state["contact_shadows"]) is not bool:
+                raise ValueError("invalid contact_shadows")
+            if type(state["contact_shadow_draws"]) is not int or state["contact_shadow_draws"] < 0:
+                raise ValueError("invalid contact_shadow_draws")
     except (KeyError, ValueError) as error:
         raise ToolError(f"Invalid F.E.A.R. live status: {error}") from error
     return state
@@ -177,7 +184,7 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False), structured_output=True)
     def live_status() -> dict[str, Any]:
-        """Read game process, frame heartbeat, capture state and FEAR.exe image bounds through the SSH tunnel."""
+        """Read game process, frame heartbeat, capture state, FSR and contact shadow status through the SSH tunnel."""
         return live_state(live_port)
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
@@ -194,6 +201,13 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
     def live_set_fsr(enabled: bool) -> dict[str, Any]:
         """Turn FSR on every frame on or off in the running game; it applies at the next frame. The status's fsr field shows the state."""
         return live_state(live_port, "fsr on" if enabled else "fsr off")
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
+    def live_set_contact_shadows(enabled: bool) -> dict[str, Any]:
+        """Turn local contact shadows on or off at the next frame boundary. Read back contact_shadows and contact_shadow_draws via live_status."""
+        if "contact_shadows" not in live_state(live_port):
+            raise ToolError("The running F.E.A.R. plugin needs an update to control contact shadows over MCP")
+        return live_state(live_port, "contact-shadows on" if enabled else "contact-shadows off")
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False), structured_output=True)
     def live_log(source: Literal["render", "dxvk"] = "render", lines: int = 80) -> dict[str, Any]:

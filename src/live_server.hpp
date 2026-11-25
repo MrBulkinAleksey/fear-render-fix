@@ -35,6 +35,9 @@ inline std::atomic<DWORD> lastFrame = 0;
 // FSR on every frame: a request from the bridge (-1 none, 0 off, 1 on) and the state (0 off, 1 on, 2 failed)
 inline std::atomic<int> fsrRequest = -1;
 inline std::atomic<int> fsrState = 0;
+inline std::atomic<int> contactShadowRequest = -1;
+// Enabled in bit 0, affected draws in the last frame in the remaining bits.
+inline std::atomic<unsigned> contactShadowStatus = 0;
 inline HMODULE pluginModule = nullptr;
 inline const unsigned char* imageBase = nullptr;
 inline unsigned imageSize = 0;
@@ -182,14 +185,16 @@ inline void SendStatus(SOCKET client, bool accepted)
     const auto tick = lastFrame.load(std::memory_order_relaxed);
     const char* phase = state == CaptureState::Capturing ? "capturing" : state == CaptureState::Idle ? "idle" : "queued";
     const int fsr = fsrState.load(std::memory_order_relaxed);
+    const unsigned contactShadows = contactShadowStatus.load(std::memory_order_relaxed);
     char json[384];
     const int bytes = std::snprintf(json, sizeof(json),
         "{\"process_id\":%u,\"capture_state\":\"%s\",\"capture_id\":%u,\"snapshots\":%u,"
-        "\"accepted\":%s,\"last_frame_ms\":%lld,\"image_base\":\"0x%08X\",\"image_size\":%u,\"fsr\":\"%s\"}",
+        "\"accepted\":%s,\"last_frame_ms\":%lld,\"image_base\":\"0x%08X\",\"image_size\":%u,\"fsr\":\"%s\","
+        "\"contact_shadows\":%s,\"contact_shadow_draws\":%u}",
         unsigned(GetCurrentProcessId()), phase, unsigned(capture >> 32), unsigned(capture), accepted ? "true" : "false",
         tick ? static_cast<long long>(GetTickCount() - tick) : -1ll,
         static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(imageBase)), imageSize,
-        fsr == 2 ? "failed" : fsr == 1 ? "on" : "off");
+        fsr == 2 ? "failed" : fsr == 1 ? "on" : "off", contactShadows & 1 ? "true" : "false", contactShadows >> 1);
     if (bytes > 0 && bytes < int(sizeof(json)) && SendHeader(client, static_cast<DWORD>(bytes))) {
         Send(client, json, static_cast<DWORD>(bytes));
     }
@@ -213,6 +218,9 @@ inline void Serve(SOCKET client)
             SendStatus(client, captureState.compare_exchange_strong(expected, requested));
         } else if (command == "fsr on" || command == "fsr off") {
             fsrRequest.store(command == "fsr on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command == "contact-shadows on" || command == "contact-shadows off") {
+            contactShadowRequest.store(command == "contact-shadows on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);
         } else if (command == "log render") {
             SendFile(client, renderLog, MaxLogBytes, true);

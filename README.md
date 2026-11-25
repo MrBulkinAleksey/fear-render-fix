@@ -43,6 +43,7 @@ The MCP server uses local port `5052` by default. Pass `--live-port` if the Linu
 - `live_request_capture` queues a capture for the next render boundary.
 - `live_request_fsr_replay` queues a two-frame FSR replay from the running game.
 - `live_set_fsr` turns FSR on every frame on or off; the status's `fsr` field shows `on`, `off` or `failed`.
+- `live_set_contact_shadows` enables or disables the corridor lamp's contact shadows at the next frame boundary. `live_status` reports the applied setting as `contact_shadows` and the number of affected draws from the previous frame as `contact_shadow_draws`.
 - `live_log` reads the render or DXVK log directly from the game.
 - `live_read_memory` reads 1–256 bytes at an RVA inside the readable `FEAR.exe` image.
 - `live_collect` saves the latest completed render log, BMPs and the DXVK log when available in a `live-<pid>-<capture>` folder beside the configured local log.
