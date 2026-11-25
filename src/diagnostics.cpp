@@ -729,7 +729,7 @@ private:
     float saved_[4][4]{};
     D3DMATRIX projection_{};
 
-    static void Unjittered(std::uint64_t shader);
+    static void Unjittered(IDirect3DDevice9* device, std::uint64_t shader);
 };
 
 HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
@@ -1254,7 +1254,7 @@ JitterDraw::JitterDraw(IDirect3DDevice9* device)
     if (vertexShader) {
         const auto& vertex = LookupShader(vertexShader);
         if (vertex.objectToClip < 0) {
-            Unjittered(vertex.hash);
+            Unjittered(device, vertex.hash);
             return;
         }
         if (FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToClip, &saved_[0][0], 4))) return;
@@ -1262,7 +1262,7 @@ JitterDraw::JitterDraw(IDirect3DDevice9* device)
         // depth pass has mObjectToClip without mObjectToWorld and must move with the rest, or every later pass that
         // tests against its depth misses by the frame's shift
         if (saved_[3][0] == 0.0f && saved_[3][1] == 0.0f && saved_[3][2] == 0.0f) {
-            Unjittered(vertex.hash);
+            Unjittered(device, vertex.hash);
             return;
         }
         float shifted[4][4];
@@ -1285,7 +1285,7 @@ JitterDraw::JitterDraw(IDirect3DDevice9* device)
         FAILED(IDirect3DDevice9_GetTransform(device, D3DTS_PROJECTION, &projection))) return;
     // Perspective only: an orthographic projection draws in screen space
     if (projection.m[3][3] != 0.0f || projection.m[2][3] == 0.0f) {
-        Unjittered(0);
+        Unjittered(device, 0);
         return;
     }
     projection_ = projection;
@@ -1307,15 +1307,49 @@ JitterDraw::~JitterDraw()
     else IDirect3DDevice9_SetVertexShaderConstantF(device_, register_, &saved_[0][0], 4);
 }
 
-void JitterDraw::Unjittered(std::uint64_t shader)
+void JitterDraw::Unjittered(IDirect3DDevice9* device, std::uint64_t shader)
 {
     ++live.unjitteredDraws;
     for (auto& known : live.unjitteredShaders) {
         if (known == shader + 1) return;
         if (known) continue;
         known = shader + 1;
-        Log("status stage=fsr-unjittered vertex_shader=0x%016llX%s", static_cast<unsigned long long>(shader),
-            shader ? "" : " fixed_function_orthographic=1");
+
+        // What the draw is: its pixel shader, blending, depth and stencil, and the vertex shader's float constants
+        std::uint64_t pixelHash = 0;
+        IDirect3DPixelShader9* pixelShader = nullptr;
+        if (SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &pixelShader)) && pixelShader) {
+            pixelHash = LookupShader(pixelShader).hash;
+        }
+        DWORD state[9]{};
+        const D3DRENDERSTATETYPE states[9] = {D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_ZENABLE,
+            D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_STENCILENABLE, D3DRS_COLORWRITEENABLE, D3DRS_ALPHATESTENABLE};
+        for (unsigned i = 0; i < 9; ++i) IDirect3DDevice9_GetRenderState(device, states[i], &state[i]);
+
+        char constants[512] = "";
+        IDirect3DVertexShader9* vertexShader = nullptr;
+        if (shader && SUCCEEDED(IDirect3DDevice9_GetVertexShader(device, &vertexShader)) && vertexShader) {
+            static std::array<std::uint32_t, 16 * 1024> tokens;
+            UINT bytes = 0;
+            if (SUCCEEDED(IDirect3DVertexShader9_GetFunction(vertexShader, nullptr, &bytes)) && bytes &&
+                bytes <= sizeof(tokens) && bytes % sizeof(tokens[0]) == 0 &&
+                SUCCEEDED(IDirect3DVertexShader9_GetFunction(vertexShader, tokens.data(), &bytes))) {
+                std::size_t used = 0;
+                shader_bytecode::ForEachConstant(std::span(tokens).first(bytes / sizeof(tokens[0])),
+                    [&](const char* name, unsigned set, unsigned slot, unsigned count) {
+                        if (set != 2 || used >= sizeof(constants)) return;
+                        const int written = std::snprintf(constants + used, sizeof(constants) - used, "%s%s:c%u+%u",
+                            used ? "," : "", name, slot, count);
+                        if (written > 0) used = std::min(sizeof(constants) - 1, used + static_cast<std::size_t>(written));
+                    });
+            }
+            IDirect3DVertexShader9_Release(vertexShader);
+        }
+        Log("status stage=fsr-unjittered vertex_shader=0x%016llX%s pixel_shader=0x%016llX blend=%lu src=%lu dst=%lu "
+            "z=%lu zwrite=%lu zfunc=%lu stencil=%lu colorwrite=0x%lX alphatest=%lu constants=%s",
+            static_cast<unsigned long long>(shader), shader ? "" : " fixed_function_orthographic=1",
+            static_cast<unsigned long long>(pixelHash), state[0], state[1], state[2], state[3], state[4], state[5], state[6],
+            state[7], state[8], constants[0] ? constants : "-");
         return;
     }
 }

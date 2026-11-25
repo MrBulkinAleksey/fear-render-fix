@@ -108,4 +108,38 @@ inline Metadata Inspect(std::span<const std::uint32_t> shader)
     return {};
 }
 
+// Calls visit(name, registerSet, slot, registerCount) for every entry of the shader's constant table
+template <typename Visit>
+void ForEachConstant(std::span<const std::uint32_t> shader, Visit&& visit)
+{
+    constexpr std::uint32_t Ctab = 0x42415443;
+    constexpr unsigned HeaderSize = 28;
+    constexpr unsigned EntrySize = 20;
+    for (std::size_t offset = 1; offset < shader.size();) {
+        const auto token = shader[offset];
+        if (token == 0xffff) return;
+        const bool comment = (token & 0xffff) == 0xfffe;
+        const auto length = comment ? (token >> 16) & 0x7fff : (token >> 24) & 0xf;
+        if (length >= shader.size() - offset) return;
+        const auto block = shader.subspan(offset + 1, length);
+        offset += 1 + length;
+        if (!comment || block.size_bytes() < sizeof(Ctab) + HeaderSize || block[0] != Ctab) continue;
+
+        const auto* table = reinterpret_cast<const char*>(block.data() + 1);
+        const std::size_t size = block.size_bytes() - sizeof(Ctab);
+        const auto count = ReadValue<std::uint32_t>(table + 12);
+        const auto entries = ReadValue<std::uint32_t>(table + 16);
+        if (ReadValue<std::uint32_t>(table) != HeaderSize || entries < HeaderSize || entries > size ||
+            count > (size - entries) / EntrySize) return;
+        for (unsigned i = 0; i < count; ++i) {
+            const char* entry = table + entries + i * EntrySize;
+            const auto nameOffset = ReadValue<std::uint32_t>(entry);
+            if (nameOffset >= size || !std::memchr(table + nameOffset, '\0', size - nameOffset)) continue;
+            visit(table + nameOffset, ReadValue<std::uint16_t>(entry + 4), ReadValue<std::uint16_t>(entry + 6),
+                ReadValue<std::uint16_t>(entry + 8));
+        }
+        return;
+    }
+}
+
 } // namespace shader_bytecode
