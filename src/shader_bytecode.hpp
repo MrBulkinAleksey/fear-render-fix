@@ -94,11 +94,27 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
     if (environmentMask && result.depthSampler >= 0) result.reflectionSceneSampler = lastFrameSampler;
 }
 
+// Tokens of the instruction or comment at shader[offset], its own token included, or 0 past the end. Shader model 1
+// leaves the length bits of an instruction empty: its parameters are the following tokens with bit 31 set, except the
+// four literal values of a def, which can be any float.
+template <typename Token>
+std::size_t TokenLength(std::span<const Token> shader, std::size_t offset)
+{
+    const auto token = shader[offset];
+    std::size_t length;
+    if ((token & 0xffff) == 0xfffe) length = 1 + ((token >> 16) & 0x7fff);
+    else if ((shader[0] & 0xff00) >= 0x0200) length = 1 + ((token >> 24) & 0xf);
+    else if ((token & 0xffff) == 0x51) length = 6;
+    else for (length = 1; offset + length < shader.size() && (shader[offset + length] & 0x80000000); ++length) {}
+    return length < shader.size() - offset ? length : 0;
+}
+
 inline Metadata Inspect(std::span<const std::uint32_t> shader)
 {
     if (shader.empty()) return {};
-    const auto version = shader[0] & 0xfffeffff;
-    if (version != 0xfffe0200 && version != 0xfffe0300) return {};
+    // Every pixel and vertex shader model from 1.0 to 3.0
+    const auto type = shader[0] >> 16, major = (shader[0] >> 8) & 0xff;
+    if ((type != 0xfffe && type != 0xffff) || major < 1 || major > 3) return {};
 
     Metadata result;
     std::uint64_t hash = 14695981039346656037ull;
@@ -118,15 +134,14 @@ inline Metadata Inspect(std::span<const std::uint32_t> shader)
             if (hash == SikkmodShadowBlur && result.depthSampler < 0) result.depthSampler = 0;
             return result;
         }
-        const bool comment = (token & 0xffff) == 0xfffe;
-        const auto length = comment ? (token >> 16) & 0x7fff : (token >> 24) & 0xf;
-        if (length >= shader.size() - offset) return {};
-        if (comment) {
-            ReadConstants(shader.subspan(offset + 1, length), result);
+        const auto length = TokenLength(shader, offset);
+        if (!length) return {};
+        if ((token & 0xffff) == 0xfffe) {
+            ReadConstants(shader.subspan(offset + 1, length - 1), result);
         } else {
-            for (auto word : shader.subspan(offset, 1 + length)) hashWord(word);
+            for (auto word : shader.subspan(offset, length)) hashWord(word);
         }
-        offset += 1 + length;
+        offset += length;
     }
     return {};
 }
@@ -142,10 +157,10 @@ void ForEachConstant(std::span<const std::uint32_t> shader, Visit&& visit)
         const auto token = shader[offset];
         if (token == 0xffff) return;
         const bool comment = (token & 0xffff) == 0xfffe;
-        const auto length = comment ? (token >> 16) & 0x7fff : (token >> 24) & 0xf;
-        if (length >= shader.size() - offset) return;
-        const auto block = shader.subspan(offset + 1, length);
-        offset += 1 + length;
+        const auto length = TokenLength(shader, offset);
+        if (!length) return;
+        const auto block = shader.subspan(offset + 1, length - 1);
+        offset += length;
         if (!comment || block.size_bytes() < sizeof(Ctab) + HeaderSize || block[0] != Ctab) continue;
 
         const auto* table = reinterpret_cast<const char*>(block.data() + 1);

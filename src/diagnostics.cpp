@@ -26,6 +26,7 @@
 #include "reflection_filter.hpp"
 #include "shader_bytecode.hpp"
 #include "surface_dump.hpp"
+#include "vertex_jitter.hpp"
 
 namespace {
 
@@ -162,6 +163,7 @@ std::uint64_t contactTarget = live_server::AllContactLights;
 std::array<std::array<float, 3>, 256> contactSources{};
 unsigned contactSourceCount = 0;
 contact_shadows::Shaders contactShaders;
+vertex_jitter::Shaders vertexJitterShaders;
 bool indirectLightEnabled = false;
 float indirectLightStrength = 0.26f;
 bool reflectionFilterEnabled = false;
@@ -380,6 +382,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
     if (device == cas.device) ReleaseCas();
     ReleaseLiveDepth();
     contactShaders.Reset();
+    vertexJitterShaders.Reset();
     reflectionScene.Reset();
     D3DPRESENT_PARAMETERS real{};
     IDirect3D9* d3d = nullptr;
@@ -996,6 +999,10 @@ void ProbeDraw(IDirect3DDevice9* device)
     ReleaseSRWLockExclusive(&captureLock);
 }
 
+template <std::size_t N>
+void DescribeDraw(IDirect3DDevice9* device, std::uint64_t shader, std::array<std::uint64_t, N>& logged, const char* stage,
+    bool screenSpace = false);
+
 // The sub-pixel shift of FSR's camera jitter on one scene draw, see its constructor
 class JitterDraw {
 public:
@@ -1010,6 +1017,11 @@ private:
     bool fixedFunction_ = false;
     float saved_[4][4]{};
     D3DMATRIX projection_{};
+    IDirect3DVertexShader9* shader_ = nullptr; // the game's shader while its shifting copy draws
+    DWORD constant_ = 0;
+    float savedConstant_[4]{};
+
+    bool Patch(IDirect3DDevice9* device, IDirect3DVertexShader9* shader, std::uint64_t hash);
 
     static void Unjittered(IDirect3DDevice9* device, std::uint64_t shader, bool screenSpace = false);
     static void AfterCopy(IDirect3DDevice9* device);
@@ -1579,6 +1591,8 @@ struct LiveFsr {
     bool sceneCopied = false;      // the game copied the scene; FSR runs at the first HUD draw after it
     unsigned jitteredDraws = 0, unjitteredDraws = 0, afterCopyDraws = 0;
     bool reportedDecalJitter = false;
+    bool reportedVertexJitter = false;
+    std::array<std::uint64_t, 8> unpatchedVertexShaders{}; // vertex shaders the position shift could not be added to
     std::array<std::uint64_t, 8> sceneEndShaders{};   // vertex shaders of the draws that ended the scene, logged once
     std::array<std::uint64_t, 32> unjitteredShaders{}; // shader pairs drawing the scene without the shift, logged once
     std::array<std::uint64_t, 8> afterCopyShaders{};  // vertex shaders of depth-tested draws after FSR's input, logged once
@@ -1933,16 +1947,21 @@ JitterDraw::JitterDraw(IDirect3DDevice9* device)
     IDirect3DVertexShader9* vertexShader = nullptr;
     if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertexShader))) return;
     if (vertexShader) {
+        // LookupShader takes over the reference; the device keeps the shader alive through the draw
         const auto& vertex = LookupShader(vertexShader);
+        DWORD depthTest = 0;
+        IDirect3DDevice9_GetRenderState(device, D3DRS_ZENABLE, &depthTest);
         if (vertex.objectToClip < 0) {
-            Unjittered(device, vertex.hash);
+            // The game's own decal shaders (blood on bodies) name no transform: shift their position output instead
+            if (!depthTest || !Patch(device, vertexShader, vertex.hash)) Unjittered(device, vertex.hash);
             return;
         }
         if (FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToClip, &saved_[0][0], 4))) return;
-        // Perspective only: w that does not depend on the position is a full-screen or screen-space pass. Sikkmod's
-        // depth pass has mObjectToClip without mObjectToWorld and must move with the rest, or every later pass that
-        // tests against its depth misses by the frame's shift
-        if (saved_[3][0] == 0.0f && saved_[3][1] == 0.0f && saved_[3][2] == 0.0f) {
+        // A w that does not depend on the position is a full-screen or screen-space pass, unless it tests the scene's
+        // depth: then it lies on the shifted geometry like every decal. Sikkmod's depth pass has mObjectToClip without
+        // mObjectToWorld and must move with the rest, or every later pass that tests against its depth misses by the
+        // frame's shift
+        if (!depthTest && saved_[3][0] == 0.0f && saved_[3][1] == 0.0f && saved_[3][2] == 0.0f) {
             Unjittered(device, vertex.hash);
             return;
         }
@@ -1997,13 +2016,45 @@ JitterDraw::JitterDraw(IDirect3DDevice9* device)
 JitterDraw::~JitterDraw()
 {
     if (!device_) return;
-    if (fixedFunction_) IDirect3DDevice9_SetTransform(device_, D3DTS_PROJECTION, &projection_);
-    else IDirect3DDevice9_SetVertexShaderConstantF(device_, register_, &saved_[0][0], 4);
+    if (shader_) {
+        IDirect3DDevice9_SetVertexShader(device_, shader_);
+        IDirect3DDevice9_SetVertexShaderConstantF(device_, constant_, savedConstant_, 1);
+    } else if (fixedFunction_) {
+        IDirect3DDevice9_SetTransform(device_, D3DTS_PROJECTION, &projection_);
+    } else {
+        IDirect3DDevice9_SetVertexShaderConstantF(device_, register_, &saved_[0][0], 4);
+    }
 }
 
-template <std::size_t N>
-void DescribeDraw(IDirect3DDevice9* device, std::uint64_t shader, std::array<std::uint64_t, N>& logged, const char* stage,
-    bool screenSpace = false);
+
+// The shader's copy that shifts its position output, with the shift in a constant the shader does not use
+bool JitterDraw::Patch(IDirect3DDevice9* device, IDirect3DVertexShader9* shader, std::uint64_t hash)
+{
+    if (!hash) return false;
+    const auto& patched = vertexJitterShaders.Get(device, shader, hash);
+    if (!patched.shader) {
+        DescribeDraw(device, hash, live.unpatchedVertexShaders, "fsr-vertex-jitter-skipped");
+        return false;
+    }
+    const float shift[4] = {live.jitterNdc[0], live.jitterNdc[1], 0.0f, 0.0f};
+    if (FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, patched.constant, savedConstant_, 1)) ||
+        FAILED(IDirect3DDevice9_SetVertexShaderConstantF(device, patched.constant, shift, 1))) return false;
+    if (FAILED(IDirect3DDevice9_SetVertexShader(device, patched.shader))) {
+        IDirect3DDevice9_SetVertexShaderConstantF(device, patched.constant, savedConstant_, 1);
+        return false;
+    }
+    device_ = device;
+    shader_ = shader;
+    constant_ = patched.constant;
+    ++live.jitteredDraws;
+    if (!live.reportedVertexJitter) {
+        live.reportedVertexJitter = true;
+        Log("status stage=fsr-vertex-jitter shader=0x%016llX constant=c%lu", static_cast<unsigned long long>(hash),
+            static_cast<unsigned long>(patched.constant));
+    }
+    return true;
+}
+
 
 void JitterDraw::Unjittered(IDirect3DDevice9* device, std::uint64_t shader, bool screenSpace)
 {
