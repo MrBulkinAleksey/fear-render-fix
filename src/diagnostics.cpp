@@ -1369,6 +1369,15 @@ private:
 
 // The share of the grain's relief a material keeps (DetailStrength sets it): none where it has a visible highlight
 float detailRelief = 1.0f;
+
+// What DetailStrength found for the current draw, for detail-pick
+struct DetailTrace {
+    bool valid = false;
+    std::uint64_t shader = 0;
+    UINT diffuseWidth = 0, diffuseHeight = 0;
+    float colour = -1, bumps = -1, gloss = -1, shine = -1, strength = 0, relief = 0;
+};
+DetailTrace detailTrace;
 // Through a scope the narrow view magnifies distant walls as if close up, and their grain reads as noise: the grain
 // fades out between a vertical field of view of 50 and 35 degrees (FEAR's normal view is 70), from the last frame's camera
 float detailZoomFade = 1.0f;
@@ -1403,6 +1412,11 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
         return value;
     };
     const float colour = score(metadata.diffuseSampler, false), bumps = score(metadata.normalSampler, true);
+    detailTrace = {};
+    detailTrace.valid = true;
+    detailTrace.shader = metadata.hash;
+    detailTrace.colour = colour;
+    detailTrace.bumps = bumps;
     // A diffuse map not read yet or unreadable (the scope's view through its lens): none, whatever the normal map;
     // any readable surface keeps the floor
     if (colour < 0.0f) return 0.0f;
@@ -1423,6 +1437,8 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
                         detail_texture::Smoothstep(s.levelLow, s.levelHigh, measured->shine),
                     detail_texture::Smoothstep(s.shineLow, s.shineHigh, measured->shine));
                 strength *= 1.0f - shiny * (1.0f - detailSettings.shiny);
+                detailTrace.gloss = measured->gloss;
+                detailTrace.shine = measured->shine;
                 detailRelief = rough * (1.0f - detail_texture::Smoothstep(s.reliefLow, s.reliefHigh, measured->shine));
                 if (fresh && detailScoresLogged < 64) {
                     ++detailScoresLogged;
@@ -1434,6 +1450,8 @@ float DetailStrength(IDirect3DDevice9* device, const shader_bytecode::Metadata& 
         }
     }
     detailRelief = std::max(detailRelief, detailSettings.reliefMin);
+    detailTrace.strength = strength;
+    detailTrace.relief = detailRelief;
     return strength;
 }
 
@@ -1477,6 +1495,71 @@ private:
 
 void LiveBeforeDraw(IDirect3DDevice9* device);
 
+// detail-pick: for one frame, every opaque scene draw the detail textures looked at is drawn again into the 3x3
+// pixels at the centre of the screen with an occlusion query, depth equal and no writes; the draws seen there are
+// logged with what the detail textures found for them
+struct PickEntry {
+    IDirect3DQuery9* query = nullptr;
+    DetailTrace trace;
+};
+std::vector<PickEntry> pickEntries;
+bool pickFrame = false;
+bool SceneSize(UINT& width, UINT& height);
+
+template <typename Redraw>
+void Pick(IDirect3DDevice9* device, Redraw redraw)
+{
+    UINT width = 0, height = 0;
+    if (!pickFrame || !detailTrace.valid || pickEntries.size() >= 512 || !SceneSize(width, height)) return;
+    DWORD blend = 0;
+    IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend);
+    if (blend) return;
+    IDirect3DQuery9* query = nullptr;
+    if (FAILED(IDirect3DDevice9_CreateQuery(device, D3DQUERYTYPE_OCCLUSION, &query)) || !query) return;
+    constexpr D3DRENDERSTATETYPE States[] = {D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1, D3DRS_COLORWRITEENABLE2,
+        D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_STENCILENABLE, D3DRS_SCISSORTESTENABLE};
+    constexpr DWORD Values[] = {0, 0, 0, FALSE, D3DCMP_EQUAL, FALSE, TRUE};
+    DWORD saved[std::size(States)]{};
+    for (std::size_t i = 0; i < std::size(States); ++i) {
+        IDirect3DDevice9_GetRenderState(device, States[i], &saved[i]);
+        IDirect3DDevice9_SetRenderState(device, States[i], Values[i]);
+    }
+    RECT scissor{}, centre{LONG(width / 2 - 1), LONG(height / 2 - 1), LONG(width / 2 + 2), LONG(height / 2 + 2)};
+    IDirect3DDevice9_GetScissorRect(device, &scissor);
+    IDirect3DDevice9_SetScissorRect(device, &centre);
+    IDirect3DQuery9_Issue(query, D3DISSUE_BEGIN);
+    redraw();
+    IDirect3DQuery9_Issue(query, D3DISSUE_END);
+    IDirect3DDevice9_SetScissorRect(device, &scissor);
+    for (std::size_t i = 0; i < std::size(States); ++i) IDirect3DDevice9_SetRenderState(device, States[i], saved[i]);
+    pickEntries.push_back({query, detailTrace});
+}
+
+void FinishPick()
+{
+    if (!pickFrame) return;
+    pickFrame = false;
+    unsigned seen = 0;
+    for (auto& entry : pickEntries) {
+        DWORD pixels = 0;
+        for (unsigned tries = 0; tries < 2000; ++tries) {
+            const HRESULT result = IDirect3DQuery9_GetData(entry.query, &pixels, sizeof(pixels), D3DGETDATA_FLUSH);
+            if (result != S_FALSE) break;
+            Sleep(0);
+        }
+        if (pixels) {
+            ++seen;
+            const auto& t = entry.trace;
+            Log("status stage=detail-pick pixels=%lu shader=0x%016llX colour=%.4f lean=%.4f gloss=%.4f light=%.4f strength=%.3f relief=%.3f",
+                static_cast<unsigned long>(pixels), static_cast<unsigned long long>(t.shader), t.colour, t.bumps, t.gloss, t.shine,
+                t.strength, t.relief);
+        }
+        IDirect3DQuery9_Release(entry.query);
+    }
+    Log("status stage=detail-pick-done draws=%u seen=%u", unsigned(pickEntries.size()), seen);
+    pickEntries.clear();
+}
+
 HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
 {
     LiveBeforeDraw(device);
@@ -1491,7 +1574,9 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
     const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
-    return original.DrawPrimitive(device, type, start, count);
+    const HRESULT drawn = original.DrawPrimitive(device, type, start, count);
+    Pick(device, [&] { original.DrawPrimitive(device, type, start, count); });
+    return drawn;
 }
 
 HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base,
@@ -1509,7 +1594,9 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
-    return original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
+    const HRESULT drawn = original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
+    Pick(device, [&] { original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });
+    return drawn;
 }
 
 HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT count,
@@ -1527,7 +1614,9 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
     const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
-    return original.DrawPrimitiveUP(device, type, count, vertices, stride);
+    const HRESULT drawn = original.DrawPrimitiveUP(device, type, count, vertices, stride);
+    Pick(device, [&] { original.DrawPrimitiveUP(device, type, count, vertices, stride); });
+    return drawn;
 }
 
 HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT minIndex,
@@ -1545,7 +1634,9 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
     const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
-    return original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
+    const HRESULT drawn = original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
+    Pick(device, [&] { original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride); });
+    return drawn;
 }
 
 void BeginFrame(IDirect3DDevice9* device)
@@ -2069,6 +2160,13 @@ void ReleaseLiveDepth()
     contactConstantsReady = false;
 }
 
+bool SceneSize(UINT& width, UINT& height)
+{
+    width = live.width;
+    height = live.height;
+    return width && height;
+}
+
 bool LiveActive()
 {
     return live.enabled && !live.failed;
@@ -2463,6 +2561,7 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
 
 DetailDraw::DetailDraw(IDirect3DDevice9* device)
 {
+    detailTrace.valid = false;
     if (!detailEnabled && !bicubicEnabled && specularAntialias <= 0.0f) return;
     IDirect3DPixelShader9* shader = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return;
@@ -3143,6 +3242,8 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
 // Once a frame at Present, before the next frame starts
 void LiveEndFrame(bool togglePressed)
 {
+    FinishPick();
+    if (live_server::detailPickRequest.exchange(false, std::memory_order_relaxed)) pickFrame = true;
     int requested = live_server::fsrRequest.exchange(-1, std::memory_order_relaxed);
     if (togglePressed) requested = live.enabled ? 0 : 1;
     if (requested >= 0 && bool(requested) != live.enabled) {
