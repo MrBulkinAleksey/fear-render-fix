@@ -152,3 +152,5 @@ The live bridge takes `ambient-occlusion on|off`, `detail-textures on|off`, `bic
 ### Volumetric clouds
 
 Set `[VolumetricClouds] Enabled = 1` or press `Ctrl+Shift+F6` in game. With Sikkmod v3, the effect runs in the original sky and skybox material draws, so the game's geometry and depth testing govern visibility through windows and between buildings. The clouds use FusionFix's coverage and Worley noise, fair-weather density field and multiple-scattering lighting. The sky material's color provides the local palette. `Coverage = 0.4` and `Opacity = 1` control how much sky the clouds cover and how strongly they blend over it. `volumetric-clouds-active` in the log names the first affected draw for each sky material.
+
+`live_set_volumetric_clouds` changes `enabled`, `coverage` and `opacity` individually or together. The changes apply at the next frame boundary for the running game. Read the applied settings in `live_status` under `volumetric_clouds`.

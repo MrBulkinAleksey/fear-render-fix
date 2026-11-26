@@ -3732,6 +3732,30 @@ void EndLightingFrame()
         std::memory_order_relaxed);
 }
 
+void PublishCloudSettings()
+{
+    live_server::PublishCloudSettings({int(cloudsEnabled), int(std::lround(cloudCoverage * 1000.0f)),
+        int(std::lround(cloudOpacity * 1000.0f))});
+}
+
+void EndCloudFrame(bool togglePressed)
+{
+    const auto settings = live_server::TakeCloudSettings();
+    bool enabled = settings.enabled < 0 ? cloudsEnabled : settings.enabled != 0;
+    if (togglePressed) enabled = !cloudsEnabled;
+    const float coverage = settings.coverage < 0 ? cloudCoverage : settings.coverage / 1000.0f;
+    const float opacity = settings.opacity < 0 ? cloudOpacity : settings.opacity / 1000.0f;
+    if (enabled != cloudsEnabled || coverage != cloudCoverage || opacity != cloudOpacity) {
+        cloudsEnabled = enabled;
+        cloudCoverage = coverage;
+        cloudOpacity = opacity;
+        live.reset = true;
+        PublishCloudSettings();
+        Log("status stage=volumetric-clouds enabled=%d coverage=%.3f opacity=%.3f", cloudsEnabled, cloudCoverage, cloudOpacity);
+    }
+    cloudFrameTime = GetTickCount64();
+}
+
 void FrameBoundary(IDirect3DDevice9* device, bool present)
 {
     if (!TryAcquireSRWLockExclusive(&captureLock)) return;
@@ -3768,13 +3792,8 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     EndContactShadowFrame(contactKeyDown && !contactKeyWasDown && foreground == GetCurrentProcessId());
     EndLightingFrame();
     contactKeyWasDown = contactKeyDown;
-    if (cloudsKeyDown && !cloudsKeyWasDown && foreground == GetCurrentProcessId()) {
-        cloudsEnabled = !cloudsEnabled;
-        live.reset = true;
-        Log("status stage=volumetric-clouds enabled=%d", cloudsEnabled);
-    }
+    EndCloudFrame(cloudsKeyDown && !cloudsKeyWasDown && foreground == GetCurrentProcessId());
     cloudsKeyWasDown = cloudsKeyDown;
-    cloudFrameTime = GetTickCount64();
     const bool keyPressed = keyDown && !keyWasDown;
     const bool replayKeyPressed = replayKeyDown && !replayKeyWasDown;
     keyWasDown = keyDown;
@@ -3972,6 +3991,7 @@ DWORD WINAPI Initialize(void* self)
         GetPrivateProfileStringW(L"VolumetricClouds", L"Opacity", L"1", sharpness, 32, path);
         const float opacity = std::wcstof(sharpness, nullptr);
         if (std::isfinite(opacity)) cloudOpacity = std::clamp(opacity, 0.0f, 1.0f);
+        PublishCloudSettings();
         Log("status stage=volumetric-clouds-settings enabled=%d coverage=%.2f opacity=%.2f toggle=Ctrl+Shift+F6",
             cloudsEnabled, cloudCoverage, cloudOpacity);
         GetPrivateProfileStringW(L"Lighting", L"IndirectLight", L"8", sharpness, 32, path);
