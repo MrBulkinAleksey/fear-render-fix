@@ -35,10 +35,27 @@ if not marker.exists() or marker.read_text() != digest:
     marker.write_text(digest)
 PY
 
+# Third-party code for the effects runtime (external/README.md): compiled once into objects, in parallel, and again only
+# when its source changes
+mkdir -p build/external
+zig_cxx() { uv run -q --with ziglang==0.17.1 python -m ziglang c++ -target x86-windows-gnu "$@"; }
+EXTERNAL_INCLUDES="-Iexternal/reshadefx -Iexternal/spirv -Iexternal/stb"
+pids=""
+objects=""
+for source in external/reshadefx/*.cpp src/stb_image.cpp; do
+    object="build/external/$(basename "$source" .cpp).o"
+    objects="$objects $object"
+    if [ ! -f "$object" ] || [ "$source" -nt "$object" ] || [ external/reshadefx/effect_module.hpp -nt "$object" ]; then
+        zig_cxx -std=c++17 -O2 -w $EXTERNAL_INCLUDES -c "$source" -o "$object" &
+        pids="$pids $!"
+    fi
+done
+for pid in $pids; do wait "$pid"; done
+
 uv run --with ziglang==0.17.1 python -m ziglang c++ \
     -target x86-windows-gnu -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Wno-unused-command-line-argument -Ibuild/include -shared src/diagnostics.cpp -luser32 -lws2_32 \
-    -o build/FEAR.RenderDiagnostics.asi
+    -Wno-unused-command-line-argument -Ibuild/include $EXTERNAL_INCLUDES -shared src/diagnostics.cpp $objects \
+    -luser32 -lws2_32 -o build/FEAR.RenderDiagnostics.asi
 
 python3 - <<'PY'
 from pathlib import Path

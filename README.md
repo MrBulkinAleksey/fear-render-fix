@@ -45,6 +45,7 @@ The MCP server uses local port `5052` by default. Pass `--live-port` if the Linu
 - `live_set_fsr` turns FSR on every frame on or off; the status's `fsr` field shows `on`, `off` or `failed`.
 - `live_set_contact_shadows` enables or disables automatic contact shadows. `live_select_contact_shadow_light` takes rounded world coordinates from a `local-light` log record to isolate one light. Call it without coordinates to return to automatic mode. `live_status` reports `contact_shadow_lights` and `contact_shadow_draws` for the previous frame, and `contact_shadow_light` is `null` in automatic mode.
 - `live_set_lighting_effect` controls `indirect_light`, `reflection_filter` and `screen_reflections` for comparisons.
+- `live_set_effects` turns the ReShade FX effects on or off, or reloads them with the ini's current settings.
 - `live_log` reads the render or DXVK log directly from the game.
 - `live_read_memory` reads 1–256 bytes at an RVA inside the readable `FEAR.exe` image.
 - `live_collect` saves the latest completed render log, BMPs and the DXVK log when available in a `live-<pid>-<capture>` folder beside the configured local log.
@@ -150,6 +151,16 @@ The live bridge takes `ambient-occlusion on|off`, `detail-textures on|off`, `bic
 `[Lighting] ReflectionFilter = 1` uses a half-resolution filtered scene source at reflection hits in supported Sikkmod v3 materials. The original SSR trace, mask and environment reflection stay in use. Set it to `0` for the original sampling.
 
 `[Lighting] ScreenReflections = 1` enables the experimental scene-wide opaque SSR (off by default, strength up to 2). The G-buffer records the specular map's colour and gloss. Opaque materials with no specular map use a weak, rough dielectric response. The pass traces against Sikkmod's packed depth at half resolution, filters reflected detail according to roughness and reconstructs the reflection at full resolution before FSR. Supported opaque environment shaders keep their cubemap and use the new SSR. Glass and unrecognized legacy reflection shaders keep Sikkmod's reflections. Live: `screen-reflections on|off`.
+
+### ReShade FX effects
+
+`[Effects] Enabled = 1` runs ReShade FX effects of your own inside the frame, before the HUD and FSR, with Sikkmod's depth. The plugin compiles the `.fx` files listed in `Effects` from `ShaderPath` at run time with ReShade's own compiler (`external/reshadefx`, BSD 3-clause) to SPIR-V and runs them on DXVK's Vulkan device and queue, so effects that need compute shaders work although the game is Direct3D 9 (ReShade itself would run them in its D3D9 mode, without compute). No effect files are part of this package. The runtime (`src/fx_runtime.hpp`) follows ReShade's: textures shared between effects by name, `COLOR` as a copy of the scene before each technique and after every pass that draws into it, render target and compute passes, storage textures, mipmaps, the special uniforms effects use (frame count, frame time, timer, random, ping-pong, date), and effect settings as specialization constants, as ReShade's performance mode makes them. Stencil passes are not supported.
+
+`DEPTH` is Sikkmod's packed depth turned into a float that ReShade's linearisation reads back with `RESHADE_DEPTH_INPUT_IS_REVERSED=0` and `RESHADE_DEPTH_LINEARIZATION_FAR_PLANE = FarPlane` (20000 game units); the plugin sets these definitions. `FovDefinition` names the definition that gets the camera's vertical field of view (iMMERSE reads `_MARTYSMODS_GLOBAL_FOV`). `[Effects.Values]` replaces effect settings by name. With `ReplaceIndirectLight = 1` our indirect light and ambient occlusion (and with them the skin scatter, which runs in their pass) are off while the effects run.
+
+The first frame starts compiling in the background (a few seconds for iMMERSE LAUNCHPAD and RTGI); the log shows `stage=effects` lines with each effect's techniques and passes, or the compiler's errors. A change of the render size reloads the effects. Live: `effects on|off|reload` (MCP `live_set_effects`); `live_status` reports `effects` (`off`, `loading`, `on`, `failed`) and `effect_passes`.
+
+`tests/fx_runtime_test.cpp` runs effects through the runtime on a plain Vulkan device (lavapipe with the validation layer in Docker) with a synthetic scene and checks the result; `tools/fx_probe/fx_probe.cpp` prints what an effect needs from a runtime.
 
 ### Volumetric clouds
 

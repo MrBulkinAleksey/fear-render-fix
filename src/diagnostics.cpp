@@ -18,6 +18,8 @@
 #include "contact_shadows.hpp"
 #include "detail_texture.hpp"
 #include "dxvk_bridge.hpp"
+#include "effects_depth_bytecode.hpp"
+#include "fx_effects.hpp"
 #include "fsr_camera.hpp"
 #include "gbuffer.hpp"
 #include "fsr_client.hpp"
@@ -293,6 +295,14 @@ bool indirectRays = true;
 float indirectRayLength = 300.0f;    // game units (100 = 1 m)
 float indirectRayThickness = 20.0f;  // how far behind a surface a ray still counts as hitting it, game units
 float indirectRayFeedback = 1.0f;    // share of last frame's bounce a hit gives back (0 one bounce)
+// ReShade FX effects on DXVK's Vulkan device before the HUD and FSR (fx_effects.hpp, fx_runtime.hpp)
+bool effectsEnabled = false;
+bool effectsReload = false;
+bool effectsReplaceIndirect = true;  // our indirect light and AO step aside while the effects run
+float effectsFarPlane = 20000.0f;    // game units: the depth the effects see as their far plane
+fx_runtime::Settings effectsSettings;
+std::string effectsFovDefinition = "_MARTYSMODS_GLOBAL_FOV"; // filled with the camera's vertical field of view
+fx_effects::Host effectsHost;
 bool reflectionFilterEnabled = false;
 bool screenReflectionsEnabled = false;
 float screenReflectionStrength = 1.0f;
@@ -516,6 +526,7 @@ HRESULT WINAPI ObserveCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE typ
 void ReleaseLiveDepth();
 void ReleaseIndirect();
 void ReleaseGBuffer();
+void ReleaseEffectsDepth();
 
 HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params)
 {
@@ -524,6 +535,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
     if (device == cas.device) ReleaseCas();
     ReleaseIndirect();
     ReleaseLiveDepth();
+    ReleaseEffectsDepth();
     contactShaders.Reset();
     cloudResources.Reset();
     vertexJitterShaders.Reset();
@@ -2975,6 +2987,220 @@ void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source)
     }
 }
 
+// The depth the effects read: Sikkmod's packed depth turned into the encoding of their RESHADE_DEPTH_* definitions
+struct EffectsDepthTarget {
+    IDirect3DDevice9* device = nullptr;
+    IDirect3DTexture9* texture = nullptr;
+    IDirect3DSurface9* surface = nullptr;
+    IDirect3DPixelShader9* shader = nullptr;
+    UINT width = 0, height = 0;
+    bool failed = false;
+};
+EffectsDepthTarget effectsDepth;
+LARGE_INTEGER effectsLastFrame{};
+unsigned effectsErrors = 0;
+
+void ReleaseEffectsDepth()
+{
+    if (effectsDepth.surface) IDirect3DSurface9_Release(effectsDepth.surface);
+    if (effectsDepth.texture) IDirect3DTexture9_Release(effectsDepth.texture);
+    if (effectsDepth.shader) IDirect3DPixelShader9_Release(effectsDepth.shader);
+    effectsDepth = {};
+}
+
+bool PrepareEffectsDepth(IDirect3DDevice9* device, UINT width, UINT height)
+{
+    if (effectsDepth.device == device && effectsDepth.width == width && effectsDepth.height == height) return !effectsDepth.failed;
+    ReleaseEffectsDepth();
+    effectsDepth.device = device;
+    effectsDepth.width = width;
+    effectsDepth.height = height;
+    HRESULT result = IDirect3DDevice9_CreateTexture(device, width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F,
+        D3DPOOL_DEFAULT, &effectsDepth.texture, nullptr);
+    if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(effectsDepth.texture, 0, &effectsDepth.surface);
+    if (SUCCEEDED(result)) result = IDirect3DDevice9_CreatePixelShader(device, EffectsDepthPixelShader, &effectsDepth.shader);
+    if (FAILED(result)) {
+        Log("error stage=effects-depth-create hresult=0x%08X", unsigned(result));
+        effectsDepth.failed = true;
+    }
+    return !effectsDepth.failed;
+}
+
+// The camera's vertical field of view in degrees, from the projection
+double VerticalFieldOfView(const fsr_live::Camera& camera)
+{
+    const auto& w = camera.viewProjection[3];
+    const double forwardSquared = fsr_live::Dot3(w, w);
+    auto axis = camera.viewProjection[1];
+    const double offset = fsr_live::Dot3(axis, w) / forwardSquared;
+    for (unsigned j = 0; j < 3; ++j) axis[j] -= offset * w[j];
+    const double scale = fsr_live::Dot3(axis, axis);
+    return scale > 1e-12 ? 2.0 * std::atan(std::sqrt(forwardSquared / scale)) * 57.29577951308232 : 60.0;
+}
+
+std::string Utf8Of(const std::wstring& text)
+{
+    if (text.empty()) return {};
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), int(text.size()), nullptr, 0, nullptr, nullptr);
+    std::string result(size_t(std::max(size, 0)), '\0');
+    if (size > 0) WideCharToMultiByte(CP_UTF8, 0, text.c_str(), int(text.size()), result.data(), size, nullptr, nullptr);
+    return result;
+}
+
+// "a, b,c" into trimmed items
+std::vector<std::string> SplitList(const std::string& text)
+{
+    std::vector<std::string> items;
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t end = text.find(',', start);
+        if (end == std::string::npos) end = text.size();
+        std::string item = text.substr(start, end - start);
+        while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
+        while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
+        if (!item.empty()) items.push_back(item);
+        start = end + 1;
+    }
+    return items;
+}
+
+// The ini's [Effects] and [Effects.Values]; paths are relative to the game's folder
+void ReadEffectsSettings(const wchar_t* ini)
+{
+    wchar_t text[2048]{};
+    effectsEnabled = GetPrivateProfileIntW(L"Effects", L"Enabled", 0, ini) != 0;
+    effectsReplaceIndirect = GetPrivateProfileIntW(L"Effects", L"ReplaceIndirectLight", 1, ini) != 0;
+    GetPrivateProfileStringW(L"Effects", L"FarPlane", L"20000", text, 2048, ini);
+    // ('far' is a macro of windows.h)
+    const float farPlane = std::wcstof(text, nullptr);
+    effectsFarPlane = std::isfinite(farPlane) ? std::clamp(farPlane, 100.0f, 1000000.0f) : 20000.0f;
+    wchar_t game[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, game, MAX_PATH);
+    const std::filesystem::path folder = length ? std::filesystem::path(game).parent_path() : std::filesystem::path();
+    GetPrivateProfileStringW(L"Effects", L"ShaderPath", L"reshade-shaders\\Shaders\\iMMERSE", text, 2048, ini);
+    effectsSettings.shaderDirectory = folder / text;
+    GetPrivateProfileStringW(L"Effects", L"TexturePath", L"reshade-shaders\\Textures\\iMMERSE", text, 2048, ini);
+    effectsSettings.textureDirectory = folder / text;
+    GetPrivateProfileStringW(L"Effects", L"Effects", L"MartysMods_LAUNCHPAD.fx, MartysMods_RTGI_DIFFUSE.fx", text, 2048, ini);
+    effectsSettings.effects = SplitList(Utf8Of(text));
+    GetPrivateProfileStringW(L"Effects", L"FovDefinition", L"_MARTYSMODS_GLOBAL_FOV", text, 2048, ini);
+    effectsFovDefinition = Utf8Of(text);
+    GetPrivateProfileStringW(L"Effects", L"Definitions", L"", text, 2048, ini);
+    effectsSettings.definitions.clear();
+    for (const auto& item : SplitList(Utf8Of(text))) {
+        const size_t equals = item.find('=');
+        effectsSettings.definitions.emplace_back(item.substr(0, equals), equals == std::string::npos ? "1" : item.substr(equals + 1));
+    }
+    // Each key of [Effects.Values] is a setting's name, its value what the effect gets instead of its default
+    std::vector<wchar_t> section(32768);
+    const DWORD size = GetPrivateProfileSectionW(L"Effects.Values", section.data(), DWORD(section.size()), ini);
+    effectsSettings.values.clear();
+    for (const wchar_t* entry = section.data(); size && *entry; entry += std::wcslen(entry) + 1) {
+        const std::string line = Utf8Of(entry);
+        const size_t equals = line.find('=');
+        if (equals == std::string::npos || line[0] == ';') continue;
+        auto key = line.substr(0, equals);
+        while (!key.empty() && key.back() == ' ') key.pop_back();
+        auto value = line.substr(equals + 1);
+        while (!value.empty() && value.front() == ' ') value.erase(value.begin());
+        effectsSettings.values[key] = value;
+    }
+    Log("status stage=effects-settings enabled=%d effects=%u far=%.0f replace_indirect=%d values=%u shaders=\"%s\"",
+        effectsEnabled, unsigned(effectsSettings.effects.size()), effectsFarPlane, effectsReplaceIndirect,
+        unsigned(effectsSettings.values.size()), fx_runtime::Utf8(effectsSettings.shaderDirectory).c_str());
+}
+
+// The effects on the finished scene, before the HUD and FSR
+void ApplyEffects(IDirect3DDevice9* device, IDirect3DSurface9* source)
+{
+    for (const auto& line : effectsHost.TakeLog()) Log("status stage=effects %s", line.c_str());
+    if (!effectsEnabled) {
+        if (effectsHost.Current() != fx_effects::State::off) {
+            effectsHost.Unload();
+            Log("status stage=effects unloaded");
+        }
+        return;
+    }
+    if (!source || !live.packedDepth || !live.cameraSeen || !std::isfinite(live.clipDepthScale) || live.clipDepthScale <= 0) return;
+    if (!effectsHost.Init(device)) {
+        Log("error stage=effects reason=\"%s\"", effectsHost.failure.c_str());
+        effectsEnabled = false;
+        return;
+    }
+    D3DSURFACE_DESC desc{}, depthDesc{};
+    if (FAILED(IDirect3DSurface9_GetDesc(source, &desc)) || FAILED(IDirect3DTexture9_GetLevelDesc(live.packedDepth, 0, &depthDesc)) ||
+        depthDesc.Width != desc.Width || depthDesc.Height != desc.Height || depthDesc.Format != D3DFMT_A8R8G8B8) return;
+    fsr_live::Camera camera{};
+    try {
+        camera = fsr_live::RecoverCamera(live.camera);
+    } catch (const std::runtime_error&) {
+        return;
+    }
+
+    const auto state = effectsHost.Current();
+    if (state == fx_effects::State::failed && !effectsReload) return;
+    if (state == fx_effects::State::off || effectsReload ||
+        (state == fx_effects::State::ready && (effectsHost.Width() != desc.Width || effectsHost.Height() != desc.Height))) {
+        dxvk_bridge::GameImage image;
+        if (!dxvk_bridge::GetGameImage(source, image)) {
+            Log("error stage=effects reason=\"no DXVK image for the scene\"");
+            effectsEnabled = false;
+            return;
+        }
+        fx_runtime::Settings settings = effectsSettings;
+        char value[32];
+        std::snprintf(value, sizeof(value), "%.1f", effectsFarPlane);
+        settings.definitions.emplace_back("RESHADE_DEPTH_INPUT_IS_REVERSED", "0");
+        settings.definitions.emplace_back("RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN", "0");
+        settings.definitions.emplace_back("RESHADE_DEPTH_INPUT_IS_LOGARITHMIC", "0");
+        settings.definitions.emplace_back("RESHADE_DEPTH_LINEARIZATION_FAR_PLANE", value);
+        const double fov = VerticalFieldOfView(camera);
+        std::snprintf(value, sizeof(value), "%.2f", fov);
+        if (!effectsFovDefinition.empty()) settings.definitions.emplace_back(effectsFovDefinition, value);
+        Log("status stage=effects loading size=%ux%u format=%d fov=%.2f", desc.Width, desc.Height, int(image.info.format), fov);
+        effectsHost.StartLoad(settings, desc.Width, desc.Height, image.info.format);
+        effectsReload = false;
+        effectsErrors = 0;
+        return;
+    }
+    if (state != fx_effects::State::ready) return;
+
+    // The depth, drawn with the scene still bound and the game's state kept around it
+    IDirect3DSurface9* bound = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &bound)) || !bound) return;
+    const bool sceneBound = bound == source;
+    IDirect3DSurface9_Release(bound);
+    if (!sceneBound || !PrepareSceneFilter(device, desc) || !PrepareEffectsDepth(device, desc.Width, desc.Height)) return;
+    D3DVIEWPORT9 previous{};
+    if (FAILED(IDirect3DDevice9_GetViewport(device, &previous)) || FAILED(IDirect3DStateBlock9_Capture(cas.state))) return;
+    SetScenePassStates(device);
+    BindSceneSampler(device, 1, reinterpret_cast<IDirect3DBaseTexture9*>(live.packedDepth), D3DTEXF_POINT, FALSE);
+    const float constants[3][4] = {
+        {1.0f / desc.Width, 1.0f / desc.Height, live.clipDepthScale, float(camera.zIntercept)},
+        {},
+        {float(camera.zFromW), 0, 0, effectsFarPlane},
+    };
+    IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 3);
+    const HRESULT drawn = DrawScenePass(device, effectsDepth.shader, effectsDepth.surface, desc.Width, desc.Height);
+    original.SetTexture(device, 1, nullptr);
+    original.SetRenderTarget(device, 0, source);
+    IDirect3DStateBlock9_Apply(cas.state);
+    IDirect3DDevice9_SetViewport(device, &previous);
+    if (FAILED(drawn)) {
+        if (effectsErrors++ < 5) Log("error stage=effects-depth hresult=0x%08X", unsigned(drawn));
+        return;
+    }
+
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const double ms = effectsLastFrame.QuadPart && live.frequency.QuadPart
+        ? double(now.QuadPart - effectsLastFrame.QuadPart) * 1000.0 / double(live.frequency.QuadPart) : 16.6;
+    effectsLastFrame = now;
+    if (!effectsHost.Run(source, effectsDepth.texture, float(std::clamp(ms, 0.1, 250.0)))) {
+        if (effectsErrors++ < 5) Log("error stage=effects-run reason=\"%s\"", effectsHost.failure.c_str());
+    }
+}
+
 bool PrepareContactConstants(const LocalLightTransforms& light, IDirect3DTexture9* packedDepth, float clipDepthScale)
 {
     D3DSURFACE_DESC depth{};
@@ -3412,13 +3638,21 @@ void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const R
 }
 
 void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source);
+void ApplyEffects(IDirect3DDevice9* device, IDirect3DSurface9* source);
 
 // The scene is finished. FSR writes its output or CAS sharpens the original scene in place before the HUD.
 void LiveSceneEnd(IDirect3DDevice9* device)
 {
     live.sceneCopied = false;
     IDirect3DSurface9* source = live.backBuffer;
+    // While the effects run they take the place of our indirect light and ambient occlusion
+    const bool takeOver = effectsReplaceIndirect && effectsEnabled && effectsHost.Current() == fx_effects::State::ready;
+    const bool bounce = indirectLightEnabled, occlusion = occlusionEnabled;
+    if (takeOver) indirectLightEnabled = occlusionEnabled = false;
     ApplySceneLighting(device, source);
+    indirectLightEnabled = bounce;
+    occlusionEnabled = occlusion;
+    ApplyEffects(device, source);
     if (LiveActive()) LiveEvaluate(device, source);
     else live.evaluated = true;
     if (!LiveWroteOutput() && casStrength > 0.0f) ApplySceneFilter(device, source);
@@ -3678,6 +3912,13 @@ void EndLightingFrame()
     };
     toggle(live_server::occlusionRequest, occlusionEnabled, "ambient-occlusion");
     toggle(live_server::indirectRaysRequest, indirectRays, "indirect-rays");
+    if (const int wanted = live_server::effectsRequest.exchange(-1, std::memory_order_relaxed); wanted >= 0) {
+        effectsEnabled = wanted != 0;
+        effectsReload = wanted == 2;
+        Log("status stage=effects enabled=%d reload=%d", effectsEnabled, effectsReload);
+    }
+    live_server::effectsStatus.store(unsigned(effectsHost.Current()) | unsigned(effectsHost.Passes() << 4),
+        std::memory_order_relaxed);
     if (live_server::indirectRayTuneReady.exchange(false, std::memory_order_acquire)) {
         const auto& t = live_server::indirectRayTune;
         indirectRayLength = t[0];
@@ -4015,6 +4256,7 @@ DWORD WINAPI Initialize(void* self)
         PublishCloudSettings();
         Log("status stage=volumetric-clouds-settings enabled=%d coverage=%.2f opacity=%.2f toggle=Ctrl+Shift+F6",
             cloudsEnabled, cloudCoverage, cloudOpacity);
+        ReadEffectsSettings(path);
         GetPrivateProfileStringW(L"Lighting", L"IndirectLight", L"8", sharpness, 32, path);
         const float indirect = std::wcstof(sharpness, nullptr);
         indirectLightEnabled = std::isfinite(indirect) && indirect > 0.0f;

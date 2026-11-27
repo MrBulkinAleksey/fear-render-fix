@@ -253,6 +253,15 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
         return live_state(live_port, f"{effect.replace('_', '-')} {'on' if enabled else 'off'}")
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
+    def live_set_effects(enabled: bool = True, reload: bool = False) -> dict[str, Any]:
+        """Turn the ReShade FX effects on or off, or reload them (compiles again with the current settings and turns them
+        on). live_status shows effects: off, loading, on or failed, and effect_passes."""
+        if "effects" not in live_state(live_port):
+            raise ToolError("The running F.E.A.R. plugin needs an update to control the effects")
+        command = "effects reload" if reload else f"effects {'on' if enabled else 'off'}"
+        return live_state(live_port, command)
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
     def live_set_indirect_rays(
         enabled: bool | None = None, length: float | None = None, thickness: float | None = None,
         feedback: float | None = None,

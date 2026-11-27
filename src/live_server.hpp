@@ -62,6 +62,8 @@ inline std::atomic<int> indirectStrengthRequest = -1;
 inline std::atomic<int> occlusionStrengthRequest = -1;
 inline std::atomic<int> occlusionRadiusRequest = -1;
 inline std::atomic<int> occlusionThinRequest = -1;
+inline std::atomic<int> effectsRequest = -1;       // 0 off, 1 on, 2 reload (and on)
+inline std::atomic<unsigned> effectsStatus = 0;     // fx_effects::State in the low 4 bits, passes above
 inline std::atomic<int> indirectRaysRequest = -1;  // 1 rays marched through the depth, 0 the taps around the pixel
 // indirect-ray: length, thickness, feedback; read by the render thread once ready
 inline std::array<float, 3> indirectRayTune{};
@@ -285,13 +287,18 @@ inline void SendStatus(SOCKET client, bool accepted, bool includeClouds = false)
             clouds.enabled ? "true" : "false", clouds.coverage / 1000, clouds.coverage % 1000,
             clouds.opacity / 1000, clouds.opacity % 1000);
     }
-    char json[1024];
+    const unsigned effects = effectsStatus.load(std::memory_order_relaxed);
+    static const char* const effectStates[4] = {"off", "loading", "on", "failed"};
+    char effectFields[64]{};
+    std::snprintf(effectFields, sizeof(effectFields), ",\"effects\":\"%s\",\"effect_passes\":%u", effectStates[effects & 3],
+        effects >> 4);
+    char json[1200];
     const int bytes = std::snprintf(json, sizeof(json),
         "{\"process_id\":%u,\"capture_state\":\"%s\",\"capture_id\":%u,\"snapshots\":%u,"
         "\"accepted\":%s,\"last_frame_ms\":%lld,\"image_base\":\"0x%08X\",\"image_size\":%u,\"fsr\":\"%s\","
         "\"contact_shadows\":%s,\"contact_shadow_draws\":%u,\"contact_shadow_lights\":%u,\"contact_shadow_light\":%s,"
         "\"indirect_light\":%s,\"reflection_filter\":%s,\"ambient_occlusion\":%s,\"temporal_noise\":%s,"
-        "\"object_motion\":%s,\"detail_textures\":%s,\"screen_reflections\":%s,\"indirect_rays\":%s%s}",
+        "\"object_motion\":%s,\"detail_textures\":%s,\"screen_reflections\":%s,\"indirect_rays\":%s%s%s}",
         unsigned(GetCurrentProcessId()), phase, unsigned(capture >> 32), unsigned(capture), accepted ? "true" : "false",
         tick ? static_cast<long long>(GetTickCount() - tick) : -1ll,
         static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(imageBase)), imageSize,
@@ -299,7 +306,7 @@ inline void SendStatus(SOCKET client, bool accepted, bool includeClouds = false)
         unsigned(contactShadows >> 1), unsigned(contactShadows >> 33), light,
         lighting & 1 ? "true" : "false", lighting & 2 ? "true" : "false", lighting & 4 ? "true" : "false",
         lighting & 8 ? "true" : "false", lighting & 16 ? "true" : "false", lighting & 32 ? "true" : "false",
-        lighting & 64 ? "true" : "false", lighting & 128 ? "true" : "false", cloudFields);
+        lighting & 64 ? "true" : "false", lighting & 128 ? "true" : "false", effectFields, cloudFields);
     if (bytes > 0 && bytes < int(sizeof(json)) && SendHeader(client, static_cast<DWORD>(bytes))) {
         Send(client, json, static_cast<DWORD>(bytes));
     }
@@ -479,6 +486,9 @@ inline void Serve(SOCKET client)
                 (radius ? occlusionRadiusRequest : occlusionThinRequest).store(int(value * 1000 + 0.5), std::memory_order_relaxed);
                 SendStatus(client, true);
             }
+        } else if (command == "effects on" || command == "effects off" || command == "effects reload") {
+            effectsRequest.store(command == "effects off" ? 0 : command == "effects on" ? 1 : 2, std::memory_order_relaxed);
+            SendStatus(client, true);
         } else if (command == "indirect-rays on" || command == "indirect-rays off") {
             indirectRaysRequest.store(command == "indirect-rays on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);
