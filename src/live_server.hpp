@@ -380,7 +380,7 @@ inline void Serve(SOCKET client)
     DWORD timeout = 2500;
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
     setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-    char buffer[128];
+    char buffer[1024];  // long enough for an effects-list of several file names
     for (size_t i = 0; i < sizeof(buffer); ++i) {
         if (recv(client, buffer + i, 1, 0) != 1) return;
         if (buffer[i] != '\n') continue;
