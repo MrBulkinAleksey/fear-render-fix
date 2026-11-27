@@ -3136,8 +3136,24 @@ IDirect3DTexture9* DrawEffectsDepth(IDirect3DDevice9* device, IDirect3DSurface9*
     if (!sceneBound || !PrepareSceneFilter(device, desc) || !PrepareEffectsDepth(device, desc.Width, desc.Height)) return nullptr;
     D3DVIEWPORT9 previous{};
     if (FAILED(IDirect3DDevice9_GetViewport(device, &previous)) || FAILED(IDirect3DStateBlock9_Capture(cas.state))) return nullptr;
+    // What the game left bound: further render targets (the packed depth may still be one of them) and sampler 1's
+    // mip clamp and bias, which a 1-level texture read at level 0 does not survive. The probe logs them.
+    IDirect3DSurface9* extraTargets[3]{};
+    for (DWORD index = 1; index < 4; ++index) IDirect3DDevice9_GetRenderTarget(device, index, &extraTargets[index - 1]);
+    DWORD maxMip = 0, lodBias = 0, addressW = 0;
+    IDirect3DDevice9_GetSamplerState(device, 1, D3DSAMP_MAXMIPLEVEL, &maxMip);
+    IDirect3DDevice9_GetSamplerState(device, 1, D3DSAMP_MIPMAPLODBIAS, &lodBias);
+    IDirect3DDevice9_GetSamplerState(device, 1, D3DSAMP_ADDRESSW, &addressW);
+    IDirect3DSurface9* packedSurface = nullptr;
+    IDirect3DTexture9_GetSurfaceLevel(live.packedDepth, 0, &packedSurface);
+    bool packedBound = false;
+    for (auto* target : extraTargets) packedBound |= target && target == packedSurface;
+    for (DWORD index = 1; index < 4; ++index) if (extraTargets[index - 1]) original.SetRenderTarget(device, index, nullptr);
     SetScenePassStates(device);
     BindSceneSampler(device, 1, reinterpret_cast<IDirect3DBaseTexture9*>(live.packedDepth), D3DTEXF_POINT, FALSE);
+    IDirect3DDevice9_SetSamplerState(device, 1, D3DSAMP_MAXMIPLEVEL, 0);
+    IDirect3DDevice9_SetSamplerState(device, 1, D3DSAMP_MIPMAPLODBIAS, 0);
+    IDirect3DDevice9_SetSamplerState(device, 1, D3DSAMP_ADDRESSW, D3DTADDRESS_CLAMP);
     const float constants[3][4] = {
         {1.0f / desc.Width, 1.0f / desc.Height, live.clipDepthScale, float(camera.zIntercept)},
         {},
@@ -3147,9 +3163,15 @@ IDirect3DTexture9* DrawEffectsDepth(IDirect3DDevice9* device, IDirect3DSurface9*
     const HRESULT drawn = DrawScenePass(device, effectsDepth.shader, effectsDepth.surface, desc.Width, desc.Height);
     original.SetTexture(device, 1, nullptr);
     original.SetRenderTarget(device, 0, source);
+    for (DWORD index = 1; index < 4; ++index) {
+        if (!extraTargets[index - 1]) continue;
+        original.SetRenderTarget(device, index, extraTargets[index - 1]);
+        IDirect3DSurface9_Release(extraTargets[index - 1]);
+    }
     IDirect3DStateBlock9_Apply(cas.state);
     IDirect3DDevice9_SetViewport(device, &previous);
     if (FAILED(drawn)) {
+        if (packedSurface) IDirect3DSurface9_Release(packedSurface);
         static unsigned reported = 0;
         if (reported++ < 5) Log("error stage=effects-depth hresult=0x%08X", unsigned(drawn));
         return nullptr;
@@ -3179,7 +3201,35 @@ IDirect3DTexture9* DrawEffectsDepth(IDirect3DDevice9* device, IDirect3DSurface9*
             Log("error stage=effects-depth-probe");
         }
         if (copy) IDirect3DSurface9_Release(copy);
+        // The packed depth itself at this moment, and what was bound around it
+        D3DSURFACE_DESC packedDesc{};
+        IDirect3DSurface9* packedCopy = nullptr;
+        char packed[200]{};
+        if (packedSurface && SUCCEEDED(IDirect3DSurface9_GetDesc(packedSurface, &packedDesc)) &&
+            SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(device, packedDesc.Width, packedDesc.Height, packedDesc.Format,
+                D3DPOOL_SYSTEMMEM, &packedCopy, nullptr)) &&
+            SUCCEEDED(original.GetRenderTargetData(device, packedSurface, packedCopy))) {
+            D3DLOCKED_RECT locked{};
+            if (SUCCEEDED(IDirect3DSurface9_LockRect(packedCopy, &locked, nullptr, D3DLOCK_READONLY))) {
+                int used = 0;
+                const float points[3][2] = {{0.5f, 0.5f}, {0.25f, 0.25f}, {0.75f, 0.75f}};
+                for (const auto& point : points) {
+                    const UINT x = UINT(point[0] * packedDesc.Width), y = UINT(point[1] * packedDesc.Height);
+                    const DWORD texel = reinterpret_cast<const DWORD*>(static_cast<const char*>(locked.pBits) + y * locked.Pitch)[x];
+                    used += std::snprintf(packed + used, sizeof(packed) - size_t(used), " %08lX", static_cast<unsigned long>(texel));
+                }
+                IDirect3DSurface9_UnlockRect(packedCopy);
+            }
+        } else {
+            std::snprintf(packed, sizeof(packed), " unreadable");
+        }
+        if (packedCopy) IDirect3DSurface9_Release(packedCopy);
+        Log("status stage=effects-depth-probe packed:%s packed_bound_as_target=%d extra_targets=%d%d%d max_mip=%lu lod_bias=%08lX "
+            "address_w=%lu", packed, packedBound, extraTargets[0] != nullptr, extraTargets[1] != nullptr,
+            extraTargets[2] != nullptr, static_cast<unsigned long>(maxMip), static_cast<unsigned long>(lodBias),
+            static_cast<unsigned long>(addressW));
     }
+    if (packedSurface) IDirect3DSurface9_Release(packedSurface);
     return effectsDepth.texture;
 }
 
