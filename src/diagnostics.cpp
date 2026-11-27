@@ -2327,6 +2327,14 @@ struct LiveFsr {
     UINT width = 0;
     UINT height = 0;
     IDirect3DTexture9* packedDepth = nullptr;
+    // Sikkmod's packed depth is only whole while its lights are drawn: by the end of the scene the texture can be
+    // overwritten (all white in the game's corridors). A copy taken at the frame's first ShadowBlur draw is what the
+    // scene-end passes (indirect light, FSR, effects) read; contact shadows run during the light passes and keep
+    // the original.
+    IDirect3DTexture9* sceneDepth = nullptr;
+    IDirect3DSurface9* sceneDepthSurface = nullptr;
+    bool sceneDepthFresh = false;  // copied this frame
+    bool sceneDepthFailed = false;
     float clipDepthScale = 0.0f;
     fsr_live::CameraConstants camera{};
     bool cameraSeen = false;
@@ -2365,6 +2373,11 @@ void ReleaseLiveDepth()
 {
     if (live.packedDepth) IDirect3DTexture9_Release(live.packedDepth);
     live.packedDepth = nullptr;
+    if (live.sceneDepthSurface) IDirect3DSurface9_Release(live.sceneDepthSurface);
+    if (live.sceneDepth) IDirect3DTexture9_Release(live.sceneDepth);
+    live.sceneDepthSurface = nullptr;
+    live.sceneDepth = nullptr;
+    live.sceneDepthFresh = live.sceneDepthFailed = false;
     if (contactDepthFallback) IDirect3DTexture9_Release(contactDepthFallback);
     contactDepthFallback = nullptr;
     contactConstantsReady = false;
@@ -2481,8 +2494,54 @@ void CaptureContactDepthEncoder(IDirect3DDevice9* device)
     IDirect3DSurface9_Release(target);
 }
 
+// The packed depth into the copy the scene-end passes read, once per frame at the first ShadowBlur draw
+void CopySceneDepth(IDirect3DDevice9* device)
+{
+    live.sceneDepthFresh = true;
+    D3DSURFACE_DESC desc{};
+    IDirect3DSurface9* packed = nullptr;
+    if (FAILED(IDirect3DTexture9_GetLevelDesc(live.packedDepth, 0, &desc)) ||
+        FAILED(IDirect3DTexture9_GetSurfaceLevel(live.packedDepth, 0, &packed))) {
+        live.sceneDepthFresh = false;
+        return;
+    }
+    D3DSURFACE_DESC copyDesc{};
+    if (live.sceneDepth && (FAILED(IDirect3DTexture9_GetLevelDesc(live.sceneDepth, 0, &copyDesc)) ||
+            copyDesc.Width != desc.Width || copyDesc.Height != desc.Height || copyDesc.Format != desc.Format)) {
+        if (live.sceneDepthSurface) IDirect3DSurface9_Release(live.sceneDepthSurface);
+        IDirect3DTexture9_Release(live.sceneDepth);
+        live.sceneDepthSurface = nullptr;
+        live.sceneDepth = nullptr;
+    }
+    HRESULT result = S_OK;
+    if (!live.sceneDepth) {
+        result = IDirect3DDevice9_CreateTexture(device, desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, desc.Format,
+            D3DPOOL_DEFAULT, &live.sceneDepth, nullptr);
+        if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(live.sceneDepth, 0, &live.sceneDepthSurface);
+    }
+    if (SUCCEEDED(result)) result = original.StretchRect(device, packed, nullptr, live.sceneDepthSurface, nullptr, D3DTEXF_NONE);
+    IDirect3DSurface9_Release(packed);
+    if (FAILED(result)) {
+        live.sceneDepthFresh = false;
+        live.sceneDepthFailed = true;
+        Log("error stage=scene-depth-copy hresult=0x%08X", unsigned(result));
+    }
+}
+
+// The packed depth as the scene-end passes read it: this frame's copy, or the game's texture when there was none
+IDirect3DTexture9* SceneDepth()
+{
+    return live.sceneDepthFresh && live.sceneDepth ? live.sceneDepth : live.packedDepth;
+}
+
 void LiveProbe(IDirect3DDevice9* device)
 {
+    if (live.packedDepth && !live.sceneDepthFresh && !live.sceneDepthFailed && !live.evaluated) {
+        IDirect3DPixelShader9* shader = nullptr;
+        if (SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &shader)) && shader &&
+            LookupShader(shader).hash == shader_bytecode::SikkmodShadowBlur)
+            CopySceneDepth(device);
+    }
     const bool wantsInputs = LiveActive() || indirectLightEnabled || occlusionEnabled || contactEnabled || screenReflectionsEnabled;
     const bool wantsCamera = wantsInputs && !live.cameraSeen;
     const bool wantsFallback = (contactEnabled || screenReflectionsEnabled) && !live.packedDepth && !contactDepthFallback;
@@ -2928,7 +2987,7 @@ void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source)
     const bool indirectLighting = (indirectLightEnabled || occlusionEnabled) && live.packedDepth;
     const bool reflections = screenReflectionsEnabled && gbufferTargets.specularWritten;
     if (!live.cameraSeen || (!indirectLighting && !reflections)) return;
-    auto* depth = live.packedDepth ? live.packedDepth : contactDepthFallback;
+    auto* depth = live.packedDepth ? SceneDepth() : contactDepthFallback;
     const float depthScale = live.packedDepth ? live.clipDepthScale : contactDepthFallbackScale;
     D3DSURFACE_DESC depthDesc{};
     if (!depth || !std::isfinite(depthScale) || depthScale <= 0 ||
@@ -3145,12 +3204,12 @@ IDirect3DTexture9* DrawEffectsDepth(IDirect3DDevice9* device, IDirect3DSurface9*
     IDirect3DDevice9_GetSamplerState(device, 1, D3DSAMP_MIPMAPLODBIAS, &lodBias);
     IDirect3DDevice9_GetSamplerState(device, 1, D3DSAMP_ADDRESSW, &addressW);
     IDirect3DSurface9* packedSurface = nullptr;
-    IDirect3DTexture9_GetSurfaceLevel(live.packedDepth, 0, &packedSurface);
+    IDirect3DTexture9_GetSurfaceLevel(SceneDepth(), 0, &packedSurface);
     bool packedBound = false;
     for (auto* target : extraTargets) packedBound |= target && target == packedSurface;
     for (DWORD index = 1; index < 4; ++index) if (extraTargets[index - 1]) original.SetRenderTarget(device, index, nullptr);
     SetScenePassStates(device);
-    BindSceneSampler(device, 1, reinterpret_cast<IDirect3DBaseTexture9*>(live.packedDepth), D3DTEXF_POINT, FALSE);
+    BindSceneSampler(device, 1, reinterpret_cast<IDirect3DBaseTexture9*>(SceneDepth()), D3DTEXF_POINT, FALSE);
     IDirect3DDevice9_SetSamplerState(device, 1, D3DSAMP_MAXMIPLEVEL, 0);
     IDirect3DDevice9_SetSamplerState(device, 1, D3DSAMP_MIPMAPLODBIAS, 0);
     IDirect3DDevice9_SetSamplerState(device, 1, D3DSAMP_ADDRESSW, D3DTADDRESS_CLAMP);
@@ -3224,8 +3283,8 @@ IDirect3DTexture9* DrawEffectsDepth(IDirect3DDevice9* device, IDirect3DSurface9*
             std::snprintf(packed, sizeof(packed), " unreadable");
         }
         if (packedCopy) IDirect3DSurface9_Release(packedCopy);
-        Log("status stage=effects-depth-probe packed:%s packed_bound_as_target=%d extra_targets=%d%d%d max_mip=%lu lod_bias=%08lX "
-            "address_w=%lu", packed, packedBound, extraTargets[0] != nullptr, extraTargets[1] != nullptr,
+        Log("status stage=effects-depth-probe copy=%d packed:%s packed_bound_as_target=%d extra_targets=%d%d%d max_mip=%lu lod_bias=%08lX "
+            "address_w=%lu", live.sceneDepthFresh && live.sceneDepth, packed, packedBound, extraTargets[0] != nullptr, extraTargets[1] != nullptr,
             extraTargets[2] != nullptr, static_cast<unsigned long>(maxMip), static_cast<unsigned long>(lodBias),
             static_cast<unsigned long>(addressW));
     }
@@ -3898,7 +3957,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
     IDirect3DTexture9* objectMotion = motion.written && motion.texture && motion.width == live.width &&
         motion.height == live.height ? motion.texture : nullptr;
     live.bridge->Flush();
-    const bool submitted = live.bridge->SubmitFrame(source, live.packedDepth, objectMotion, target, value);
+    const bool submitted = live.bridge->SubmitFrame(source, SceneDepth(), objectMotion, target, value);
     if (scaled) IDirect3DSurface9_Release(target);
     if (!submitted) {
         static unsigned reported = 0;
@@ -3989,6 +4048,7 @@ void LiveEndFrame(bool togglePressed)
     gbufferTargets.skinnedDraws = 0;
     live.evaluated = false;
     live.sceneCopied = false;
+    live.sceneDepthFresh = false;
     live.previousWroteOutput = live.wroteOutput;
     live.wroteOutput = false;
     live.jitter = false;
