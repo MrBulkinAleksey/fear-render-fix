@@ -33,6 +33,7 @@
 #include "surface_dump.hpp"
 #include "temporal_noise.hpp"
 #include "vertex_jitter.hpp"
+#include "volumetric_clouds.hpp"
 
 namespace {
 
@@ -154,6 +155,7 @@ bool replayKeyWasDown = false;
 bool fsrKeyWasDown = false;
 bool anisotropyKeyWasDown = false;
 bool contactKeyWasDown = false;
+bool cloudsKeyWasDown = false;
 bool requestSeen = false;
 ReplayCapture replayCapture;
 std::array<MaterialSample, 32> materialSamples;
@@ -171,6 +173,11 @@ std::uint64_t contactTarget = live_server::AllContactLights;
 std::array<std::array<float, 3>, 256> contactSources{};
 unsigned contactSourceCount = 0;
 contact_shadows::Shaders contactShaders;
+volumetric_clouds::Resources cloudResources;
+bool cloudsEnabled = false;
+float cloudCoverage = 0.4f;
+float cloudOpacity = 1.0f;
+ULONGLONG cloudFrameTime = 0;
 vertex_jitter::Shaders vertexJitterShaders;
 temporal_noise::Shaders noiseShaders;
 detail_texture::Shaders detailShaders;
@@ -513,6 +520,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
     ReleaseIndirect();
     ReleaseLiveDepth();
     contactShaders.Reset();
+    cloudResources.Reset();
     vertexJitterShaders.Reset();
     noiseShaders.Reset();
     detailShaders.Reset();
@@ -1451,6 +1459,14 @@ private:
     static void AfterCopy(IDirect3DDevice9* device);
 };
 
+class CloudDraw {
+public:
+    explicit CloudDraw(IDirect3DDevice9* device);
+
+private:
+    volumetric_clouds::Binding binding_;
+};
+
 class ContactDraw {
 public:
     explicit ContactDraw(IDirect3DDevice9* device);
@@ -1740,6 +1756,7 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
     const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
+    const CloudDraw clouds(device);
     const HRESULT drawn = original.DrawPrimitive(device, type, start, count);
     Pick(device, [&] { original.DrawPrimitive(device, type, start, count); });
     return drawn;
@@ -1760,6 +1777,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
+    const CloudDraw clouds(device);
     const HRESULT drawn = original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
     Pick(device, [&] { original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });
     return drawn;
@@ -1780,6 +1798,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
     const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
+    const CloudDraw clouds(device);
     const HRESULT drawn = original.DrawPrimitiveUP(device, type, count, vertices, stride);
     Pick(device, [&] { original.DrawPrimitiveUP(device, type, count, vertices, stride); });
     return drawn;
@@ -1800,6 +1819,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
     const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
+    const CloudDraw clouds(device);
     const HRESULT drawn = original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
     Pick(device, [&] { original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride); });
     return drawn;
@@ -2787,7 +2807,7 @@ DetailDraw::DetailDraw(IDirect3DDevice9* device)
     const auto& metadata = LookupShader(shader);
     if (metadata.diffuseSampler < 0 || metadata.depthEncodeRG || !metadata.hash || !LiveBackBuffer(device)) return;
     // Sikkmod's sky and skybox (rigid/solid/sky.fxo, skybox.fxo) are not surfaces
-    if (metadata.hash == 0xd27b55c3ff8cc1d2 || metadata.hash == 0xe86cb595fcd5831f || detail_texture::Glass(metadata.hash)) return;
+    if (shader_bytecode::SikkmodSkyMaterial(metadata.hash) || detail_texture::Glass(metadata.hash)) return;
     // The world only: characters' faces, skin and clothes, and the arms and weapon in hand, are skinned models,
     // which share Sikkmod's pixel shaders with the world but not its vertex shaders
     IDirect3DVertexShader9* vertex = nullptr;
@@ -3050,6 +3070,50 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
         Log("status stage=contact-shadow-active shader=0x%016llX world=%.3f,%.3f,%.3f",
             static_cast<unsigned long long>(metadata.hash), light.world[0], light.world[1], light.world[2]);
         contactReported = true;
+    }
+}
+
+CloudDraw::CloudDraw(IDirect3DDevice9* device)
+{
+    if (!cloudsEnabled || cloudCoverage <= 0.0f || cloudOpacity <= 0.0f || live.evaluated) return;
+    IDirect3DPixelShader9* pixel = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return;
+    UseShaderTable(device);
+    const std::uint64_t hash = LookupShader(pixel).hash;
+    if (!shader_bytecode::SikkmodSkyMaterial(hash) || !LiveBackBuffer(device)) return;
+
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    const bool mainScene = target == live.backBuffer;
+    IDirect3DSurface9_Release(target);
+    if (!mainScene) return;
+
+    IDirect3DVertexShader9* vertex = nullptr;
+    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertex)) || !vertex) return;
+    const int transform = LookupShader(vertex).objectToClip;
+    float clip[4][4]{};
+    D3DVIEWPORT9 viewport{};
+    if (transform < 0 || FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, transform, clip[0], 4)) ||
+        FAILED(IDirect3DDevice9_GetViewport(device, &viewport))) return;
+
+    volumetric_clouds::Constants constants{};
+    // Read the matrix while JitterDraw is active so the cloud samples undergo FSR's projection shift too.
+    if (!volumetric_clouds::ProjectRays(clip, viewport, constants)) return;
+    static const ULONGLONG start = GetTickCount64();
+    const float seconds = cloudFrameTime > start ? float(double(cloudFrameTime - start) * 0.001) : 0.0f;
+    constants[3] = {4200.0f + seconds * 6.0f, cloudCoverage, cloudOpacity, 0.53f + seconds * 0.0003f};
+    const bool cube = hash == shader_bytecode::SikkmodSkybox;
+    HRESULT result = S_OK;
+    auto* patched = cloudResources.Get(device, pixel, cube, result);
+    if (!patched) {
+        if (FAILED(result)) Log("error stage=volumetric-clouds-init shader=0x%016llX hresult=0x%08X",
+            static_cast<unsigned long long>(hash), unsigned(result));
+        return;
+    }
+    static std::array<bool, 2> reported{};
+    if (binding_.Apply(device, original, pixel, patched, cloudResources, constants) && !reported[cube]) {
+        reported[cube] = true;
+        Log("status stage=volumetric-clouds-active shader=0x%016llX", static_cast<unsigned long long>(hash));
     }
 }
 
@@ -3357,7 +3421,15 @@ bool HudStarts(IDirect3DDevice9* device)
     IDirect3DSurface9_Release(target);
     if (!backBuffer) return false;
     DWORD depth = 0;
-    if (SUCCEEDED(IDirect3DDevice9_GetRenderState(device, D3DRS_ZENABLE, &depth)) && !depth) return true;
+    if (SUCCEEDED(IDirect3DDevice9_GetRenderState(device, D3DRS_ZENABLE, &depth)) && !depth) {
+        // Keep a late translucent sky draw before FSR even when it tests no depth.
+        if (cloudsEnabled && cloudCoverage > 0.0f && cloudOpacity > 0.0f) {
+            IDirect3DPixelShader9* pixel = nullptr;
+            if (SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &pixel)) && pixel &&
+                shader_bytecode::SikkmodSkyMaterial(LookupShader(pixel).hash)) return false;
+        }
+        return true;
+    }
     IDirect3DVertexShader9* vertexShader = nullptr;
     if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertexShader))) return false;
     if (vertexShader) {
@@ -3660,6 +3732,30 @@ void EndLightingFrame()
         std::memory_order_relaxed);
 }
 
+void PublishCloudSettings()
+{
+    live_server::PublishCloudSettings({int(cloudsEnabled), int(std::lround(cloudCoverage * 1000.0f)),
+        int(std::lround(cloudOpacity * 1000.0f))});
+}
+
+void EndCloudFrame(bool togglePressed)
+{
+    const auto settings = live_server::TakeCloudSettings();
+    bool enabled = settings.enabled < 0 ? cloudsEnabled : settings.enabled != 0;
+    if (togglePressed) enabled = !cloudsEnabled;
+    const float coverage = settings.coverage < 0 ? cloudCoverage : settings.coverage / 1000.0f;
+    const float opacity = settings.opacity < 0 ? cloudOpacity : settings.opacity / 1000.0f;
+    if (enabled != cloudsEnabled || coverage != cloudCoverage || opacity != cloudOpacity) {
+        cloudsEnabled = enabled;
+        cloudCoverage = coverage;
+        cloudOpacity = opacity;
+        live.reset = true;
+        PublishCloudSettings();
+        Log("status stage=volumetric-clouds enabled=%d coverage=%.3f opacity=%.3f", cloudsEnabled, cloudCoverage, cloudOpacity);
+    }
+    cloudFrameTime = GetTickCount64();
+}
+
 void FrameBoundary(IDirect3DDevice9* device, bool present)
 {
     if (!TryAcquireSRWLockExclusive(&captureLock)) return;
@@ -3681,6 +3777,7 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     const bool fsrKeyDown = modifiers && (GetAsyncKeyState(VK_F10) & 0x8000);
     const bool anisotropyKeyDown = modifiers && (GetAsyncKeyState(VK_F11) & 0x8000);
     const bool contactKeyDown = modifiers && (GetAsyncKeyState(VK_F7) & 0x8000);
+    const bool cloudsKeyDown = modifiers && (GetAsyncKeyState(VK_F6) & 0x8000);
     const bool fsrKeyPressed = fsrKeyDown && !fsrKeyWasDown;
     fsrKeyWasDown = fsrKeyDown;
     DWORD foreground = 0;
@@ -3695,6 +3792,8 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     EndContactShadowFrame(contactKeyDown && !contactKeyWasDown && foreground == GetCurrentProcessId());
     EndLightingFrame();
     contactKeyWasDown = contactKeyDown;
+    EndCloudFrame(cloudsKeyDown && !cloudsKeyWasDown && foreground == GetCurrentProcessId());
+    cloudsKeyWasDown = cloudsKeyDown;
     const bool keyPressed = keyDown && !keyWasDown;
     const bool replayKeyPressed = replayKeyDown && !replayKeyWasDown;
     keyWasDown = keyDown;
@@ -3885,6 +3984,16 @@ DWORD WINAPI Initialize(void* self)
         Log("status stage=contact-shadow-settings strength=%.2f length=%.1f", contactStrength, contactLength);
         live_server::contactShadowStatus.store(unsigned(contactEnabled), std::memory_order_relaxed);
         Log("status stage=contact-shadows enabled=%d toggle=Ctrl+Shift+F7", contactEnabled);
+        cloudsEnabled = GetPrivateProfileIntW(L"VolumetricClouds", L"Enabled", 0, path) != 0;
+        GetPrivateProfileStringW(L"VolumetricClouds", L"Coverage", L"0.4", sharpness, 32, path);
+        const float coverage = std::wcstof(sharpness, nullptr);
+        if (std::isfinite(coverage)) cloudCoverage = std::clamp(coverage, 0.0f, 1.0f);
+        GetPrivateProfileStringW(L"VolumetricClouds", L"Opacity", L"1", sharpness, 32, path);
+        const float opacity = std::wcstof(sharpness, nullptr);
+        if (std::isfinite(opacity)) cloudOpacity = std::clamp(opacity, 0.0f, 1.0f);
+        PublishCloudSettings();
+        Log("status stage=volumetric-clouds-settings enabled=%d coverage=%.2f opacity=%.2f toggle=Ctrl+Shift+F6",
+            cloudsEnabled, cloudCoverage, cloudOpacity);
         GetPrivateProfileStringW(L"Lighting", L"IndirectLight", L"8", sharpness, 32, path);
         const float indirect = std::wcstof(sharpness, nullptr);
         indirectLightEnabled = std::isfinite(indirect) && indirect > 0.0f;

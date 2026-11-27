@@ -67,6 +67,33 @@ inline std::atomic<int> skinWidthRequest = -1;    // width 0.2-8 game units in t
 inline std::atomic<int> skinMaskRequest = -1;     // 1 shows the skin mask, 0 the scene
 inline std::atomic<unsigned> lightingStatus = 0;
 
+// Coverage and opacity use thousandths. A negative field leaves that setting as it is.
+struct CloudSettings {
+    int enabled = -1;
+    int coverage = -1;
+    int opacity = -1;
+};
+
+inline SRWLOCK cloudSettingsLock = SRWLOCK_INIT;
+inline CloudSettings pendingCloudSettings;
+inline CloudSettings appliedCloudSettings{0, 400, 1000};
+
+inline CloudSettings TakeCloudSettings()
+{
+    AcquireSRWLockExclusive(&cloudSettingsLock);
+    const auto settings = pendingCloudSettings;
+    pendingCloudSettings = {};
+    ReleaseSRWLockExclusive(&cloudSettingsLock);
+    return settings;
+}
+
+inline void PublishCloudSettings(const CloudSettings& settings)
+{
+    AcquireSRWLockExclusive(&cloudSettingsLock);
+    appliedCloudSettings = settings;
+    ReleaseSRWLockExclusive(&cloudSettingsLock);
+}
+
 using LightPosition = std::array<int, 3>;
 constexpr std::uint64_t AllContactLights = 1;
 constexpr int LightCoordinateLimit = 1 << 20;
@@ -229,7 +256,7 @@ inline void ReadSnapshot(SOCKET client, std::string_view arguments)
     Error(client, "snapshot unavailable");
 }
 
-inline void SendStatus(SOCKET client, bool accepted)
+inline void SendStatus(SOCKET client, bool accepted, bool includeClouds = false)
 {
     const auto state = captureState.load(std::memory_order_acquire);
     const auto capture = latestCapture.load(std::memory_order_acquire);
@@ -244,13 +271,23 @@ inline void SendStatus(SOCKET client, bool accepted)
         const auto position = UnpackLightPosition(target);
         std::snprintf(light, sizeof(light), "[%d,%d,%d]", position[0], position[1], position[2]);
     }
-    char json[512];
+    char cloudFields[96]{};
+    if (includeClouds) {
+        AcquireSRWLockShared(&cloudSettingsLock);
+        const auto clouds = appliedCloudSettings;
+        ReleaseSRWLockShared(&cloudSettingsLock);
+        std::snprintf(cloudFields, sizeof(cloudFields),
+            ",\"volumetric_clouds\":{\"enabled\":%s,\"coverage\":%d.%03d,\"opacity\":%d.%03d}",
+            clouds.enabled ? "true" : "false", clouds.coverage / 1000, clouds.coverage % 1000,
+            clouds.opacity / 1000, clouds.opacity % 1000);
+    }
+    char json[1024];
     const int bytes = std::snprintf(json, sizeof(json),
         "{\"process_id\":%u,\"capture_state\":\"%s\",\"capture_id\":%u,\"snapshots\":%u,"
         "\"accepted\":%s,\"last_frame_ms\":%lld,\"image_base\":\"0x%08X\",\"image_size\":%u,\"fsr\":\"%s\","
         "\"contact_shadows\":%s,\"contact_shadow_draws\":%u,\"contact_shadow_lights\":%u,\"contact_shadow_light\":%s,"
         "\"indirect_light\":%s,\"reflection_filter\":%s,\"ambient_occlusion\":%s,\"temporal_noise\":%s,"
-        "\"object_motion\":%s,\"detail_textures\":%s,\"screen_reflections\":%s}",
+        "\"object_motion\":%s,\"detail_textures\":%s,\"screen_reflections\":%s%s}",
         unsigned(GetCurrentProcessId()), phase, unsigned(capture >> 32), unsigned(capture), accepted ? "true" : "false",
         tick ? static_cast<long long>(GetTickCount() - tick) : -1ll,
         static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(imageBase)), imageSize,
@@ -258,7 +295,7 @@ inline void SendStatus(SOCKET client, bool accepted)
         unsigned(contactShadows >> 1), unsigned(contactShadows >> 33), light,
         lighting & 1 ? "true" : "false", lighting & 2 ? "true" : "false", lighting & 4 ? "true" : "false",
         lighting & 8 ? "true" : "false", lighting & 16 ? "true" : "false", lighting & 32 ? "true" : "false",
-        lighting & 64 ? "true" : "false");
+        lighting & 64 ? "true" : "false", cloudFields);
     if (bytes > 0 && bytes < int(sizeof(json)) && SendHeader(client, static_cast<DWORD>(bytes))) {
         Send(client, json, static_cast<DWORD>(bytes));
     }
@@ -291,6 +328,32 @@ inline void SelectContactLight(SOCKET client, std::string_view args)
     SendStatus(client, true);
 }
 
+inline void SetCloudSettings(SOCKET client, std::string_view args)
+{
+    CloudSettings settings;
+    const auto read = [&](int& field, int max, bool last) {
+        const auto separator = args.find(' ');
+        if ((separator == std::string_view::npos) != last) return false;
+        const auto token = args.substr(0, separator);
+        if (token.empty()) return false;
+        if (!last) args.remove_prefix(separator + 1);
+        if (token == "-") return true;
+        const auto result = std::from_chars(token.data(), token.data() + token.size(), field);
+        return result.ec == std::errc{} && result.ptr == token.data() + token.size() && field >= 0 && field <= max;
+    };
+    if (!read(settings.enabled, 1, false) || !read(settings.coverage, 1000, false) || !read(settings.opacity, 1000, true) ||
+        (settings.enabled < 0 && settings.coverage < 0 && settings.opacity < 0)) {
+        Error(client, "expected enabled (0-1), coverage and opacity (0-1000); use - to leave a setting unchanged");
+        return;
+    }
+    AcquireSRWLockExclusive(&cloudSettingsLock);
+    if (settings.enabled >= 0) pendingCloudSettings.enabled = settings.enabled;
+    if (settings.coverage >= 0) pendingCloudSettings.coverage = settings.coverage;
+    if (settings.opacity >= 0) pendingCloudSettings.opacity = settings.opacity;
+    ReleaseSRWLockExclusive(&cloudSettingsLock);
+    SendStatus(client, true, true);
+}
+
 inline void Serve(SOCKET client)
 {
     DWORD timeout = 2500;
@@ -301,8 +364,8 @@ inline void Serve(SOCKET client)
         if (recv(client, buffer + i, 1, 0) != 1) return;
         if (buffer[i] != '\n') continue;
         const std::string_view command(buffer, i);
-        if (command == "status") {
-            SendStatus(client, false);
+        if (command == "status" || command == "status extended") {
+            SendStatus(client, false, command == "status extended");
         } else if (command == "capture" || command == "fsr-replay") {
             auto expected = CaptureState::Idle;
             const auto requested = command == "capture" ? CaptureState::Queued : CaptureState::QueuedReplay;
@@ -324,6 +387,8 @@ inline void Serve(SOCKET client)
         } else if (command == "screen-reflections on" || command == "screen-reflections off") {
             screenReflectionsRequest.store(command == "screen-reflections on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);
+        } else if (command.starts_with("volumetric-clouds ")) {
+            SetCloudSettings(client, command.substr(sizeof("volumetric-clouds ") - 1));
         } else if (command == "ambient-occlusion on" || command == "ambient-occlusion off") {
             occlusionRequest.store(command == "ambient-occlusion on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);

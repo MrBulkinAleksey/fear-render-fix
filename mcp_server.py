@@ -134,7 +134,14 @@ def live_exchange(port: int, command: str, limit: int) -> bytes:
 
 def live_state(port: int, command: str = "status") -> dict:
     try:
-        state = json.loads(live_exchange(port, command, 512))
+        # Older clients cap the original status response at 512 bytes, so opt in to the extra fields.
+        try:
+            response = live_exchange(port, "status extended" if command == "status" else command, 1024)
+        except ToolError as error:
+            if command != "status" or str(error) != "unknown command":
+                raise
+            response = live_exchange(port, "status", 512)
+        state = json.loads(response)
         if not isinstance(state, dict):
             raise ValueError("expected an object")
         for key in ("process_id", "capture_id", "snapshots", "image_size"):
@@ -156,6 +163,14 @@ def live_state(port: int, command: str = "status") -> dict:
         for key in ("indirect_light", "reflection_filter"):
             if key in state and type(state[key]) is not bool:
                 raise ValueError(f"invalid {key}")
+        if "volumetric_clouds" in state:
+            clouds = state["volumetric_clouds"]
+            if not isinstance(clouds, dict) or type(clouds.get("enabled")) is not bool:
+                raise ValueError("invalid volumetric_clouds")
+            for key in ("coverage", "opacity"):
+                value = clouds.get(key)
+                if type(value) not in (int, float) or not 0 <= value <= 1:
+                    raise ValueError(f"invalid volumetric_clouds.{key}")
     except (KeyError, ValueError) as error:
         raise ToolError(f"Invalid F.E.A.R. live status: {error}") from error
     return state
@@ -191,7 +206,7 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False), structured_output=True)
     def live_status() -> dict[str, Any]:
-        """Read game process, frame heartbeat, capture state, FSR and contact shadow status through the SSH tunnel."""
+        """Read game process, frame heartbeat, capture state, FSR, contact shadow and volumetric cloud settings."""
         return live_state(live_port)
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
@@ -236,6 +251,23 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
         if effect not in live_state(live_port):
             raise ToolError("The running F.E.A.R. plugin needs an update to control this effect")
         return live_state(live_port, f"{effect.replace('_', '-')} {'on' if enabled else 'off'}")
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
+    def live_set_volumetric_clouds(
+        enabled: bool | None = None, coverage: float | None = None, opacity: float | None = None,
+    ) -> dict[str, Any]:
+        """Set any of enabled, coverage (0–1), and opacity (0–1) for the running game. Read back in live_status after the next frame."""
+        if enabled is None and coverage is None and opacity is None:
+            raise ToolError("Provide at least one cloud setting")
+        for name, value in (("coverage", coverage), ("opacity", opacity)):
+            if value is not None and not 0 <= value <= 1:
+                raise ToolError(f"Use {name} between 0 and 1")
+        if "volumetric_clouds" not in live_state(live_port):
+            raise ToolError("The running F.E.A.R. plugin needs an update to control clouds over MCP")
+        switch = "-" if enabled is None else str(int(enabled))
+        cover = "-" if coverage is None else str(round(coverage * 1000))
+        alpha = "-" if opacity is None else str(round(opacity * 1000))
+        return live_state(live_port, f"volumetric-clouds {switch} {cover} {alpha}")
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False), structured_output=True)
     def live_log(source: Literal["render", "dxvk"] = "render", lines: int = 80) -> dict[str, Any]:

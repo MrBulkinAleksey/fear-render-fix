@@ -13,6 +13,15 @@ constexpr std::uint64_t SikkmodShadowBlur = 0x5a334d45dbd7f6be;
 constexpr std::uint64_t SikkmodBumpDepth = 0xd727774dec97ffb7;
 constexpr std::uint64_t SikkmodAlphaTestDepth = 0xbdfa437f728c65e8;
 
+// Sikkmod v3 rigid/solid/sky.fxo and skybox.fxo.
+constexpr std::uint64_t SikkmodSky = 0xd27b55c3ff8cc1d2;
+constexpr std::uint64_t SikkmodSkybox = 0xe86cb595fcd5831f;
+
+constexpr bool SikkmodSkyMaterial(std::uint64_t hash)
+{
+    return hash == SikkmodSky || hash == SikkmodSkybox;
+}
+
 struct Metadata {
     std::uint64_t hash = 0;
     int depthSampler = -1;
