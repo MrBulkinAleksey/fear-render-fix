@@ -3123,6 +3123,8 @@ void ReadEffectsSettings(const wchar_t* ini)
         unsigned(effectsSettings.values.size()), fx_runtime::Utf8(effectsSettings.shaderDirectory).c_str());
 }
 
+bool effectsDepthProbe = true;
+
 // This frame's depth for the effects, drawn once with the scene still bound; null when it cannot be drawn
 IDirect3DTexture9* DrawEffectsDepth(IDirect3DDevice9* device, IDirect3DSurface9* source, const D3DSURFACE_DESC& desc,
     const fsr_live::Camera& camera)
@@ -3151,6 +3153,32 @@ IDirect3DTexture9* DrawEffectsDepth(IDirect3DDevice9* device, IDirect3DSurface9*
         static unsigned reported = 0;
         if (reported++ < 5) Log("error stage=effects-depth hresult=0x%08X", unsigned(drawn));
         return nullptr;
+    }
+    // Once per load (or on request): a few of the depth's values and the camera behind them, to check the encoding
+    if (effectsDepthProbe) {
+        effectsDepthProbe = false;
+        IDirect3DSurface9* copy = nullptr;
+        if (SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(device, desc.Width, desc.Height, D3DFMT_R32F, D3DPOOL_SYSTEMMEM,
+                &copy, nullptr)) && SUCCEEDED(original.GetRenderTargetData(device, effectsDepth.surface, copy))) {
+            D3DLOCKED_RECT locked{};
+            if (SUCCEEDED(IDirect3DSurface9_LockRect(copy, &locked, nullptr, D3DLOCK_READONLY))) {
+                char values[256]{};
+                int used = 0;
+                const float points[5][2] = {{0.5f, 0.5f}, {0.25f, 0.25f}, {0.75f, 0.25f}, {0.25f, 0.75f}, {0.75f, 0.75f}};
+                for (const auto& point : points) {
+                    const UINT x = UINT(point[0] * desc.Width), y = UINT(point[1] * desc.Height);
+                    const float value = reinterpret_cast<const float*>(static_cast<const char*>(locked.pBits) + y * locked.Pitch)[x];
+                    const double linear = value / (effectsFarPlane - value * (effectsFarPlane - 1.0));
+                    used += std::snprintf(values + used, sizeof(values) - size_t(used), " %.6f(z=%.1f)", value, linear * effectsFarPlane);
+                }
+                IDirect3DSurface9_UnlockRect(copy);
+                Log("status stage=effects-depth-probe scale=%g z_intercept=%g z_from_w=%g far=%.0f values:%s", live.clipDepthScale,
+                    camera.zIntercept, camera.zFromW, effectsFarPlane, values);
+            }
+        } else {
+            Log("error stage=effects-depth-probe");
+        }
+        if (copy) IDirect3DSurface9_Release(copy);
     }
     return effectsDepth.texture;
 }
@@ -3197,6 +3225,7 @@ bool PrepareEffectsStage(EffectsStage& stage, IDirect3DDevice9* device, IDirect3
         Log("status stage=effects %s loading size=%ux%u format=%d fov=%.2f effects=%u values=%u", stage.name, desc.Width,
             desc.Height, int(image.info.format), fov, unsigned(settings.effects.size()), unsigned(settings.values.size()));
         stage.host.StartLoad(settings, desc.Width, desc.Height, image.info.format);
+        effectsDepthProbe = true;
         stage.reload = false;
         stage.errors = 0;
         return false;
