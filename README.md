@@ -160,7 +160,7 @@ The live bridge takes `ambient-occlusion on|off`, `detail-textures on|off`, `bic
 
 The first frame starts compiling in the background (a few seconds for iMMERSE LAUNCHPAD and RTGI); the log shows `stage=effects` lines with each effect's techniques and passes, or the compiler's errors. A change of the render size reloads the effects. Live: `effects on|off|reload` (MCP `live_set_effects`); `live_status` reports `effects` (`off`, `loading`, `on`, `failed`) and `effect_passes`.
 
-`tests/fx_runtime_test.cpp` runs effects through the runtime on a plain Vulkan device (lavapipe with the validation layer in Docker) with a synthetic scene and checks the result; `tools/fx_probe/fx_probe.cpp` prints what an effect needs from a runtime.
+`tests/fx_runtime_test.cpp` runs effects through the runtime on a plain Vulkan device (lavapipe with the validation layer in Docker) with a synthetic scene and checks the result; `tools/fx_probe/fx_probe.cpp` prints what an effect needs from a runtime. `tests/fx_effects_wine_test.cpp` does the same through a D3D9 device of DXVK under Wine (32-bit lavapipe from Mesa 25; Wine 8 needs DXVK 2.x, which hands out Vulkan images for textures only).
 
 ### Volumetric clouds
 

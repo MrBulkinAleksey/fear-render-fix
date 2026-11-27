@@ -34,7 +34,9 @@ public:
         interop->GetVulkanHandles(&instance_, &physical_, &device_);
         uint32_t queueIndex = 0;
         interop->GetSubmissionQueue(&queue_, &queueIndex, &family_);
-        const HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
+        // DXVK's loader: vulkan-1.dll on Windows, winevulkan.dll when DXVK runs under Wine without it
+        HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
+        if (!loader) loader = GetModuleHandleW(L"winevulkan.dll");
         getInstanceProcAddr_ = loader ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(
             reinterpret_cast<void*>(GetProcAddress(loader, "vkGetInstanceProcAddr"))) : nullptr;
         if (!instance_ || !device_ || !queue_ || !getInstanceProcAddr_) {
