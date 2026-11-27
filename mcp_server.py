@@ -254,12 +254,22 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
     def live_set_effects(enabled: bool = True, reload: bool = False) -> dict[str, Any]:
-        """Turn the ReShade FX effects on or off, or reload them (compiles again with the current settings and turns them
-        on). live_status shows effects: off, loading, on or failed, and effect_passes."""
+        """Turn the ReShade FX effects on or off, or reload them (reads [Effects] and [Effects.Values] from the ini again,
+        compiles and turns them on). live_status shows effects: off, loading, on or failed, and effect_passes."""
         if "effects" not in live_state(live_port):
             raise ToolError("The running F.E.A.R. plugin needs an update to control the effects")
         command = "effects reload" if reload else f"effects {'on' if enabled else 'off'}"
         return live_state(live_port, command)
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
+    def live_set_effect_list(effects: list[str], after_upscale: bool = False) -> dict[str, Any]:
+        """Replace the list of ReShade FX effects run before FSR (or, with after_upscale, after it) by these .fx file
+        names from the shader folder, in order, and reload it. An empty list runs none."""
+        if any(not name or any(c in name for c in "\\/:,\n") for name in effects):
+            raise ToolError("Use plain .fx file names from the shader folder")
+        if "effects" not in live_state(live_port):
+            raise ToolError("The running F.E.A.R. plugin needs an update to change effect lists")
+        return live_state(live_port, f"effects-list {'after' if after_upscale else 'before'} {', '.join(effects)}".rstrip())
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
     def live_set_effect_value(name: str, value: str | None = None) -> dict[str, Any]:

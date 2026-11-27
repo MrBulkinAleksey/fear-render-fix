@@ -70,6 +70,10 @@ inline std::atomic<unsigned> effectsStatus = 0;     // before-FSR state, after-F
 inline SRWLOCK effectsValueLock = SRWLOCK_INIT;
 inline std::string effectsValueName, effectsValueText;
 inline std::atomic<bool> effectsValueReady = false;
+// effects-list: which list (0 before FSR, 1 after) and its comma separated effects, under effectsValueLock
+inline int effectsListStage = 0;
+inline std::string effectsListText;
+inline std::atomic<bool> effectsListReady = false;
 inline std::atomic<int> indirectRaysRequest = -1;  // 1 rays marched through the depth, 0 the taps around the pixel
 // indirect-ray: length, thickness, feedback; read by the render thread once ready
 inline std::array<float, 3> indirectRayTune{};
@@ -495,6 +499,22 @@ inline void Serve(SOCKET client)
         } else if (command == "effects on" || command == "effects off" || command == "effects reload") {
             effectsRequest.store(command == "effects off" ? 0 : command == "effects on" ? 1 : 2, std::memory_order_relaxed);
             SendStatus(client, true);
+        } else if (command.starts_with("effects-list before ") || command.starts_with("effects-list after ")) {
+            // The list's effects, comma separated (nothing: an empty list)
+            const bool after = command.starts_with("effects-list after ");
+            std::string list(command.substr(after ? 19 : 20));
+            if (list.size() > 1024 || list.find_first_of("\\/:") != std::string::npos) {
+                Error(client, "expected .fx file names in the shader folder, comma separated");
+            } else if (effectsListReady.load(std::memory_order_acquire)) {
+                Error(client, "a list is still waiting for the next frame");
+            } else {
+                AcquireSRWLockExclusive(&effectsValueLock);
+                effectsListStage = after ? 1 : 0;
+                effectsListText = list;
+                ReleaseSRWLockExclusive(&effectsValueLock);
+                effectsListReady.store(true, std::memory_order_release);
+                SendStatus(client, true);
+            }
         } else if (command.starts_with("effects-set ")) {
             // A setting's name, then its value (the rest of the line; nothing for the effect's default)
             const std::string text(command.substr(12));

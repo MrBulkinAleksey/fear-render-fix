@@ -4127,9 +4127,25 @@ void EndLightingFrame()
     toggle(live_server::occlusionRequest, occlusionEnabled, "ambient-occlusion");
     toggle(live_server::indirectRaysRequest, indirectRays, "indirect-rays");
     if (const int wanted = live_server::effectsRequest.exchange(-1, std::memory_order_relaxed); wanted >= 0) {
+        // A reload reads [Effects] and [Effects.Values] again (values set live are replaced by the ini's)
+        wchar_t ini[MAX_PATH];
+        if (wanted == 2 && SiblingPath(pluginModule, L"FEAR.RenderDiagnostics.ini", ini)) ReadEffectsSettings(ini);
         effectsEnabled = wanted != 0;
         effectsBefore.reload = effectsAfter.reload = wanted == 2;
         Log("status stage=effects enabled=%d reload=%d", effectsEnabled, wanted == 2);
+    }
+    if (live_server::effectsListReady.load(std::memory_order_acquire)) {
+        AcquireSRWLockShared(&live_server::effectsValueLock);
+        const int which = live_server::effectsListStage;
+        const std::string list = live_server::effectsListText;
+        ReleaseSRWLockShared(&live_server::effectsValueLock);
+        live_server::effectsListReady.store(false, std::memory_order_release);
+        EffectsStage& stage = which ? effectsAfter : effectsBefore;
+        stage.effects = SplitList(list);
+        stage.reload = true;
+        effectsEnabled = true;
+        // The line to keep in [Effects]
+        Log("status stage=effects list %s = %s", which ? "AfterUpscale" : "Effects", list.c_str());
     }
     if (live_server::effectsValueReady.load(std::memory_order_acquire)) {
         AcquireSRWLockShared(&live_server::effectsValueLock);
