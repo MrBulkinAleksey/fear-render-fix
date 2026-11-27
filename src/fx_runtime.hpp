@@ -201,6 +201,14 @@ public:
         vk_.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
             0, nullptr, inputs, back);
 
+        // Without a depth image (another size than the output) everything reads as the far plane
+        if (!in.depth.image) {
+            VkClearColorValue farPlane{};  // ('far' is a macro of windows.h)
+            farPlane.float32[0] = 1.0f;
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vk_.vkCmdClearColorImage(cmd, depth_.image, VK_IMAGE_LAYOUT_GENERAL, &farPlane, 1, &range);
+        }
+
         // Uniforms of this frame
         ++frameCount_;
         for (auto& effect : effects_) {
@@ -261,6 +269,7 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkFormat format = VK_FORMAT_UNDEFINED, srgbFormat = VK_FORMAT_UNDEFINED;
         uint32_t width = 1, height = 1, depth = 1, levels = 1;
+        bool oneDimensional = false;          // texture1D / sampler1D / storage1D
         VkImageView sampled[2]{};             // all levels: as stored, through sRGB conversion
         VkImageView target[2]{};              // level 0, for rendering
         std::vector<VkImageView> storage;     // one per level
@@ -374,6 +383,23 @@ private:
             }
             effect.code.emplace(entry.first, std::move(binary));
         }
+        // Each setting (vectors come as one constant per component) with its default, for [Effects.Values]
+        for (size_t i = 0; i < effect.module.spec_constants.size();) {
+            const auto& first = effect.module.spec_constants[i];
+            std::string line = effect.file + ": setting " + first.name + " =";
+            size_t j = i;
+            for (; j < effect.module.spec_constants.size() && effect.module.spec_constants[j].name == first.name; ++j) {
+                const auto& c = effect.module.spec_constants[j];
+                char value[32];
+                if (c.type.is_floating_point()) std::snprintf(value, sizeof(value), "%g", double(c.initializer_value.as_float[0]));
+                else if (c.type.is_boolean()) std::snprintf(value, sizeof(value), "%s", c.initializer_value.as_uint[0] ? "true" : "false");
+                else if (c.type.is_signed()) std::snprintf(value, sizeof(value), "%d", int(c.initializer_value.as_int[0]));
+                else std::snprintf(value, sizeof(value), "%u", unsigned(c.initializer_value.as_uint[0]));
+                line += (j == i ? " " : ", ") + std::string(value);
+            }
+            Log(line);
+            i = j;
+        }
         size_t passes = 0;
         for (const auto& technique : effect.module.techniques) passes += technique.passes.size();
         Log(effect.file + ": compiled, " + std::to_string(effect.module.techniques.size()) + " techniques, " +
@@ -428,7 +454,7 @@ private:
         info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         info.pNext = &usageInfo;
         info.image = texture.image;
-        info.viewType = texture.depth > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
+        info.viewType = texture.oneDimensional ? VK_IMAGE_VIEW_TYPE_1D : texture.depth > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
         info.format = format;
         info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, levels, 0, 1};
         VkImageView view = VK_NULL_HANDLE;
@@ -442,7 +468,7 @@ private:
         VkImageCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         info.flags = mutableFormat ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0;
-        info.imageType = texture.depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+        info.imageType = texture.oneDimensional ? VK_IMAGE_TYPE_1D : texture.depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
         info.format = texture.format;
         info.extent = {texture.width, texture.height, texture.depth};
         info.mipLevels = texture.levels;
@@ -547,9 +573,10 @@ private:
             return nullptr;
         }
         // Storage access on an sRGB-capable format: the sRGB views leave the storage usage out
+        texture->oneDimensional = info.type == reshadefx::texture_type::texture_1d;
         texture->width = std::max(info.width, 1u);
-        texture->height = std::max(info.height, 1u);
-        texture->depth = std::max<uint32_t>(info.depth, 1u);
+        texture->height = texture->oneDimensional ? 1u : std::max(info.height, 1u);
+        texture->depth = texture->oneDimensional ? 1u : std::max<uint32_t>(info.depth, 1u);
         texture->levels = std::max<uint32_t>(info.levels, 1u);
         if (!CreateImage(*texture, info.render_target, info.storage_access)) return nullptr;
         for (const auto& annotation : info.annotations)

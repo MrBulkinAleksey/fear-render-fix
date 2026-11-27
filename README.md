@@ -45,7 +45,7 @@ The MCP server uses local port `5052` by default. Pass `--live-port` if the Linu
 - `live_set_fsr` turns FSR on every frame on or off; the status's `fsr` field shows `on`, `off` or `failed`.
 - `live_set_contact_shadows` enables or disables automatic contact shadows. `live_select_contact_shadow_light` takes rounded world coordinates from a `local-light` log record to isolate one light. Call it without coordinates to return to automatic mode. `live_status` reports `contact_shadow_lights` and `contact_shadow_draws` for the previous frame, and `contact_shadow_light` is `null` in automatic mode.
 - `live_set_lighting_effect` controls `indirect_light`, `reflection_filter` and `screen_reflections` for comparisons.
-- `live_set_effects` turns the ReShade FX effects on or off, or reloads them with the ini's current settings.
+- `live_set_effects` turns the ReShade FX effects on or off, or reloads them with the ini's current settings; `live_set_effect_value` changes one effect setting and reloads.
 - `live_log` reads the render or DXVK log directly from the game.
 - `live_read_memory` reads 1–256 bytes at an RVA inside the readable `FEAR.exe` image.
 - `live_collect` saves the latest completed render log, BMPs and the DXVK log when available in a `live-<pid>-<capture>` folder beside the configured local log.
@@ -158,7 +158,11 @@ The live bridge takes `ambient-occlusion on|off`, `detail-textures on|off`, `bic
 
 `DEPTH` is Sikkmod's packed depth turned into a float that ReShade's linearisation reads back with `RESHADE_DEPTH_INPUT_IS_REVERSED=0` and `RESHADE_DEPTH_LINEARIZATION_FAR_PLANE = FarPlane` (20000 game units); the plugin sets these definitions. `FovDefinition` names the definition that gets the camera's vertical field of view (iMMERSE reads `_MARTYSMODS_GLOBAL_FOV`). `[Effects.Values]` replaces effect settings by name. With `ReplaceIndirectLight = 1` our indirect light and ambient occlusion (and with them the skin scatter, which runs in their pass) are off while the effects run.
 
-The first frame starts compiling in the background (a few seconds for iMMERSE LAUNCHPAD and RTGI); the log shows `stage=effects` lines with each effect's techniques and passes, or the compiler's errors. A change of the render size reloads the effects. Live: `effects on|off|reload` (MCP `live_set_effects`); `live_status` reports `effects` (`off`, `loading`, `on`, `failed`) and `effect_passes`.
+`Effects` run on the render-size scene before FSR (lighting, AO, reflections, bloom, colour); `AfterUpscale` runs a second, separate list on FSR's output (or the CAS result) before the HUD, for what FSR's temporal accumulation would smear (sharpening, film grain). Each list has its own runtime, so an effect that reads LAUNCHPAD's textures needs LAUNCHPAD in its own list; when upscaling, the second list gets no depth (it reads as the far plane). When an effect compiles, the log lists its settings with their defaults (`setting NAME = ...`).
+
+The first frame starts compiling in the background (a few seconds for iMMERSE LAUNCHPAD and RTGI); the log shows `stage=effects` lines with each effect's techniques and passes, or the compiler's errors. A change of the render size reloads the effects. Live: `effects on|off|reload` (MCP `live_set_effects`) and `effects-set NAME value` (MCP `live_set_effect_value`), which reloads both lists with the new value and logs the line to keep in `[Effects.Values]`; no value returns the setting to the effect's default. `live_status` reports `effects` and `effects_after_upscale` (`off`, `loading`, `on`, `failed`) and `effect_passes`.
+
+Effects that rely on ReShade add-ons (`.addon32` DLLs, which need ReShade itself) only partly work or not at all: iMMERSE LUTMANAGER gets its LUT and RELIGHT its lights from their add-ons, REGRADE+ edits its curves in one; mouse and overlay uniforms read zero.
 
 `tests/fx_runtime_test.cpp` runs effects through the runtime on a plain Vulkan device (lavapipe with the validation layer in Docker) with a synthetic scene and checks the result; `tools/fx_probe/fx_probe.cpp` prints what an effect needs from a runtime. `tests/fx_effects_wine_test.cpp` does the same through a D3D9 device of DXVK under Wine (32-bit lavapipe from Mesa 25; Wine 8 needs DXVK 2.x, which hands out Vulkan images for textures only).
 

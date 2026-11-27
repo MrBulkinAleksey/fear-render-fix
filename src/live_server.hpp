@@ -3,7 +3,9 @@
 #include <winsock2.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <array>
 #include <charconv>
 #include <cstdint>
@@ -63,7 +65,11 @@ inline std::atomic<int> occlusionStrengthRequest = -1;
 inline std::atomic<int> occlusionRadiusRequest = -1;
 inline std::atomic<int> occlusionThinRequest = -1;
 inline std::atomic<int> effectsRequest = -1;       // 0 off, 1 on, 2 reload (and on)
-inline std::atomic<unsigned> effectsStatus = 0;     // fx_effects::State in the low 4 bits, passes above
+inline std::atomic<unsigned> effectsStatus = 0;     // before-FSR state, after-FSR state (2 bits each), passes above
+// effects-set: a setting's name and value (empty: the effect's default), taken by the render thread once ready
+inline SRWLOCK effectsValueLock = SRWLOCK_INIT;
+inline std::string effectsValueName, effectsValueText;
+inline std::atomic<bool> effectsValueReady = false;
 inline std::atomic<int> indirectRaysRequest = -1;  // 1 rays marched through the depth, 0 the taps around the pixel
 // indirect-ray: length, thickness, feedback; read by the render thread once ready
 inline std::array<float, 3> indirectRayTune{};
@@ -289,9 +295,9 @@ inline void SendStatus(SOCKET client, bool accepted, bool includeClouds = false)
     }
     const unsigned effects = effectsStatus.load(std::memory_order_relaxed);
     static const char* const effectStates[4] = {"off", "loading", "on", "failed"};
-    char effectFields[64]{};
-    std::snprintf(effectFields, sizeof(effectFields), ",\"effects\":\"%s\",\"effect_passes\":%u", effectStates[effects & 3],
-        effects >> 4);
+    char effectFields[96]{};
+    std::snprintf(effectFields, sizeof(effectFields), ",\"effects\":\"%s\",\"effects_after_upscale\":\"%s\",\"effect_passes\":%u",
+        effectStates[effects & 3], effectStates[(effects >> 2) & 3], effects >> 4);
     char json[1200];
     const int bytes = std::snprintf(json, sizeof(json),
         "{\"process_id\":%u,\"capture_state\":\"%s\",\"capture_id\":%u,\"snapshots\":%u,"
@@ -489,6 +495,27 @@ inline void Serve(SOCKET client)
         } else if (command == "effects on" || command == "effects off" || command == "effects reload") {
             effectsRequest.store(command == "effects off" ? 0 : command == "effects on" ? 1 : 2, std::memory_order_relaxed);
             SendStatus(client, true);
+        } else if (command.starts_with("effects-set ")) {
+            // A setting's name, then its value (the rest of the line; nothing for the effect's default)
+            const std::string text(command.substr(12));
+            const size_t space = text.find(' ');
+            const std::string name = text.substr(0, space);
+            std::string value = space == std::string::npos ? std::string() : text.substr(space + 1);
+            while (!value.empty() && value.front() == ' ') value.erase(value.begin());
+            const bool valid = !name.empty() && name.size() < 128 && value.size() < 256 &&
+                std::all_of(name.begin(), name.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; });
+            if (!valid) {
+                Error(client, "expected a setting name (letters, digits, _) and a value");
+            } else if (effectsValueReady.load(std::memory_order_acquire)) {
+                Error(client, "a setting is still waiting for the next frame");
+            } else {
+                AcquireSRWLockExclusive(&effectsValueLock);
+                effectsValueName = name;
+                effectsValueText = value;
+                ReleaseSRWLockExclusive(&effectsValueLock);
+                effectsValueReady.store(true, std::memory_order_release);
+                SendStatus(client, true);
+            }
         } else if (command == "indirect-rays on" || command == "indirect-rays off") {
             indirectRaysRequest.store(command == "indirect-rays on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);

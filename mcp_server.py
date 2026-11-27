@@ -262,6 +262,19 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
         return live_state(live_port, command)
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
+    def live_set_effect_value(name: str, value: str | None = None) -> dict[str, Any]:
+        """Set one ReShade FX effect setting by its name (as the log's 'setting NAME = ...' lines list them): a number,
+        true/false, or a comma separated list for a vector. Omit value to return to the effect's default. The effects
+        reload with it (a few seconds); the log shows the line to keep in [Effects.Values]."""
+        if not name or not all(c.isalnum() or c == "_" for c in name):
+            raise ToolError("Use the setting's name: letters, digits and _")
+        if value is not None and ("\n" in value or len(value) > 255):
+            raise ToolError("Use a single-line value")
+        if "effects" not in live_state(live_port):
+            raise ToolError("The running F.E.A.R. plugin needs an update to set effect values")
+        return live_state(live_port, f"effects-set {name} {value or ''}".rstrip())
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
     def live_set_indirect_rays(
         enabled: bool | None = None, length: float | None = None, thickness: float | None = None,
         feedback: float | None = None,

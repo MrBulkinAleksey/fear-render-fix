@@ -198,7 +198,8 @@ int main(int argc, char** argv)
     for (uint32_t frame = 0; frame < frames; ++frame) {
         upload();
         const auto t0 = std::chrono::steady_clock::now();
-        submit([&] { runtime.Record(cmd, {{color, colorLayout}, {depth, depthLayout}, 16.6f}); });
+        const bool noDepth = std::getenv("NO_DEPTH") != nullptr;
+        submit([&] { runtime.Record(cmd, {{color, colorLayout}, noDepth ? fx_runtime::FrameImage{} : fx_runtime::FrameImage{depth, depthLayout}, 16.6f}); });
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         submit([&] {
             barrier(color, colorLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
