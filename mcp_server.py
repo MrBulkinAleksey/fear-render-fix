@@ -253,6 +253,30 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
         return live_state(live_port, f"{effect.replace('_', '-')} {'on' if enabled else 'off'}")
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
+    def live_set_indirect_rays(
+        enabled: bool | None = None, length: float | None = None, thickness: float | None = None,
+        feedback: float | None = None,
+    ) -> dict[str, Any]:
+        """Switch the indirect light between rays marched through the depth (on) and taps around the pixel (off), and set
+        the rays' length (20-1000 game units), surface thickness (1-100) and feedback of last frame's bounce (0-1).
+        Settings left out keep their value only when all three are left out; otherwise give all three."""
+        status = live_state(live_port)
+        if "indirect_rays" not in status:
+            raise ToolError("The running F.E.A.R. plugin needs an update to control the indirect light's rays")
+        tune = (length, thickness, feedback)
+        if any(value is not None for value in tune):
+            if any(value is None for value in tune):
+                raise ToolError("Give length, thickness and feedback together")
+            if not (20 <= length <= 1000 and 1 <= thickness <= 100 and 0 <= feedback <= 1):
+                raise ToolError("Use length 20-1000, thickness 1-100, feedback 0-1")
+            status = live_state(live_port, f"indirect-ray {length:g} {thickness:g} {feedback:g}")
+        if enabled is not None:
+            status = live_state(live_port, f"indirect-rays {'on' if enabled else 'off'}")
+        if enabled is None and all(value is None for value in tune):
+            raise ToolError("Provide enabled or the three ray settings")
+        return status
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
     def live_set_volumetric_clouds(
         enabled: bool | None = None, coverage: float | None = None, opacity: float | None = None,
     ) -> dict[str, Any]:

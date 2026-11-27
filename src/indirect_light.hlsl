@@ -1,6 +1,8 @@
 // Screen-space diffuse bounce for the lit LDR scene in three passes:
 //   IndirectTrace    half resolution: taps on nearby geometry around the pixel's hemisphere, with a depth test along
 //                    their path; the pattern turns every frame
+//   IndirectRayTrace instead of it: rays over the hemisphere marched through the depth until they hit a surface facing
+//                    them, which gives its light and last frame's bounce back (several bounces over frames)
 //   IndirectTemporal half resolution: this frame's trace blended into the reprojected history (camera, or a moving
 //                    object's own motion where the depth pass wrote it), rejected where the depth does not match
 //   IndirectLight    full resolution: the history upsampled with depth weights, added to the scene
@@ -21,6 +23,8 @@ float4 Movement : register(c8);    // object motion present, unused, unused, ble
 float4 Occlusion : register(c9);   // ambient occlusion: radius in game units, strength, thin occluders, unused
 float4 WorldToView[3] : register(c10); // rows: the view's right, up and forward axes in world space
 float4 GBuffer : register(c13);    // x 1 when the G-buffer holds this frame, y 1 when its albedo reads back linear
+float4 Rays : register(c15);       // IndirectRayTrace: ray length and surface thickness in game units, share of last
+                                   // frame's bounce a hit gives back, unused
 
 #include "scene_view.hlsli"
 
@@ -75,6 +79,97 @@ float4 IndirectTrace(float2 halfUV : TEXCOORD0, float2 pixel : VPOS) : COLOR0
         bounce += light * light * weight;
     }
     return float4(bounce / 16, z);
+}
+
+// Interleaved gradient noise of a pixel, moved along the frame's step
+float PixelNoise(float2 pixel, float turn)
+{
+    return frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))) + turn);
+}
+
+// Rays as in FusionFix's SSGI_PS: four per half-resolution pixel, cosine weighted around the surface's normal (each ray
+// counts the same), marched in steps that grow along the ray. A ray stops at the first surface it passes behind by less
+// than the surface's thickness and that faces it, and brings back that surface's light: the lit scene, and from the
+// history of the last frame the bounce that surface received, times its albedo. The light thus bounces on from frame
+// to frame. Rays that leave the screen or reach nothing bring nothing; the temporal pass adds the frames up.
+float4 IndirectRayTrace(float2 halfUV : TEXCOORD0, float2 pixel : VPOS) : COLOR0
+{
+    float2 uv = FullUV(halfUV);
+    float z = ViewZ(uv);
+    if (z <= 0 || z >= Settings.w) return 0;
+    float3 p = ViewPosition(uv, z);
+    float3 n = SurfaceNormal(uv, p);
+    if (dot(n, n) < 0.5) return float4(0, 0, 0, z);
+    float3 up = abs(n.y) < 0.999 ? float3(0, 1, 0) : float3(1, 0, 0);
+    float3 T = normalize(cross(up, n));
+    float3 B = cross(n, T);
+    // Off the surface by more with distance, as the packed depth gets coarser; otherwise rays hit their own surface
+    float3 start = p + n * (1 + z * 0.004);
+    float noise = PixelNoise(pixel, Temporal.x);
+    float noise2 = PixelNoise(pixel.yx + float2(17, 59), Temporal.x * 1.618034);
+    float3 sum = 0;
+    [loop]
+    for (int r = 0; r < 4; ++r) {
+        float u1 = frac(noise + r * 0.618034);
+        float u2 = frac(noise2 + r * 0.7548777);
+        float phi = 6.2831853 * u1;
+        float sinTheta = sqrt(u2);
+        float3 dir = T * (cos(phi) * sinTheta) + B * (sin(phi) * sinTheta) + n * sqrt(1 - u2);
+        // A ray heading towards the camera stops short of it
+        float len = Rays.x;
+        if (dir.z < 0) len = min(len, (start.z - 4) / -dir.z);
+        if (len <= 0) continue;
+
+        float previousZ = start.z;
+        [loop]
+        for (int i = 0; i < 12; ++i) {
+            // Denser next to the surface, still reaching the ray's end
+            float s = (i + noise) / 12;
+            float t = s * sqrt(s);
+            float3 q = start + dir * (len * t);
+            float2 tap = ViewUV(q);
+            if (any(tap <= 0) || any(tap >= 1)) break;
+            float sceneZ = ViewZ(tap);
+            float thickness = abs(q.z - previousZ) + Rays.y + q.z * 0.01;
+            previousZ = q.z;
+            float behind = q.z - sceneZ;
+            if (sceneZ <= 0 || behind <= 0 || behind >= thickness) continue;
+
+            // Only a surface facing the ray lights it: next to its start, and along a floor seen at a grazing angle
+            // where a row of pixels spans a long stretch of depth, a ray lands behind the surface it left, which then
+            // lit itself in its own colour. Such a sample is no hit and the ray marches on. The normal is the
+            // G-buffer's, or one from the depth where the ambient pass did not draw.
+            float4 hitNormal = GBuffer.x > 0 ? tex2Dlod(GBufferNormal, float4(tap, 0, 0)) : 0;
+            float3 m;
+            if (hitNormal.a > 0.5) {
+                float3 world = hitNormal.xyz * 2 - 1;
+                m = float3(dot(WorldToView[0].xyz, world), dot(WorldToView[1].xyz, world), dot(WorldToView[2].xyz, world));
+            } else {
+                m = ReceiverNormal(tap, ViewPosition(tap, sceneZ));
+            }
+            if (dot(m, dir) > -0.1 * length(m)) continue;
+
+            float3 light = tex2Dlod(Scene, float4(tap, 0, 0)).rgb;
+            light *= light;
+            if (Temporal.y > 0 && Rays.z > 0) {
+                // Last frame's bounce at the hit, where the history holds the same surface
+                float2 ndc = q.xy / (q.z * Project.xy) + Project.zw;
+                float4 clip = float4(ndc * q.z, Settings.x * q.z + Frame.w, q.z);
+                float4 old = float4(dot(Reproject[0], clip), dot(Reproject[1], clip), dot(Reproject[2], clip), dot(Reproject[3], clip));
+                float2 previousUV = old.w > 1e-4 ? (old.xy / old.w) * float2(0.5, -0.5) + 0.5 + 0.5 * Frame.xy : -1;
+                float4 history = tex2Dlod(History, float4(previousUV + 0.5 * Frame.xy, 0, 0));
+                if (all(previousUV > 0) && all(previousUV < 1) && history.a > 0 && abs(history.a - old.w) < 0.06 * old.w + 4) {
+                    float4 albedo = GBuffer.x > 0 ? tex2Dlod(GBufferAlbedo, float4(tap, 0, 0)) : 0;
+                    float3 linearAlbedo = albedo.a > 0.5 ? (GBuffer.y > 0 ? albedo.rgb : albedo.rgb * albedo.rgb) : 0.2;
+                    light += linearAlbedo * min(history.rgb, 1) * Rays.z;
+                }
+            }
+            // Fades out towards the ray's end, not along it
+            sum += min(light, 1) * (1 - t * t);
+            break;
+        }
+    }
+    return float4(sum / 4, z);
 }
 
 float FastAcos(float x)

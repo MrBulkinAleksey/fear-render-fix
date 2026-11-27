@@ -62,6 +62,10 @@ inline std::atomic<int> indirectStrengthRequest = -1;
 inline std::atomic<int> occlusionStrengthRequest = -1;
 inline std::atomic<int> occlusionRadiusRequest = -1;
 inline std::atomic<int> occlusionThinRequest = -1;
+inline std::atomic<int> indirectRaysRequest = -1;  // 1 rays marched through the depth, 0 the taps around the pixel
+// indirect-ray: length, thickness, feedback; read by the render thread once ready
+inline std::array<float, 3> indirectRayTune{};
+inline std::atomic<bool> indirectRayTuneReady = false;
 inline std::atomic<int> skinScatterRequest = -1;  // strength 0-1 in thousandths
 inline std::atomic<int> skinWidthRequest = -1;    // width 0.2-8 game units in thousandths
 inline std::atomic<int> skinMaskRequest = -1;     // 1 shows the skin mask, 0 the scene
@@ -287,7 +291,7 @@ inline void SendStatus(SOCKET client, bool accepted, bool includeClouds = false)
         "\"accepted\":%s,\"last_frame_ms\":%lld,\"image_base\":\"0x%08X\",\"image_size\":%u,\"fsr\":\"%s\","
         "\"contact_shadows\":%s,\"contact_shadow_draws\":%u,\"contact_shadow_lights\":%u,\"contact_shadow_light\":%s,"
         "\"indirect_light\":%s,\"reflection_filter\":%s,\"ambient_occlusion\":%s,\"temporal_noise\":%s,"
-        "\"object_motion\":%s,\"detail_textures\":%s,\"screen_reflections\":%s%s}",
+        "\"object_motion\":%s,\"detail_textures\":%s,\"screen_reflections\":%s,\"indirect_rays\":%s%s}",
         unsigned(GetCurrentProcessId()), phase, unsigned(capture >> 32), unsigned(capture), accepted ? "true" : "false",
         tick ? static_cast<long long>(GetTickCount() - tick) : -1ll,
         static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(imageBase)), imageSize,
@@ -295,7 +299,7 @@ inline void SendStatus(SOCKET client, bool accepted, bool includeClouds = false)
         unsigned(contactShadows >> 1), unsigned(contactShadows >> 33), light,
         lighting & 1 ? "true" : "false", lighting & 2 ? "true" : "false", lighting & 4 ? "true" : "false",
         lighting & 8 ? "true" : "false", lighting & 16 ? "true" : "false", lighting & 32 ? "true" : "false",
-        lighting & 64 ? "true" : "false", cloudFields);
+        lighting & 64 ? "true" : "false", lighting & 128 ? "true" : "false", cloudFields);
     if (bytes > 0 && bytes < int(sizeof(json)) && SendHeader(client, static_cast<DWORD>(bytes))) {
         Send(client, json, static_cast<DWORD>(bytes));
     }
@@ -474,6 +478,26 @@ inline void Serve(SOCKET client)
             } else {
                 (radius ? occlusionRadiusRequest : occlusionThinRequest).store(int(value * 1000 + 0.5), std::memory_order_relaxed);
                 SendStatus(client, true);
+            }
+        } else if (command == "indirect-rays on" || command == "indirect-rays off") {
+            indirectRaysRequest.store(command == "indirect-rays on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command.starts_with("indirect-ray ")) {
+            // Ray length 20-1000 and thickness 1-100 in game units, feedback 0-1
+            float values[3]{};
+            const std::string text(command.substr(13));
+            int used = 0;
+            const bool parsed = std::sscanf(text.c_str(), "%f %f %f %n", &values[0], &values[1], &values[2], &used) == 3 &&
+                used == int(text.size());
+            if (!parsed || !(values[0] >= 20 && values[0] <= 1000) || !(values[1] >= 1 && values[1] <= 100) ||
+                !(values[2] >= 0 && values[2] <= 1)) {
+                Error(client, "expected length 20-1000, thickness 1-100, feedback 0-1");
+            } else if (!indirectRayTuneReady.load(std::memory_order_acquire)) {
+                indirectRayTune = {values[0], values[1], values[2]};
+                indirectRayTuneReady.store(true, std::memory_order_release);
+                SendStatus(client, true);
+            } else {
+                Error(client, "a ray setting is still waiting for the next frame");
             }
         } else if (command.starts_with("indirect-strength ") || command.starts_with("occlusion-strength ")) {
             // A strength from 0 to 16 for the indirect light, 0 to 1 for the occlusion

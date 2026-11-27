@@ -288,6 +288,11 @@ float skinScatterStrength = 1.0f; // skin_scatter.hlsl: 0 off, 1 the full scatte
 float skinScatterWidth = 1.5f;    // how far red light travels under skin, in game units (100 = 1 m)
 bool skinScatterMask = false;     // debug view: skin in red, the rest dimmed
 float indirectLightStrength = 8.0f;
+// The indirect light's trace: rays marched through the depth (IndirectRayTrace) or taps around the pixel (IndirectTrace)
+bool indirectRays = true;
+float indirectRayLength = 300.0f;    // game units (100 = 1 m)
+float indirectRayThickness = 20.0f;  // how far behind a surface a ray still counts as hitting it, game units
+float indirectRayFeedback = 1.0f;    // share of last frame's bounce a hit gives back (0 one bounce)
 bool reflectionFilterEnabled = false;
 bool screenReflectionsEnabled = false;
 float screenReflectionStrength = 1.0f;
@@ -351,7 +356,7 @@ struct SceneFilterResources {
     IDirect3DSurface9* surface = nullptr;
     IDirect3DStateBlock9* state = nullptr;
     IDirect3DPixelShader9* shader = nullptr;
-    IDirect3DPixelShader9* indirect[4]{}; // trace, temporal, composite, ambient occlusion trace
+    IDirect3DPixelShader9* indirect[5]{}; // trace, temporal, composite, ambient occlusion trace, ray trace
     IDirect3DPixelShader9* skin = nullptr;  // skin_scatter.hlsl, both directions
     IDirect3DPixelShader9* reflections[2]{};
     IDirect3DTexture9* reflectionTrace = nullptr;
@@ -953,9 +958,9 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     D3DSURFACE_DESC desc{};
     if (!sceneStillBound || FAILED(IDirect3DSurface9_GetDesc(source, &desc)) || !PrepareSceneFilter(device, desc) ||
         !PrepareIndirect(device, (desc.Width + 1) / 2, (desc.Height + 1) / 2)) return;
-    static const DWORD* const code[4] = {IndirectTracePixelShader, IndirectTemporalPixelShader, IndirectLightPixelShader,
-        AmbientOcclusionTracePixelShader};
-    for (unsigned i = 0; i < 4; ++i) {
+    static const DWORD* const code[5] = {IndirectTracePixelShader, IndirectTemporalPixelShader, IndirectLightPixelShader,
+        AmbientOcclusionTracePixelShader, IndirectRayTracePixelShader};
+    for (unsigned i = 0; i < 5; ++i) {
         if (cas.indirect[i]) continue;
         const HRESULT created = IDirect3DDevice9_CreatePixelShader(device, code[i], &cas.indirect[i]);
         if (FAILED(created)) {
@@ -991,6 +996,8 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     // y: the albedo comes back linear (written through sRGB conversion and read with it), x alone: as the shader had it
     const float gbufferFlag[4] = {gbuffer ? 1.0f : 0.0f, gbuffer && gbufferTargets.srgb ? 1.0f : 0.0f, 0, 0};
     IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbufferFlag, 1);
+    const float rays[4] = {indirectRayLength, indirectRayThickness, indirectRayFeedback, 0};
+    IDirect3DDevice9_SetPixelShaderConstantF(device, 15, rays, 1);
 
     const unsigned written = 3 - indirect.history; // 1 or 2
     const auto draw = [&](IDirect3DPixelShader9* shader, IDirect3DSurface9* output, UINT width, UINT height) {
@@ -1007,7 +1014,13 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[first + indirect.history]));
         return pass(1, indirect.surfaces[first + written], indirect.width, indirect.height);
     };
-    if (bounce) result = effect(0, 0);
+    if (bounce && indirectRays) {
+        // The rays read last frame's bounce where they hit (Temporal.y says whether it is valid)
+        original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[indirect.history]));
+        result = effect(4, 0);
+    } else if (bounce) {
+        result = effect(0, 0);
+    }
     if (SUCCEEDED(result) && occlusion) result = effect(3, 3);
     if (SUCCEEDED(result)) {
         // An effect that is off reads nothing: its strength is 0 in the constants
@@ -1065,8 +1078,8 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         indirect.historyValid = false;
     }
     if (!cas.indirectReported) {
-        if (SUCCEEDED(result)) Log("status stage=indirect-light-active bounce=%.3f occlusion=%.3f size=%ux%u half=%ux%u",
-            bounce ? indirectLightStrength : 0.0f, occlusion ? occlusionStrength : 0.0f, desc.Width, desc.Height,
+        if (SUCCEEDED(result)) Log("status stage=indirect-light-active bounce=%.3f rays=%d occlusion=%.3f size=%ux%u half=%ux%u",
+            bounce ? indirectLightStrength : 0.0f, indirectRays, occlusion ? occlusionStrength : 0.0f, desc.Width, desc.Height,
             indirect.width, indirect.height);
         else Log("error stage=indirect-light-draw hresult=0x%08X", unsigned(result));
         cas.indirectReported = true;
@@ -3664,6 +3677,14 @@ void EndLightingFrame()
         Log("status stage=%s enabled=%d", name, value);
     };
     toggle(live_server::occlusionRequest, occlusionEnabled, "ambient-occlusion");
+    toggle(live_server::indirectRaysRequest, indirectRays, "indirect-rays");
+    if (live_server::indirectRayTuneReady.exchange(false, std::memory_order_acquire)) {
+        const auto& t = live_server::indirectRayTune;
+        indirectRayLength = t[0];
+        indirectRayThickness = t[1];
+        indirectRayFeedback = t[2];
+        Log("status stage=indirect-rays length=%.1f thickness=%.1f feedback=%.2f", t[0], t[1], t[2]);
+    }
     toggle(live_server::screenReflectionsRequest, screenReflectionsEnabled, "screen-reflections");
     toggle(live_server::temporalNoiseRequest, temporalNoiseEnabled, "temporal-noise");
     toggle(live_server::objectMotionRequest, motion.enabled, "object-motion");
@@ -3728,7 +3749,7 @@ void EndLightingFrame()
     detailScores.NewFrame();
     live_server::lightingStatus.store(unsigned(indirectLightEnabled) | (unsigned(reflectionFilterEnabled) << 1) |
         (unsigned(occlusionEnabled) << 2) | (unsigned(temporalNoiseEnabled) << 3) | (unsigned(motion.enabled) << 4) |
-        (unsigned(detailEnabled) << 5) | (unsigned(screenReflectionsEnabled) << 6),
+        (unsigned(detailEnabled) << 5) | (unsigned(screenReflectionsEnabled) << 6) | (unsigned(indirectRays) << 7),
         std::memory_order_relaxed);
 }
 
@@ -4010,6 +4031,19 @@ DWORD WINAPI Initialize(void* self)
         if (std::isfinite(thin)) occlusionThin = std::clamp(thin, 0.0f, 4.0f);
         Log("status stage=ambient-occlusion enabled=%d strength=%.3f radius=%.1f", occlusionEnabled, occlusionStrength,
             occlusionRadius);
+        const auto readLighting = [&](const wchar_t* key, const wchar_t* fallback, float low, float high, float& value) {
+            GetPrivateProfileStringW(L"Lighting", key, fallback, sharpness, 32, path);
+            const float read = std::wcstof(sharpness, nullptr);
+            if (std::isfinite(read)) value = std::clamp(read, low, high);
+        };
+        float rays = 1.0f;
+        readLighting(L"IndirectRays", L"1", 0.0f, 1.0f, rays);
+        indirectRays = rays > 0.0f;
+        readLighting(L"IndirectRayLength", L"300", 20.0f, 1000.0f, indirectRayLength);
+        readLighting(L"IndirectRayThickness", L"20", 1.0f, 100.0f, indirectRayThickness);
+        readLighting(L"IndirectRayFeedback", L"1", 0.0f, 1.0f, indirectRayFeedback);
+        Log("status stage=indirect-rays enabled=%d length=%.1f thickness=%.1f feedback=%.2f", indirectRays,
+            indirectRayLength, indirectRayThickness, indirectRayFeedback);
         GetPrivateProfileStringW(L"Lighting", L"SkinScatter", L"1", sharpness, 32, path);
         const float skin = std::wcstof(sharpness, nullptr);
         skinScatterStrength = std::isfinite(skin) ? std::clamp(skin, 0.0f, 1.0f) : 0.0f;
@@ -4048,7 +4082,7 @@ DWORD WINAPI Initialize(void* self)
         Log("status stage=object-motion enabled=%d", motion.enabled);
         Log("status stage=temporal-noise enabled=%d", temporalNoiseEnabled);
         live_server::lightingStatus.store(unsigned(indirectLightEnabled) | (unsigned(reflectionFilterEnabled) << 1) |
-            (unsigned(screenReflectionsEnabled) << 6),
+            (unsigned(screenReflectionsEnabled) << 6) | (unsigned(indirectRays) << 7),
             std::memory_order_relaxed);
         Log("status stage=lighting-settings indirect=%d strength=%.3f reflection_filter=%d",
             indirectLightEnabled, indirectLightStrength, reflectionFilterEnabled);
