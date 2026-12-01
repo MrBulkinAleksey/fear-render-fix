@@ -414,6 +414,8 @@ private:
         sharedTextures_[fsr_link::PackedDepth] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::ObjectMotion] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::Output] = Texture2D(outputWidth, outputHeight, rgba, true, true, D3D12_RESOURCE_STATE_COMMON);
+        sharedTextures_[fsr_link::Occlusion] = Texture2D((width + 1) / 2, (height + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, true,
+            true, D3D12_RESOURCE_STATE_COMMON);
         constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         color_ = Texture2D(width, height, rgba, true, false, write);
         depth_ = Texture2D(width, height, DXGI_FORMAT_R32_FLOAT, true, false, write);
@@ -614,9 +616,10 @@ private:
         list->ResourceBarrier(6, barriers);
 
         // Ray-traced occlusion from the decoded depth, for now only while the game asks to see it
-        const std::uint32_t rtView = std::min<std::uint32_t>(shared_->rtView, 3);
+        const std::uint32_t rtView = std::min<std::uint32_t>(shared_->rtView & 3, 3);
+        const bool rtForGame = (shared_->rtView & fsr_link::RtOcclusionForGame) != 0;
         bool traced = false;
-        if (rtView && sceneView_ && scene_.Ready()) {
+        if ((rtView || rtForGame) && sceneView_ && scene_.Ready()) {
             try {
                 const fsr_live::Matrix clipToWorld = fsr_live::Inverse(camera.viewProjection);
                 float matrix[4][4];
@@ -638,7 +641,21 @@ private:
                     }
                     for (unsigned i = 0; i < 3; ++i) settings.previousEye[i] = static_cast<float>(eye[i] / eye[3]);
                 }
-                traced = scene_.Trace(list, depth_.Get(), matrix, width_, height_, settings);
+                // The game's copy of the occlusion, in the common state between frames like the other shared textures
+                ID3D12Resource* gameOcclusion = rtForGame && rtView != 3 ? sharedTextures_[fsr_link::Occlusion].Get() : nullptr;
+                const fsr_live::Matrix& toClip = camera.viewProjection;
+                for (unsigned col = 0; col < 4; ++col) settings.viewRow[col] = static_cast<float>(toClip[3][col]);
+                if (gameOcclusion) {
+                    D3D12_RESOURCE_BARRIER barrier;
+                    Transition(barrier, gameOcclusion, common, write);
+                    list->ResourceBarrier(1, &barrier);
+                }
+                traced = scene_.Trace(list, depth_.Get(), matrix, width_, height_, settings, gameOcclusion);
+                if (gameOcclusion) {
+                    D3D12_RESOURCE_BARRIER barrier;
+                    Transition(barrier, gameOcclusion, write, common);
+                    list->ResourceBarrier(1, &barrier);
+                }
             } catch (const std::runtime_error&) {
             }
         }
@@ -663,7 +680,7 @@ private:
         list->SetComputeRootDescriptorTable(2, Gpu(SharedOutputWrite));
         list->SetPipelineState(finish_.Get());
         list->Dispatch((outputWidth_ + 7) / 8, (outputHeight_ + 7) / 8, 1);
-        if (traced) scene_.Show(list, sharedOutput, outputWidth_, outputHeight_, rtView);
+        if (traced && rtView) scene_.Show(list, sharedOutput, outputWidth_, outputHeight_, rtView);
 
         Transition(barriers[0], upscaled_.Get(), read, write);
         Transition(barriers[1], sharedOutput, write, common);

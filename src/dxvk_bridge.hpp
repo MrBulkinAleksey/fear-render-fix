@@ -224,9 +224,10 @@ public:
         ReleaseImports();
         bool ok = true;
         for (unsigned i = 0; i < fsr_link::TextureCount && ok; ++i) {
-            const bool output = i == fsr_link::Output;
+            const bool output = i == fsr_link::Output, occlusion = i == fsr_link::Occlusion;
             ok = ImportImage(images_[i], reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.textureHandles[i])),
-                output ? outputWidth : width, output ? outputHeight : height);
+                output ? outputWidth : occlusion ? (width + 1) / 2 : width, output ? outputHeight : occlusion ? (height + 1) / 2 : height,
+                occlusion ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM);
         }
         ok = ok && ImportFence(inputSemaphore_, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.inputFenceHandle))) &&
             ImportFence(outputSemaphore_, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.outputFenceHandle)));
@@ -257,13 +258,21 @@ public:
     // copy of the helper's output into target behind the output fence at the same value. Flush first; no D3D9 call may come
     // in between.
     // objectMotion may be null: the helper then uses the camera's motion everywhere.
+    // occlusion, if given (A16B16G16R16F at half the render size), gets the helper's ray-traced occlusion of this frame
+    // with the output.
     template <typename Surface, typename Texture>
-    bool SubmitFrame(Surface* scene, Texture* packedDepth, Texture* objectMotion, Surface* target, uint64_t value)
+    bool SubmitFrame(Surface* scene, Texture* packedDepth, Texture* objectMotion, Surface* target, uint64_t value,
+        Texture* occlusion = nullptr)
     {
-        GameImage color, depth, moving, destination;
+        GameImage color, depth, moving, destination, occluded;
         if (!GetGameImage(scene, color) || !GetGameImage(packedDepth, depth) || !GetGameImage(target, destination) ||
-            (objectMotion && !GetGameImage(objectMotion, moving))) {
+            (objectMotion && !GetGameImage(objectMotion, moving)) || (occlusion && !GetGameImage(occlusion, occluded))) {
             return Fail("game-image-lookup");
+        }
+        if (occlusion && (occluded.info.format != VK_FORMAT_R16G16B16A16_SFLOAT || occluded.info.extent.width != (width_ + 1) / 2 ||
+                occluded.info.extent.height != (height_ + 1) / 2)) {
+            result = static_cast<int>(occluded.info.format);
+            return Fail("game-occlusion-format");
         }
         if (!Matches(color, width_, height_) || !Matches(depth, width_, height_) ||
             (objectMotion && !Matches(moving, width_, height_)) || !Matches(destination, outputWidth_, outputHeight_)) {
@@ -308,25 +317,43 @@ public:
         VkCommandBuffer output = slot.output;
         Begin(output);
         const VkImage shared = images_[fsr_link::Output].image;
-        const VkImageMemoryBarrier take[2] = {
+        const VkImage sharedOcclusion = images_[fsr_link::Occlusion].image;
+        VkImageMemoryBarrier take[4] = {
             ImageBarrier(shared, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
                 VK_QUEUE_FAMILY_EXTERNAL, queueFamily_),
             ImageBarrier(destination.image, destination.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT),
         };
-        const VkImageMemoryBarrier give[2] = {
+        VkImageMemoryBarrier give[4] = {
             ImageBarrier(shared, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, 0,
                 queueFamily_, VK_QUEUE_FAMILY_EXTERNAL),
             ImageBarrier(destination.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, destination.layout,
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT),
         };
+        uint32_t barriers = 2;
+        if (occlusion) {
+            take[2] = ImageBarrier(sharedOcclusion, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_EXTERNAL, queueFamily_);
+            take[3] = ImageBarrier(occluded.image, occluded.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            give[2] = ImageBarrier(sharedOcclusion, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_ACCESS_TRANSFER_READ_BIT, 0, queueFamily_, VK_QUEUE_FAMILY_EXTERNAL);
+            give[3] = ImageBarrier(occluded.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, occluded.layout,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+            barriers = 4;
+        }
         vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
-            0, nullptr, 2, take);
+            0, nullptr, barriers, take);
         const VkImageCopy outputCopy = FullCopy(outputWidth_, outputHeight_);
         vk_.vkCmdCopyImage(output, shared, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination.image,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &outputCopy);
+        if (occlusion) {
+            const VkImageCopy occlusionCopy = FullCopy((width_ + 1) / 2, (height_ + 1) / 2);
+            vk_.vkCmdCopyImage(output, sharedOcclusion, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, occluded.image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &occlusionCopy);
+        }
         vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
-            0, nullptr, 2, give);
+            0, nullptr, barriers, give);
         vk_.vkEndCommandBuffer(output);
 
         // Two batches: the copies in and the input fence, then the wait for the helper and the copy out
@@ -457,8 +484,8 @@ private:
         return slot;
     }
 
-    // A D3D12 resource handle of the helper, as R8G8B8A8_UNORM like the D3D12 texture
-    bool ImportImage(SharedImage& target, HANDLE handle, uint32_t width, uint32_t height)
+    // A D3D12 resource handle of the helper, in the format of the D3D12 texture
+    bool ImportImage(SharedImage& target, HANDLE handle, uint32_t width, uint32_t height, VkFormat format)
     {
         if (!handle) return Fail("import-missing-handle");
         constexpr auto handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
@@ -469,7 +496,7 @@ private:
         info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         info.pNext = &external;
         info.imageType = VK_IMAGE_TYPE_2D;
-        info.format = VK_FORMAT_R8G8B8A8_UNORM;
+        info.format = format;
         info.extent = {width, height, 1};
         info.mipLevels = 1;
         info.arrayLayers = 1;

@@ -8,7 +8,8 @@
 // and count what they hit within reach, nearer hits weighing more. View 3 writes the alignment check instead.
 // Temporal: the raw occlusion blended into the history, which is found by taking the texel's world position into the
 // last frame's camera; history whose distance from the last eye disagrees (newly seen places, moving things) is dropped.
-// Spatial: a 5x5 blur of the history that keeps to surfaces of about the same distance.
+// Spatial: a 5x5 blur of the history that keeps to surfaces of about the same distance; with writeGame, also into the
+// game's copy with the view depth (.a, 0 where there is no surface), which the game's indirect light upsamples.
 // Show: the result over the left half (or all) of FSR's output.
 
 cbuffer Constants : register(b0)
@@ -25,10 +26,11 @@ cbuffer Constants : register(b0)
     uint historyValid;  // 0 after a camera cut or on the first frame
     float2 jitter;      // this frame's shift of the scene in render pixels, x right and y down
     uint parity;        // which history is read (0: A, 1: B); the other is written
-    uint padding;
+    uint writeGame;     // Spatial also writes the game's copy
     row_major float4x4 previousWorldToClip;
     float3 previousEye;
     float padding2;
+    float4 viewRow;     // the last row of world to clip: a point's view depth
 };
 
 RaytracingAccelerationStructure scene : register(t0);
@@ -38,6 +40,7 @@ RWTexture2D<unorm float4> outputBgra : register(u1);
 RWTexture2D<float> raw : register(u2);             // this frame's rays
 RWTexture2D<float4> historyA : register(u3);       // x occlusion, y distance from the eye, z frames blended
 RWTexture2D<float4> historyB : register(u4);
+RWTexture2D<float4> gameOcclusion : register(u5); // the result with its view depth, as the game's occlusion history
 
 float3 WorldAt(int2 pixel, out bool valid)
 {
@@ -215,6 +218,7 @@ void Spatial(uint3 id : SV_DispatchThreadID)
     const float4 centre = parity == 0 ? historyB[id.xy] : historyA[id.xy];
     if (centre.z <= 0) {
         occlusion[id.xy] = 1;
+        if (writeGame != 0) gameOcclusion[id.xy] = float4(1, 0, 0, 0);
         return;
     }
     // Fewer frames behind it, wider blur weight on the neighbours
@@ -231,7 +235,13 @@ void Spatial(uint3 id : SV_DispatchThreadID)
             sum += w * neighbour.x;
         }
     }
-    occlusion[id.xy] = sum / max(weight, 1e-4);
+    const float result = sum / max(weight, 1e-4);
+    occlusion[id.xy] = result;
+    if (writeGame != 0) {
+        bool valid;
+        const float3 position = WorldAt(PixelOf(id.xy), valid);
+        gameOcclusion[id.xy] = float4(result, 0, 0, valid ? dot(viewRow, float4(position, 1)) : 0);
+    }
 }
 
 [numthreads(8, 8, 1)]

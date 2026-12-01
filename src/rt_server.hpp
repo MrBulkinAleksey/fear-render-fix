@@ -87,10 +87,12 @@ public:
         bool historyValid = false;      // false after a camera cut
         float previousWorldToClip[4][4]{};
         float previousEye[3]{};
+        float viewRow[4]{};             // the last row of world to clip: a point's view depth (clip w)
     };
 
+    // gameOcclusion, if given, also gets the result with its view depth (fsr_link::Occlusion), in the unordered-access state
     bool Trace(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, const float clipToWorld[4][4], std::uint32_t width,
-        std::uint32_t height, const TraceSettings& settings)
+        std::uint32_t height, const TraceSettings& settings, ID3D12Resource* gameOcclusion = nullptr)
     {
         if (!built_ || !depth || !width || !height) return false;
         const std::uint32_t traceWidth = (width + 1) / 2, traceHeight = (height + 1) / 2;
@@ -107,6 +109,10 @@ public:
             traceWidth_ = traceWidth;
             traceHeight_ = traceHeight;
             fresh = true;
+        }
+        if (gameOcclusion != gameView_) {
+            WriteView(gameOcclusion, DXGI_FORMAT_R16G16B16A16_FLOAT, GameOcclusion);
+            gameView_ = gameOcclusion;
         }
         if (depth != depthView_) {
             D3D12_SHADER_RESOURCE_VIEW_DESC view{};
@@ -134,6 +140,8 @@ public:
         constants.jitter[0] = settings.jitterX;
         constants.jitter[1] = settings.jitterY;
         constants.parity = parity_;
+        constants.writeGame = gameOcclusion ? 1u : 0u;
+        std::memcpy(constants.viewRow, settings.viewRow, sizeof(constants.viewRow));
         std::memcpy(constants.previousWorldToClip, settings.previousWorldToClip, sizeof(constants.previousWorldToClip));
         std::memcpy(constants.previousEye, settings.previousEye, sizeof(constants.previousEye));
         Bind(list, constants);
@@ -321,16 +329,19 @@ private:
         std::uint32_t historyValid;
         float jitter[2];
         std::uint32_t parity;
-        std::uint32_t padding;
+        std::uint32_t writeGame;
         float previousWorldToClip[4][4];
         float previousEye[3];
         float padding2;
+        float viewRow[4];
     };
     // Root constants, the scene's root view (2) and the table (1) within the 64 DWORDs a root signature may hold
-    static_assert(sizeof(TraceConstants) == 52 * 4 && sizeof(TraceConstants) / 4 + 3 <= 64);
+    static_assert(sizeof(TraceConstants) == 56 * 4 && sizeof(TraceConstants) / 4 + 3 <= 64);
 
-    // The table rt_trace.hlsl reads: t1 depth, then u0 occlusion, u1 output, u2 raw, u3 and u4 the two histories
-    enum Descriptor : unsigned { DepthRead, OcclusionWrite, OutputWrite, RawWrite, HistoryA, HistoryB, DescriptorCount };
+    // The table rt_trace.hlsl reads: t1 depth, then u0 occlusion, u1 output, u2 raw, u3 and u4 the two histories, u5 the
+    // game's copy
+    enum Descriptor : unsigned { DepthRead, OcclusionWrite, OutputWrite, RawWrite, HistoryA, HistoryB, GameOcclusion,
+        DescriptorCount };
 
     void CreateTracing()
     {
@@ -340,7 +351,7 @@ private:
         ranges[0].BaseShaderRegister = 1;
         ranges[0].OffsetInDescriptorsFromTableStart = 0;
         ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-        ranges[1].NumDescriptors = 5;
+        ranges[1].NumDescriptors = 6;
         ranges[1].BaseShaderRegister = 0;
         ranges[1].OffsetInDescriptorsFromTableStart = 1;
         D3D12_ROOT_PARAMETER parameters[3]{};
@@ -389,6 +400,7 @@ private:
         WriteView(nullptr, DXGI_FORMAT_R16_FLOAT, RawWrite);
         WriteView(nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, HistoryA);
         WriteView(nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, HistoryB);
+        WriteView(nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, GameOcclusion);
 
         // The passes load from the 16-bit textures they write: one channel is always allowed, four need this
         D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
@@ -458,6 +470,7 @@ private:
     std::uint32_t traceWidth_ = 0, traceHeight_ = 0, traceFrame_ = 0;
     ID3D12Resource* depthView_ = nullptr;
     ID3D12Resource* outputView_ = nullptr;
+    ID3D12Resource* gameView_ = nullptr;
 
     struct Bottom {
         ComPtr<ID3D12Resource> result;
