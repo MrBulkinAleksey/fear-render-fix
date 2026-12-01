@@ -154,7 +154,7 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
     float2 q = max(0, (uv / Frame.xy - 0.5) * 0.5);
     float2 base = floor(q), f = frac(q);
     float3 radiance = 0;
-    float total = 0, covered = 0;
+    float total = 0;
     [unroll]
     for (int i = 0; i < 4; ++i) {
         float2 corner = float2(i % 2, i / 2);
@@ -172,11 +172,9 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
         float weight = sample.a != 0 ? w.x * w.y * depthWeight * normalWeight * specWeight : 0;
         radiance += sample.rgb * weight;
         total += weight;
-        covered += saturate(sample.a) * weight;
     }
     radiance /= max(total, 0.25);
-    float screenCoverage = saturate(covered / max(total, 0.25));
-    if (Reflection.z > 0 && screenCoverage < 0.995) {
+    if (Reflection.z > 0) {
         const float2 ndc = (uv - (0.5 + Jitter.zw) * Frame.xy) * float2(2, -2) + float2(-1, 1);
         const float4 clip = float4(ndc * z, Settings.x * z + Frame.w, z);
         const float4 old = float4(dot(PreviousProjection[0], clip), dot(PreviousProjection[1], clip),
@@ -198,7 +196,8 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                 raySum += sample.rgb * weight;
                 rayWeight += weight;
             }
-            radiance += raySum / max(rayWeight, 0.25) * (1 - screenCoverage);
+            // A depth-matched DXR hit takes precedence over an unrelated SSR hit.
+            if (rayWeight > 0) radiance = lerp(radiance, raySum / rayWeight, saturate(rayWeight));
         }
     }
 

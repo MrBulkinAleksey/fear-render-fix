@@ -84,6 +84,7 @@ RWTexture2D<float4> gameBounce : register(u9);     // the bounce with its view d
 RWTexture2D<float4> reflectionRaw : register(u10);
 RWTexture2D<float4> gameReflection : register(u11);
 RWTexture2D<float4> gameLampShadows : register(u12);
+RWTexture2D<uint> reflectionRadiance : register(u13);
 
 float3 WorldAt(int2 pixel, out bool valid)
 {
@@ -168,11 +169,13 @@ struct HitSurface
 {
     float3 normal;
     uint4 material;
+    uint slot;
+    bool level;
     uint primitive;
     float2 barycentrics;
 };
 
-float TraceNearest(RayDesc ray, bool readSurface, out HitSurface surface)
+float TraceNearest(RayDesc ray, bool readHit, bool readMaterial, out HitSurface surface)
 {
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
@@ -185,18 +188,24 @@ float TraceNearest(RayDesc ray, bool readSurface, out HitSurface surface)
     }
     surface = (HitSurface)0;
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return -1;
-    if (readSurface) {
-        const uint slot = query.CommittedInstanceContributionToHitGroupIndex();
+    if (readHit) {
+        const uint group = query.CommittedInstanceContributionToHitGroupIndex();
+        const uint level = 1u << 23; // rt_link::LevelHit
+        const uint slot = group & ~level;
         if (slot > 0) {
-            surface.material = materialData.Load4((slot - 1) * 16);
+            surface.slot = slot;
+            surface.level = (group & level) != 0;
             surface.primitive = query.CommittedPrimitiveIndex();
-            surface.barycentrics = query.CommittedTriangleBarycentrics();
-            const uint base = wantLampLight != 0 ? surface.material.x : 0;
-            const uint packed = base ? surfaceNormals.Load((base - 1 + surface.primitive) * 4) : 0;
-            if (packed != 0) {
-                const float3 objectNormal = float3(packed & 255, (packed >> 8) & 255, (packed >> 16) & 255) - 128;
-                surface.normal = normalize(mul(objectNormal, (float3x3)query.CommittedWorldToObject3x4()));
-                if (dot(surface.normal, ray.Direction) > 0) surface.normal = -surface.normal;
+            if (readMaterial) {
+                surface.material = materialData.Load4((slot - 1) * 16);
+                surface.barycentrics = query.CommittedTriangleBarycentrics();
+                const uint base = wantLampLight != 0 ? surface.material.x : 0;
+                const uint packed = base ? surfaceNormals.Load((base - 1 + surface.primitive) * 4) : 0;
+                if (packed != 0) {
+                    const float3 objectNormal = float3(packed & 255, (packed >> 8) & 255, (packed >> 16) & 255) - 128;
+                    surface.normal = normalize(mul(objectNormal, (float3x3)query.CommittedWorldToObject3x4()));
+                    if (dot(surface.normal, ray.Direction) > 0) surface.normal = -surface.normal;
+                }
             }
         }
     }
@@ -206,7 +215,7 @@ float TraceNearest(RayDesc ray, bool readSurface, out HitSurface surface)
 float TraceNearest(RayDesc ray)
 {
     HitSurface unused;
-    return TraceNearest(ray, false, unused);
+    return TraceNearest(ray, false, false, unused);
 }
 
 // Any hit's distance (not the nearest), or -1
@@ -238,13 +247,51 @@ float LightAt(float3 world, float3 eye, bool reflection, out float3 light)
     bool valid;
     const float3 seen = WorldAt(at, valid);
     const float expected = length(world - eye);
-    if (!valid || abs(length(seen - eye) - expected) > 0.03 * expected + 4) return 0;
+    const float tolerance = reflection ? max(2, 0.01 * expected) : 0.03 * expected + 4;
+    if (!valid || abs(length(seen - eye) - expected) > tolerance) return 0;
     float3 color;
     [branch] if (useNativeColor) color = nativeColor[at].bgr;
     else color = sceneColor[at].rgb;
     light = color * color;
     const float2 edge = 0.5 - abs((pixel + 0.5) / renderSize - 0.5);
     return reflection ? smoothstep(0, 0.075, min(edge.x, edge.y)) : 1;
+}
+
+// Cache camera samples for level triangles in world space. A slot contains a fingerprint and one atomic RGB sample
+// in the scene's original display encoding, so racing stores cannot pair a colour with a different point's key.
+uint RadianceKey(int3 cell, HitSurface surface)
+{
+    return Hash(asuint(cell.x) * 73856093u ^ asuint(cell.y) * 19349663u ^ asuint(cell.z) * 83492791u ^
+        Hash(surface.slot * 65537u + surface.primitive));
+}
+
+uint2 RadianceTexel(uint key)
+{
+    return uint2(key & 1023u, (key >> 10) & 1023u);
+}
+
+uint RadianceTag(uint key)
+{
+    return 1 + ((key >> 20) % 2047u);
+}
+
+void StoreReflectionRadiance(uint key, float3 color)
+{
+    const uint3 rgb = uint3(round(sqrt(saturate(color)) * 127));
+    const uint packed = (RadianceTag(key) << 21) | (rgb.b << 14) | (rgb.g << 7) | rgb.r;
+    const uint2 at = RadianceTexel(key);
+    uint unused;
+    InterlockedExchange(reflectionRadiance[at], packed, unused);
+}
+
+bool ReadReflectionRadiance(uint key, out float3 color)
+{
+    const uint2 at = RadianceTexel(key);
+    uint packed;
+    InterlockedOr(reflectionRadiance[at], 0, packed);
+    const float3 rgb = float3(packed & 127, (packed >> 7) & 127, (packed >> 14) & 127) / 127.0;
+    color = rgb * rgb;
+    return (packed >> 21) == RadianceTag(key);
 }
 
 float3 DecodeSrgb(float3 value)
@@ -322,13 +369,13 @@ float3 ProjectedColor(PointLight light, float3 world)
     return light.color * SampleMaterial(light.texture, face, uv, false);
 }
 
-// Shade hidden hits with the two strongest candidates after the projector masks and before tracing lamp visibility.
-float3 LampRadiance(float3 world, float3 normal, float3 albedo)
+// An occluded lamp must not use up a reflection's allowance of two contributing sources.
+float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
 {
     if (dot(normal, normal) < 0.5) return 0;
-    uint2 best = 0;
-    float2 rank = 0;
-    float3 first = 0, second = 0;
+    uint4 best = 0;
+    float4 rank = 0;
+    float3 colors[4] = {(float3)0, (float3)0, (float3)0, (float3)0};
     [loop]
     for (uint i = 0; i < lightCount; ++i) {
         const PointLight light = lights[i];
@@ -341,24 +388,27 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo)
         const float falloff = 1 - normalized * normalized * normalized * normalized;
         const float meters = distance * 0.01;
         const float attenuated = cosine * falloff * falloff / ((meters * meters + 2) * light.inverseRadius * 100);
-        const float3 color = ProjectedColor(light, world) * attenuated;
-        const float score = max(color.r, max(color.g, color.b));
-        if (score > rank.x) {
-            best.y = best.x;
-            rank.y = rank.x;
-            second = first;
-            best.x = i;
-            rank.x = score;
-            first = color;
-        } else if (score > rank.y) {
-            best.y = i;
-            rank.y = score;
-            second = color;
+        float3 color = ProjectedColor(light, world) * attenuated;
+        float score = max(color.r, max(color.g, color.b));
+        uint index = i;
+        [unroll]
+        for (uint j = 0; j < 4; ++j) {
+            if (score <= rank[j]) continue;
+            const uint nextIndex = best[j];
+            const float nextScore = rank[j];
+            const float3 nextColor = colors[j];
+            best[j] = index;
+            rank[j] = score;
+            colors[j] = color;
+            index = nextIndex;
+            score = nextScore;
+            color = nextColor;
         }
     }
     float3 result = 0;
+    uint contributors = 0;
     [loop]
-    for (uint selected = 0; selected < 2; ++selected) {
+    for (uint selected = 0; selected < (reflection ? 4u : 2u); ++selected) {
         if (rank[selected] <= 0.0001) break;
         const PointLight light = lights[best[selected]];
         RayDesc shadow;
@@ -368,7 +418,10 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo)
         shadow.Direction = toLight / distance;
         shadow.TMin = 0;
         shadow.TMax = max(0, distance - 20);
-        if (TraceAny(shadow) < 0) result += selected == 0 ? first : second;
+        if (TraceAny(shadow) < 0) {
+            result += colors[selected];
+            if (++contributors == 2) break;
+        }
     }
     return min(result * (albedo / 3.14159265), 1);
 }
@@ -376,19 +429,47 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo)
 float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, out bool covered)
 {
     HitSurface surface;
-    const float hit = TraceNearest(ray, true, surface);
+    const float hit = TraceNearest(ray, true, true, surface);
     covered = false;
     if (hit < 0) return 0;
     const float3 world = ray.Origin + ray.Direction * hit;
     float3 shown;
     const float visible = LightAt(world, eye, reflection, shown);
+    float confidence = visible;
+    float3 measured = shown * visible;
+    if (reflection && useNativeColor && surface.level) {
+        const float3 cellPosition = world / 6;
+        const int3 cell = int3(round(cellPosition));
+        const uint key = RadianceKey(cell, surface);
+        if (visible >= 0.6) {
+            StoreReflectionRadiance(key, shown);
+            measured = shown;
+            confidence = 1;
+        } else {
+            float3 cached;
+            float weight = ReadReflectionRadiance(key, cached) ? 1 : 0;
+            if (weight <= 0) {
+                const float3 offset = cellPosition - cell;
+                const float3 axis = abs(offset);
+                const int3 neighbour = axis.x >= max(axis.y, axis.z) ? int3(sign(offset.x), 0, 0) :
+                    axis.y >= axis.z ? int3(0, sign(offset.y), 0) : int3(0, 0, sign(offset.z));
+                weight = ReadReflectionRadiance(RadianceKey(cell + neighbour, surface), cached) ? 0.6 : 0;
+            }
+            weight *= 1 - visible;
+            measured += cached * weight;
+            confidence += weight;
+        }
+    }
+    // A real hit still owns the reflection where native and reconstructed radiance are both dark.
+    covered = reflection || visible > 0;
+    const float falloff = 1 - smoothstep(ray.TMax * 0.8, ray.TMax, hit);
+    if (reflection && confidence >= 0.999) return measured * falloff;
     const uint diffuse = surface.material.z & 0xffffu;
     const uint emissive = surface.material.z >> 16;
     const float2 uv = surface.material.z ? SurfaceUv(surface) : 0;
     const float3 emission = emissive ? SampleMaterial(emissive, 0, uv, true) : 0;
-    float3 light = max(shown, emission);
-    covered = visible > 0;
-    if (visible < 1) {
+    float3 light = reflection ? measured : max(shown, emission) * visible;
+    if (confidence < 1) {
         float3 rebuilt = emission;
         const uint ambient = reflection ? surface.material.w : 0;
         if (wantLampLight != 0 || ambient) {
@@ -398,12 +479,12 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, out bool covered)
                 // Approximate the native ambient pass from the material and its own ambient colour.
                 rebuilt += albedo * DecodeSrgb(tint);
             }
-            if (wantLampLight != 0) rebuilt += LampRadiance(world, surface.normal, albedo);
+            if (wantLampLight != 0) rebuilt += LampRadiance(world, surface.normal, albedo, reflection);
         }
-        light = lerp(saturate(rebuilt), light, visible);
+        light += saturate(rebuilt) * (1 - confidence);
         covered = covered || any(rebuilt > 1e-5);
     }
-    return light * (1 - smoothstep(ray.TMax * 0.8, ray.TMax, hit));
+    return light * falloff;
 }
 
 float3 ReflectionNormal(int2 pixel, float3 geometric)
@@ -451,6 +532,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
     // lacks it (characters out of the scene, the weapon in hand).
     const float distance = length(position - eye);
     const float3 forward = (position - eye) / distance;
+    const bool observeRadiance = wantReflection && useNativeColor && ((id.x & 1) | ((id.y & 1) << 1)) == (frame & 3);
+    HitSurface primary;
     float hit;
     {
         RayDesc ray;
@@ -458,7 +541,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         ray.Direction = forward;
         ray.TMin = 0;
         ray.TMax = distance * 1.05 + 50;
-        hit = TraceNearest(ray);
+        hit = TraceNearest(ray, observeRadiance, false, primary);
     }
     if (view == 3) {
         // The hit's offset from the depth, a share of the distance (negative: the scene is nearer); 1000 no hit
@@ -467,6 +550,10 @@ void Trace(uint3 id : SV_DispatchThreadID)
     }
     const bool onScene = hit >= 0 && abs(hit - distance) < max(4.0, 0.03 * distance);
     const float3 surface = onScene ? eye + forward * hit : position;
+    if (observeRadiance && primary.level && abs(hit - distance) <= max(2, 0.01 * distance)) {
+        const float3 color = nativeColor[pixel].bgr;
+        StoreReflectionRadiance(RadianceKey(int3(round(surface / 6)), primary), color * color);
+    }
 
     const float3 tangentSeed = abs(normal.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
     const float3 tangent = normalize(cross(tangentSeed, normal));

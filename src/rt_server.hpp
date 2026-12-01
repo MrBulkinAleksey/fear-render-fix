@@ -207,6 +207,8 @@ public:
         constants.reflectionNormalMode = reflectionNormals ? (settings.reflectionNormalsSrgb ? 2 : 1) : 0;
         constants.useNativeColor = useNativeColor;
         constants.shadowLightCount = settings.shadowLightCount;
+        const bool cacheRadiance = settings.reflection && useNativeColor;
+        const bool clearRadiance = cacheRadiance && (!reflectionRadianceValid_ || !settings.historyValid || fresh);
         std::memcpy(constants.lights, settings.lights, sizeof(constants.lights));
         for (unsigned i = 0; i < constants.lightCount; ++i) {
             auto& light = constants.lights[i];
@@ -214,6 +216,15 @@ public:
             light.texture = found == textureSlots_.end() ? 0 : found->second;
         }
         Bind(list, constants);
+        if (clearRadiance) {
+            const UINT zero[4]{};
+            auto gpu = heap_->GetGPUDescriptorHandleForHeapStart();
+            gpu.ptr += UINT64(ReflectionRadiance) * descriptorSize_;
+            list->ClearUnorderedAccessViewUint(gpu, radianceClearHeap_->GetCPUDescriptorHandleForHeapStart(),
+                reflectionRadiance_.Get(), zero, 0, nullptr);
+            Barrier(list);
+            reflectionRadianceValid_ = true;
+        }
         if (gameShadows) {
             list->SetPipelineState(shadowMaps_.Get());
             list->Dispatch((rt_link::ShadowWidth + 7) / 8, (rt_link::ShadowHeight + 7) / 8, 1);
@@ -299,6 +310,7 @@ public:
             materialCopies_.clear();
             materialUpload_.clear();
             textureWritten_ = texcoordsWritten_ = 0;
+            reflectionRadianceValid_ = false;
             blasBytes_ = 0;
             triangles_ = 0;
             built_ = false;
@@ -393,7 +405,8 @@ public:
             std::memcpy(desc.Transform, records[i].objectToWorld, sizeof(desc.Transform));
             // The alpha table's entry (one up), 0 for a solid geometry
             desc.InstanceID = found->second.alphaIndex;
-            desc.InstanceContributionToHitGroupIndex = found->second.surface;
+            desc.InstanceContributionToHitGroupIndex = found->second.surface |
+                ((records[i].flags & rt_link::LevelInstance) ? rt_link::LevelHit : 0u);
             desc.InstanceMask = 0xff;
             desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
             desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
@@ -484,13 +497,14 @@ private:
     static_assert(rt_link::MaxLights == 12 && rt_link::ShadowLights == 4); // rt_trace.hlsl's cbuffer and atlas channels
     static constexpr unsigned ConstantStride = (sizeof(TraceConstants) + 255) & ~255u;
     static constexpr unsigned ConstantEntries = 64;
+    static constexpr unsigned RadianceSide = 1024; // matches rt_trace.hlsl's world-space radiance cache
 
     // The table rt_trace.hlsl reads: t1 depth, t2 scene, then u0 occlusion, u1 output, u2 raw, u3 and u4 the
     // histories, u5 the game's occlusion, u6 raw bounce, u7 and u8 its histories, u9 the game's bounce
     enum Descriptor : unsigned { DepthRead, ColorRead, AlphaInfoRead, AlphaUvRead, AlphaTexelsRead, NormalRead, ReflectionNormalRead,
         MaterialRead, NativeColorRead,
         OcclusionWrite, OutputWrite, RawWrite, HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce,
-        ReflectionRaw, GameReflection, GameShadows, DescriptorCount };
+        ReflectionRaw, GameReflection, GameShadows, ReflectionRadiance, DescriptorCount };
     static constexpr unsigned ReadDescriptors = NativeColorRead + 1;
 
     void CreateTracing()
@@ -551,6 +565,17 @@ private:
         for (auto index : {HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce,
                 ReflectionRaw, GameReflection, GameShadows})
             WriteView(nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, index);
+        heap.NumDescriptors = 1;
+        heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        Check(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(radianceClearHeap_.GetAddressOf())),
+            "Create the reflection radiance clear heap");
+        D3D12_UNORDERED_ACCESS_VIEW_DESC radianceView{};
+        radianceView.Format = DXGI_FORMAT_R32_UINT;
+        radianceView.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        reflectionRadiance_ = Texture(RadianceSide, RadianceSide, radianceView.Format);
+        device_->CreateUnorderedAccessView(reflectionRadiance_.Get(), nullptr, &radianceView,
+            radianceClearHeap_->GetCPUDescriptorHandleForHeapStart());
+        WriteView(reflectionRadiance_.Get(), radianceView.Format, ReflectionRadiance);
 
         // The alpha buffers and their raw views
         alphaInfo_ = Buffer(D3D12_HEAP_TYPE_DEFAULT, AlphaInfoBytes, D3D12_RESOURCE_STATE_COMMON, false);
@@ -655,9 +680,12 @@ private:
     ComPtr<ID3D12RootSignature> root_;
     ComPtr<ID3D12PipelineState> trace_, temporal_, spatial_, show_, shadowMaps_;
     ComPtr<ID3D12DescriptorHeap> heap_;
+    ComPtr<ID3D12DescriptorHeap> radianceClearHeap_;
     UINT descriptorSize_ = 0;
     ComPtr<ID3D12Resource> occlusion_, raw_, history_[2], bounceRaw_, bounce_[2], reflectionRaw_;
     ComPtr<ID3D12Resource> constants_;
+    ComPtr<ID3D12Resource> reflectionRadiance_;
+    bool reflectionRadianceValid_ = false;
     std::uint8_t* constantsMap_ = nullptr;
     unsigned constantEntry_ = 0;
     bool bounceKept_ = false;

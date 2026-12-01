@@ -5230,10 +5230,11 @@ void RtWritePayload()
         ++geometries;
         return true;
     };
-    const auto place = [&](const rt_scene::Instance& instance, std::uint64_t key) {
+    const auto place = [&](const rt_scene::Instance& instance, std::uint64_t key, bool level = false) {
         if (rtLink.instances.size() >= rt_link::MaxInstances) return;
         rt_link::InstanceRecord record{};
         record.geometry = key;
+        if (level) record.flags = rt_link::LevelInstance;
         std::memcpy(record.objectToWorld, instance.objectToWorld, sizeof(record.objectToWorld));
         rtLink.instances.push_back(record);
     };
@@ -5279,7 +5280,7 @@ void RtWritePayload()
         auto exact = instance;
         std::memset(exact.objectToWorld, 0, sizeof(exact.objectToWorld));
         exact.objectToWorld[0][0] = exact.objectToWorld[1][1] = exact.objectToWorld[2][2] = 1;
-        place(exact, key);
+        place(exact, key, true);
     }
     for (const auto& [instance, key] : moving)
         if (have(*instance, key)) {

@@ -14,7 +14,7 @@
 namespace rt_link {
 
 constexpr std::uint32_t Magic = 0x31545246; // FRT1, little endian
-constexpr std::uint32_t Version = 6;
+constexpr std::uint32_t Version = 7;
 
 constexpr std::size_t HeaderBytes = 4096;
 constexpr std::size_t MaxInstances = 16384;
@@ -69,6 +69,8 @@ struct InstanceRecord {
     float objectToWorld[3][4];  // rows, as D3D12_RAYTRACING_INSTANCE_DESC::Transform
 };
 static_assert(sizeof(InstanceRecord) == 64);
+constexpr std::uint32_t LevelInstance = 1u;
+constexpr std::uint32_t LevelHit = 1u << 23; // within the TLAS instance's 24-bit hit group field
 
 // Followed by vertexCount float3 positions (object space), then triangleCount * 3 uint32 indices into them; the next
 // record starts at the next multiple of 16 bytes. DynamicGeometry in triangleCount: a skinned character's pose of this
