@@ -21,6 +21,8 @@ cbuffer Constants : register(b0)
     float bias;         // game units the rays start off the surface
     uint rays;
     uint padding;
+    float2 jitter;      // this frame's shift of the scene in render pixels, x right and y down
+    float2 padding2;
 };
 
 RaytracingAccelerationStructure scene : register(t0);
@@ -35,8 +37,10 @@ float3 WorldAt(int2 pixel, out bool valid)
     pixel = clamp(pixel, int2(0, 0), int2(renderSize) - 1);
     const float z = depth[pixel];
     valid = z < 1.0;
-    // D3D9 pixel centres sit on integer coordinates, as in fsr_prepare.hlsl
-    const float2 ndc = float2(pixel.x * (2.0 / renderSize.x) - 1, 1 - pixel.y * (2.0 / renderSize.y));
+    // D3D9 pixel centres sit on integer coordinates, as in fsr_prepare.hlsl. The depth was drawn with FSR's shift:
+    // a pixel holds the surface the unshifted camera sees that many pixels the other way
+    const float2 shifted = float2(pixel) - jitter;
+    const float2 ndc = float2(shifted.x * (2.0 / renderSize.x) - 1, 1 - shifted.y * (2.0 / renderSize.y));
     const float4 world = mul(clipToWorld, float4(ndc, z, 1));
     return world.xyz / world.w;
 }

@@ -624,6 +624,8 @@ private:
                     for (unsigned col = 0; col < 4; ++col) matrix[row][col] = static_cast<float>(clipToWorld[row][col]);
                 rt_server::Scene::TraceSettings settings;
                 settings.view = rtView;
+                settings.jitterX = jitterX;
+                settings.jitterY = jitterY;
                 traced = scene_.Trace(list, depth_.Get(), matrix, width_, height_, settings);
             } catch (const std::runtime_error&) {
             }

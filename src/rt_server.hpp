@@ -82,6 +82,7 @@ public:
         float bias = 1.0f;
         std::uint32_t rays = 8;
         std::uint32_t view = 1;   // 3: the alignment check instead of occlusion
+        float jitterX = 0, jitterY = 0; // the frame's shift in render pixels, x right and y down
     };
 
     bool Trace(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, const float clipToWorld[4][4], std::uint32_t width,
@@ -128,6 +129,8 @@ public:
         constants.bias = settings.bias;
         constants.rays = settings.rays;
         constants.view = settings.view;
+        constants.jitter[0] = settings.jitterX;
+        constants.jitter[1] = settings.jitterY;
         Bind(list, constants);
         list->SetPipelineState(trace_.Get());
         list->Dispatch((traceWidth + 7) / 8, (traceHeight + 7) / 8, 1);
@@ -305,8 +308,10 @@ private:
         float bias;
         std::uint32_t rays;
         std::uint32_t padding;
+        float jitter[2];
+        float padding2[2];
     };
-    static_assert(sizeof(TraceConstants) == 28 * 4);
+    static_assert(sizeof(TraceConstants) == 32 * 4);
 
     // The table rt_trace.hlsl reads: t1 depth, t2 occlusion, then u0 occlusion, u1 output
     enum Descriptor : unsigned { DepthRead, OcclusionRead, OcclusionWrite, OutputWrite, DescriptorCount };
