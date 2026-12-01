@@ -99,6 +99,7 @@ public:
         float previousWorldToClip[4][4]{};
         float previousEye[3]{};
         std::uint32_t lightCount = 0;
+        std::uint32_t shadowLightCount = 0;
         rt_link::Light lights[rt_link::MaxLights]{};
     };
 
@@ -205,6 +206,7 @@ public:
         constants.wantLampLight = settings.lampLight;
         constants.reflectionNormalMode = reflectionNormals ? (settings.reflectionNormalsSrgb ? 2 : 1) : 0;
         constants.useNativeColor = useNativeColor;
+        constants.shadowLightCount = settings.shadowLightCount;
         std::memcpy(constants.lights, settings.lights, sizeof(constants.lights));
         for (unsigned i = 0; i < constants.lightCount; ++i) {
             auto& light = constants.lights[i];
@@ -474,7 +476,8 @@ private:
         std::uint32_t wantLampLight;
         std::uint32_t reflectionNormalMode;
         std::uint32_t useNativeColor;
-        std::uint32_t padding[3];
+        std::uint32_t shadowLightCount;
+        std::uint32_t padding[2];
         rt_link::Light lights[rt_link::MaxLights];
     };
     static_assert(offsetof(TraceConstants, lights) == 20 * 16);
@@ -689,6 +692,7 @@ private:
 
     // rt_trace.hlsl indexes the first two tables by one-based surface and texture slots.
     static constexpr unsigned MaxSurfaces = 65536, MaxTextures = 16384;
+    static_assert(MaxTextures <= 0xffff); // two texture slots in the surface's third word
     static constexpr std::size_t TextureTable = MaxSurfaces * 16;
     static constexpr std::size_t TexcoordData = TextureTable + MaxTextures * 16;
     static constexpr std::size_t TexcoordCapacity = 24u << 20;
@@ -755,9 +759,10 @@ private:
                         texcoordsWritten_ += bytes;
                     }
                     if (bottom.texcoords) {
+                        const std::uint32_t diffuseSlot = diffuse == textureSlots_.end() ? 0 : diffuse->second;
+                        const std::uint32_t emissiveSlot = emissive == textureSlots_.end() ? 0 : emissive->second;
                         const std::uint32_t surface[]{bottom.normalBase, bottom.texcoords,
-                            diffuse == textureSlots_.end() ? 0 : diffuse->second,
-                            emissive == textureSlots_.end() ? 0 : emissive->second};
+                            diffuseSlot | (emissiveSlot << 16), record.ambient};
                         StageMaterial((bottom.surface - 1) * 16, surface, sizeof(surface));
                     }
                 }

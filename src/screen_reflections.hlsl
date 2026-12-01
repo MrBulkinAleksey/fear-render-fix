@@ -1,7 +1,7 @@
 // Trace the visible opaque scene at half resolution and reconstruct it at full resolution before FSR and the HUD.
 sampler2D Scene : register(s0);
 sampler2D Depth : register(s1);
-sampler2D Reflections : register(s2); // hit radiance times confidence, receiver view depth
+sampler2D Reflections : register(s2); // hit radiance times confidence, confidence (-1 for a valid receiver with no hit)
 sampler2D GBufferNormal : register(s6);
 sampler2D GBufferAlbedo : register(s7); // alpha is the receiver coverage mask
 sampler2D GBufferSpecular : register(s8); // specular colour (material encoding), gloss in alpha
@@ -66,7 +66,7 @@ float4 ReflectionTrace(float2 halfUV : TEXCOORD0) : COLOR0
     float2 uv = ReceiverUV(floor(halfUV / Temporal.zw));
     float z = ViewZ(uv);
     if (z <= 0 || z > Settings.w || tex2Dlod(GBufferAlbedo, float4(uv, 0, 0)).a <= 0.5) return 0;
-    float4 miss = float4(0, 0, 0, -z);
+    float4 miss = float4(0, 0, 0, -1);
     float4 spec = tex2Dlod(GBufferSpecular, float4(uv, 0, 0));
     if (max(spec.r, max(spec.g, spec.b)) < 0.02) return miss;
 
@@ -135,7 +135,7 @@ float4 ReflectionTrace(float2 halfUV : TEXCOORD0) : COLOR0
         previousDelta = separation;
     }
     if (hitConfidence <= 0) return miss;
-    return float4(HitRadiance(hitUV, hitDepth, hitDistance, Roughness(spec.a)) * hitConfidence, z);
+    return float4(HitRadiance(hitUV, hitDepth, hitDistance, Roughness(spec.a)) * hitConfidence, hitConfidence);
 }
 
 float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
@@ -163,7 +163,7 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
         float2 sampleUV = ReceiverUV(tap);
         float4 tapNormal = tex2Dlod(GBufferNormal, float4(sampleUV, 0, 0));
         float4 tapSpec = tex2Dlod(GBufferSpecular, float4(sampleUV, 0, 0));
-        float plane = dot(n, ViewPosition(sampleUV, abs(sample.a)) - p);
+        float plane = dot(n, ViewPosition(sampleUV, ViewZ(sampleUV)) - p);
         float depthWeight = saturate(1 - abs(plane) / max(2, z * 0.006));
         float3 difference = tapNormal.xyz - stored.xyz;
         float normalWeight = saturate(1 - 5 * dot(difference, difference)) * (1 - abs(stored.a - tapNormal.a));
@@ -172,7 +172,7 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
         float weight = sample.a != 0 ? w.x * w.y * depthWeight * normalWeight * specWeight : 0;
         radiance += sample.rgb * weight;
         total += weight;
-        covered += sample.a > 0 ? weight : 0;
+        covered += saturate(sample.a) * weight;
     }
     radiance /= max(total, 0.25);
     float screenCoverage = saturate(covered / max(total, 0.25));

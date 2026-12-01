@@ -125,6 +125,12 @@ private:
             return;
         }
         auto& header = *reinterpret_cast<rt_link::Header*>(sceneView_);
+        if (header.magic != rt_link::Magic || header.version != rt_link::Version) {
+            Log("Ray tracing off: incompatible scene mapping");
+            UnmapViewOfFile(sceneView_);
+            sceneView_ = nullptr;
+            return;
+        }
         char why[sizeof(header.message)]{};
         bool ready = false;
         try {
@@ -646,6 +652,7 @@ private:
                 if (lampShadows || settings.lampLight) {
                     const auto& header = *reinterpret_cast<const rt_link::Header*>(sceneView_);
                     settings.lightCount = std::min(header.lightCount, rt_link::MaxLights);
+                    settings.shadowLightCount = std::min({header.shadowLightCount, settings.lightCount, rt_link::ShadowLights});
                     std::copy_n(header.lights, settings.lightCount, settings.lights);
                 }
                 settings.jitterX = jitterX;

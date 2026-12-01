@@ -14,7 +14,7 @@
 namespace rt_link {
 
 constexpr std::uint32_t Magic = 0x31545246; // FRT1, little endian
-constexpr std::uint32_t Version = 5;
+constexpr std::uint32_t Version = 6;
 
 constexpr std::size_t HeaderBytes = 4096;
 constexpr std::size_t MaxInstances = 16384;
@@ -57,7 +57,7 @@ struct MaterialRecord {
     std::uint32_t diffuse;
     std::uint32_t emissive;
     std::uint32_t triangles;
-    std::uint32_t padding;
+    std::uint32_t ambient;     // native ambient RGB8, or zero when that draw has no ambient constant
     // Followed by three float2 UVs per triangle, in BLAS primitive order.
 };
 static_assert(sizeof(MaterialRecord) == 24);
@@ -122,9 +122,10 @@ struct Header {
     std::uint32_t geometryBytes;
     std::uint32_t instanceCount;
     std::uint32_t lightCount;
+    std::uint32_t shadowLightCount;
     std::uint32_t textureBytes;
     std::uint32_t materialBytes;
-    Light lights[MaxLights];    // the first ShadowLights also get shadow maps
+    Light lights[MaxLights];    // the first shadowLightCount also get shadow maps
 
     // The helper's, for the game's log
     State state;

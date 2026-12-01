@@ -55,6 +55,7 @@ cbuffer Constants : register(b0)
     uint wantLampLight;
     uint reflectionNormalMode;
     uint useNativeColor;
+    uint shadowLightCount;
     PointLight lights[12];
 };
 
@@ -223,26 +224,27 @@ float TraceAny(RayDesc ray)
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : -1;
 }
 
-// The scene's light where a world point is seen on screen, or false where it is off screen or hidden there
-bool LightAt(float3 world, float3 eye, out float3 light)
+// The scene's light where a world point is visible. Reflections also fade this sample at the screen edge.
+float LightAt(float3 world, float3 eye, bool reflection, out float3 light)
 {
     light = 0;
     const float4 clip = mul(worldToClip, float4(world, 1));
-    if (clip.w <= 1e-3) return false;
+    if (clip.w <= 1e-3) return 0;
     const float2 ndc = clip.xy / clip.w;
     // Back to the shifted pixel the depth and scene were drawn at
     const float2 pixel = float2((ndc.x + 1) * 0.5 * renderSize.x, (1 - ndc.y) * 0.5 * renderSize.y) + jitter;
     const int2 at = int2(round(pixel));
-    if (any(at < 0) || any(at >= int2(renderSize))) return false;
+    if (any(at < 0) || any(at >= int2(renderSize))) return 0;
     bool valid;
     const float3 seen = WorldAt(at, valid);
     const float expected = length(world - eye);
-    if (!valid || abs(length(seen - eye) - expected) > 0.03 * expected + 4) return false;
+    if (!valid || abs(length(seen - eye) - expected) > 0.03 * expected + 4) return 0;
     float3 color;
     [branch] if (useNativeColor) color = nativeColor[at].bgr;
     else color = sceneColor[at].rgb;
     light = color * color;
-    return true;
+    const float2 edge = 0.5 - abs((pixel + 0.5) / renderSize - 0.5);
+    return reflection ? smoothstep(0, 0.075, min(edge.x, edge.y)) : 1;
 }
 
 float3 DecodeSrgb(float3 value)
@@ -285,12 +287,6 @@ float2 SurfaceUv(HitSurface surface)
     return a * (1 - t.x - t.y) + b * t.x + c * t.y;
 }
 
-float3 SurfaceAlbedo(HitSurface surface)
-{
-    if (surface.material.z == 0) return 0.18;
-    return SampleMaterial(surface.material.z, 0, SurfaceUv(surface), true);
-}
-
 void CubeCoordinates(float3 direction, out uint face, out float2 uv)
 {
     const float3 axis = abs(direction);
@@ -327,9 +323,8 @@ float3 ProjectedColor(PointLight light, float3 world)
 }
 
 // Shade hidden hits with the two strongest candidates after the projector masks and before tracing lamp visibility.
-float3 LampRadiance(float3 world, HitSurface surface)
+float3 LampRadiance(float3 world, float3 normal, float3 albedo)
 {
-    const float3 normal = surface.normal;
     if (dot(normal, normal) < 0.5) return 0;
     uint2 best = 0;
     float2 rank = 0;
@@ -375,28 +370,40 @@ float3 LampRadiance(float3 world, HitSurface surface)
         shadow.TMax = max(0, distance - 20);
         if (TraceAny(shadow) < 0) result += selected == 0 ? first : second;
     }
-    return min(result * (SurfaceAlbedo(surface) / 3.14159265), 1);
+    return min(result * (albedo / 3.14159265), 1);
 }
 
-float3 HitRadiance(RayDesc ray, float3 eye, float distance, out bool covered)
+float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, out bool covered)
 {
     HitSurface surface;
     const float hit = TraceNearest(ray, true, surface);
     covered = false;
     if (hit < 0) return 0;
     const float3 world = ray.Origin + ray.Direction * hit;
-    float3 light;
-    covered = LightAt(world, eye, light);
-    const float3 emission = surface.material.w ? SampleMaterial(surface.material.w, 0, SurfaceUv(surface), true) : 0;
-    if (covered) {
-        // The native scene already contains the visible panel's emission.
-        light = max(light, emission);
-    } else {
-        light = emission;
-        if (wantLampLight != 0) light += LampRadiance(world, surface);
-        covered = any(light > 1e-5);
+    float3 shown;
+    const float visible = LightAt(world, eye, reflection, shown);
+    const uint diffuse = surface.material.z & 0xffffu;
+    const uint emissive = surface.material.z >> 16;
+    const float2 uv = surface.material.z ? SurfaceUv(surface) : 0;
+    const float3 emission = emissive ? SampleMaterial(emissive, 0, uv, true) : 0;
+    float3 light = max(shown, emission);
+    covered = visible > 0;
+    if (visible < 1) {
+        float3 rebuilt = emission;
+        const uint ambient = reflection ? surface.material.w : 0;
+        if (wantLampLight != 0 || ambient) {
+            const float3 albedo = diffuse ? SampleMaterial(diffuse, 0, uv, true) : 0.18;
+            if (ambient && diffuse) {
+                const float3 tint = float3(ambient & 255, (ambient >> 8) & 255, (ambient >> 16) & 255) / 255.0;
+                // Approximate the native ambient pass from the material and its own ambient colour.
+                rebuilt += albedo * DecodeSrgb(tint);
+            }
+            if (wantLampLight != 0) rebuilt += LampRadiance(world, surface.normal, albedo);
+        }
+        light = lerp(saturate(rebuilt), light, visible);
+        covered = covered || any(rebuilt > 1e-5);
     }
-    return light * (1 - smoothstep(distance * 0.8, distance, hit));
+    return light * (1 - smoothstep(ray.TMax * 0.8, ray.TMax, hit));
 }
 
 float3 ReflectionNormal(int2 pixel, float3 geometric)
@@ -477,7 +484,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         ray.TMax = 1200;
         bool covered = false;
         if (dot(shading, shading) > 0.5 && dot(ray.Direction, normal) > 0)
-            reflection = HitRadiance(ray, eye, ray.TMax, covered);
+            reflection = HitRadiance(ray, eye, true, covered);
         const float4 value = float4(reflection, covered ? viewDepth : 0);
         reflectionRaw[id.xy] = value;
         if (writeGame & 4) gameReflection[id.xy] = value;
@@ -505,7 +512,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
             ray.TMin = 0;
             ray.TMax = bounceReach;
             bool covered;
-            bounce += HitRadiance(ray, eye, ray.TMax, covered);
+            bounce += HitRadiance(ray, eye, false, covered);
         }
         bounce /= max(bounceRays, 1u);
     }
@@ -531,7 +538,7 @@ void ShadowMaps(uint3 id : SV_DispatchThreadID)
     const float3 direction = normalize(CubeDirection(tile.x + 3 * tile.y, uv));
     float4 radialDepth = 1;
     [loop]
-    for (uint i = 0; i < min(lightCount, 4); ++i) {
+    for (uint i = 0; i < shadowLightCount; ++i) {
         const PointLight light = lights[i];
         RayDesc ray;
         ray.Origin = light.position;
