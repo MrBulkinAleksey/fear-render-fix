@@ -3,17 +3,20 @@
 
 // Needs <dxgi1_4.h> and fsr_link.hpp, included at the top of fsr_replay.cpp
 #include "fsr_prepare.h"
+#include "rt_server.hpp"
 
 class Server {
 public:
-    Server(HANDLE mapping, HANDLE request, HANDLE response, HANDLE game)
-        : mapping_(mapping), request_(request), response_(response), game_(game) {}
+    Server(HANDLE mapping, HANDLE request, HANDLE response, HANDLE game, HANDLE scene)
+        : mapping_(mapping), request_(request), response_(response), game_(game), sceneMapping_(scene) {}
 
     ~Server()
     {
         if (queue_ && localFence_) WaitIdle();
         upscaler_.Destroy();
         if (shared_) UnmapViewOfFile(shared_);
+        if (sceneView_) UnmapViewOfFile(sceneView_);
+        if (sceneMapping_) CloseHandle(sceneMapping_);
         for (auto handle : {mapping_, request_, response_, game_}) {
             if (handle) CloseHandle(handle);
         }
@@ -38,6 +41,7 @@ public:
             CreateDevice();
             upscaler_.Load();
             CreatePipelines();
+            StartScene();
             Respond(serial, true, "%s", adapterName_);
         } catch (const std::exception& error) {
             Log("Start failed: %s", error.what());
@@ -106,6 +110,48 @@ private:
 
     HANDLE mapping_, request_, response_, game_;
     fsr_link::Shared* shared_ = nullptr;
+
+    // The ray-traced scene, with [RayTracing] on in the game (rt_link.hpp)
+    HANDLE sceneMapping_ = nullptr;
+    std::uint8_t* sceneView_ = nullptr;
+    rt_server::Scene scene_;
+
+    void StartScene()
+    {
+        if (!sceneMapping_) return;
+        sceneView_ = static_cast<std::uint8_t*>(MapViewOfFile(sceneMapping_, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, rt_link::Size));
+        if (!sceneView_) {
+            Log("Ray tracing: the scene mapping could not be mapped (%lu)", GetLastError());
+            return;
+        }
+        auto& header = *reinterpret_cast<rt_link::Header*>(sceneView_);
+        char why[sizeof(header.message)]{};
+        bool ready = false;
+        try {
+            ready = scene_.Init(device_.Get(), queue_.Get(), &Server::Log, why, sizeof(why));
+        } catch (const std::exception& error) {
+            std::snprintf(why, sizeof(why), "%s", error.what());
+        }
+        if (!ready) Log("Ray tracing off: %s", why);
+        std::memcpy(header.message, why, sizeof(header.message));
+        MemoryBarrier();
+        header.state = ready ? rt_link::State::Ready : rt_link::State::Unsupported;
+    }
+
+    // The scene's payload, read while the game waits for this Evaluate's answer; a failure turns ray tracing off only
+    void UpdateScene()
+    {
+        if (!sceneView_ || !scene_.Ready()) return;
+        auto& header = *reinterpret_cast<rt_link::Header*>(sceneView_);
+        if (header.state != rt_link::State::Ready) return;
+        try {
+            scene_.Update(header, sceneView_);
+        } catch (const std::exception& error) {
+            Log("Ray tracing failed: %s", error.what());
+            std::snprintf(header.message, sizeof(header.message), "%s", error.what());
+            header.state = rt_link::State::Failed;
+        }
+    }
 
     ComPtr<ID3D12Device> device_;
     ComPtr<ID3D12CommandQueue> queue_;
@@ -496,6 +542,7 @@ private:
         const float jitterX = std::isfinite(shared_->jitterX) ? std::clamp(shared_->jitterX, -1.0f, 1.0f) : 0.0f;
         const float jitterY = std::isfinite(shared_->jitterY) ? std::clamp(shared_->jitterY, -1.0f, 1.0f) : 0.0f;
         if (!width_ || !value) throw std::runtime_error("Evaluate before Configure");
+        UpdateScene();
 
         fsr_live::Camera camera{};
         try {
@@ -625,9 +672,9 @@ HANDLE HandleFromArgument(const wchar_t* argument)
     return reinterpret_cast<HANDLE>(static_cast<std::intptr_t>(static_cast<std::int32_t>(value)));
 }
 
-int Serve(wchar_t** arguments)
+int Serve(wchar_t** arguments, int count)
 {
     Server server(HandleFromArgument(arguments[0]), HandleFromArgument(arguments[1]), HandleFromArgument(arguments[2]),
-        HandleFromArgument(arguments[3]));
+        HandleFromArgument(arguments[3]), count > 4 ? HandleFromArgument(arguments[4]) : nullptr);
     return server.Run();
 }

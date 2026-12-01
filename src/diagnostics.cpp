@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cwchar>
 #include <new>
+#include <unordered_set>
 
 #include "cas_bytecode.hpp"
 #include "contact_shadows.hpp"
@@ -29,6 +30,7 @@
 #include "material_filtering.hpp"
 #include "object_motion.hpp"
 #include "reflection_filter.hpp"
+#include "rt_link.hpp"
 #include "rt_scene.hpp"
 #include "screen_reflections_bytecode.hpp"
 #include "shader_bytecode.hpp"
@@ -1771,6 +1773,8 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     UINT count);
 void RtSceneEndFrame();
 void RtSceneSampleDraw(IDirect3DDevice9* device, UINT count);
+HANDLE RtSceneMapping();
+void RtWritePayload();
 
 HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
 {
@@ -3814,7 +3818,7 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
             return false;
         }
         Log("status stage=fsr-helper-start");
-        if (!live.helper.Start(executable, logFile, live.bridge->luid, 20000)) {
+        if (!live.helper.Start(executable, logFile, live.bridge->luid, 20000, RtSceneMapping())) {
             LiveFail("helper", live.helper.failure, static_cast<long>(live.helper.error), live.helper.Message());
             return false;
         }
@@ -3959,6 +3963,8 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
         return;
     }
 
+    // The helper is between requests: the scene's mapping is the game's to write
+    RtWritePayload();
     const std::uint64_t value = live.value + 1;
     IDirect3DSurface9* target = source;
     if (scaled && (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target)) || !target)) return;
@@ -4691,6 +4697,124 @@ void SampleDraw(IDirect3DDevice9* device, UINT count, bool depthPass)
     rtGather.samples.push_back({buffer, vertexHash, pixelHash, count, depthPass});
 }
 
+// The scene's way to the helper (rt_link.hpp): what it has been sent in this epoch, and the level's own geometry seen
+// so far, kept while the level stays (it is placed by the identity, so a wall out of view still casts)
+struct RtLink {
+    HANDLE mapping = nullptr;
+    std::uint8_t* view = nullptr;
+    bool failed = false;
+    std::uint32_t serial = 0, epoch = 1;
+    std::uint64_t erasures = 0;
+    std::unordered_set<std::uint64_t> sent;
+    std::unordered_map<std::uint64_t, rt_scene::Instance> level;
+    std::vector<std::uint8_t> geometry;
+    std::vector<rt_link::InstanceRecord> instances;
+    std::vector<float> positions;
+    std::vector<std::uint32_t> indices;
+    unsigned payloads = 0, epochs = 0, lastGeometries = 0, lastInstances = 0, deferred = 0;
+    std::size_t lastBytes = 0;
+} rtLink;
+
+HANDLE RtSceneMapping()
+{
+    if (!buffer_census::copyBuffers || rtLink.failed) return nullptr;
+    if (!rtLink.mapping) {
+        rtLink.mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(rt_link::Size), nullptr);
+        rtLink.view = rtLink.mapping ? static_cast<std::uint8_t*>(MapViewOfFile(rtLink.mapping, FILE_MAP_WRITE, 0, 0, rt_link::Size))
+                                     : nullptr;
+        if (!rtLink.view) {
+            Log("error stage=rt-link-mapping code=%lu", GetLastError());
+            if (rtLink.mapping) CloseHandle(rtLink.mapping);
+            rtLink.mapping = nullptr;
+            rtLink.failed = true;
+            return nullptr;
+        }
+        auto& header = *reinterpret_cast<rt_link::Header*>(rtLink.view);
+        header.magic = rt_link::Magic;
+        header.version = rt_link::Version;
+        header.epoch = rtLink.epoch;
+        Log("status stage=rt-link-mapping mb=%.1f", double(rt_link::Size) / 1048576.0);
+    }
+    return rtLink.mapping;
+}
+
+// Called just before Evaluate is posted, with the helper between requests: the geometries it has not had yet, as far
+// as this payload's budget goes, and every instance of the last finished frame whose geometry it has
+void RtWritePayload()
+{
+    if (!rtLink.view) return;
+    auto& header = *reinterpret_cast<rt_link::Header*>(rtLink.view);
+    if (header.state == rt_link::State::Unsupported || header.state == rt_link::State::Failed) return;
+    auto& store = buffer_census::store;
+    if (const auto erasures = store.Erasures(); erasures != rtLink.erasures) {
+        // Buffers went (a level was unloaded): geometry built from them may be gone, start over
+        rtLink.erasures = erasures;
+        ++rtLink.epoch;
+        ++rtLink.epochs;
+        rtLink.sent.clear();
+        rtLink.level.clear();
+    }
+
+    constexpr std::size_t Budget = 4u << 20;
+    rtLink.geometry.clear();
+    rtLink.instances.clear();
+    unsigned geometries = 0;
+    const auto have = [&](const rt_scene::Instance& instance, std::uint64_t key) {
+        if (rtLink.sent.contains(key)) return true;
+        if (!rt_scene::Extract(store, instance, rtLink.positions, rtLink.indices)) return false;
+        const auto vertexCount = std::uint32_t(rtLink.positions.size() / 3);
+        const auto triangleCount = std::uint32_t(rtLink.indices.size() / 3);
+        const auto bytes = rt_link::RecordBytes(vertexCount, triangleCount);
+        if (rtLink.geometry.size() + bytes > Budget) {
+            ++rtLink.deferred;
+            return false;
+        }
+        const auto at = rtLink.geometry.size();
+        rtLink.geometry.resize(at + bytes, 0);
+        const rt_link::GeometryRecord record{key, vertexCount, triangleCount};
+        std::memcpy(rtLink.geometry.data() + at, &record, sizeof(record));
+        std::memcpy(rtLink.geometry.data() + at + sizeof(record), rtLink.positions.data(), rtLink.positions.size() * sizeof(float));
+        std::memcpy(rtLink.geometry.data() + at + sizeof(record) + rtLink.positions.size() * sizeof(float), rtLink.indices.data(),
+            rtLink.indices.size() * sizeof(std::uint32_t));
+        rtLink.sent.insert(key);
+        ++geometries;
+        return true;
+    };
+    const auto place = [&](const rt_scene::Instance& instance, std::uint64_t key) {
+        if (rtLink.instances.size() >= rt_link::MaxInstances) return;
+        rt_link::InstanceRecord record{};
+        record.geometry = key;
+        std::memcpy(record.objectToWorld, instance.objectToWorld, sizeof(record.objectToWorld));
+        rtLink.instances.push_back(record);
+    };
+
+    // Characters wait for skinning; everything else of the last frame, the level's parts kept for good
+    std::vector<std::pair<const rt_scene::Instance*, std::uint64_t>> moving;
+    for (const auto& instance : rtGather.frame.Last()) {
+        if (instance.skinned || !instance.hasWorld) continue;
+        const auto key = rt_scene::GeometryKey(instance);
+        if (rt_scene::PlacedAsIs(instance)) rtLink.level.try_emplace(key, instance);
+        else moving.emplace_back(&instance, key);
+    }
+    for (const auto& [key, instance] : rtLink.level)
+        if (have(instance, key)) place(instance, key);
+    for (const auto& [instance, key] : moving)
+        if (have(*instance, key)) place(*instance, key);
+
+    std::memcpy(rtLink.view + rt_link::GeometryOffset, rtLink.geometry.data(), rtLink.geometry.size());
+    std::memcpy(rtLink.view + rt_link::InstancesOffset, rtLink.instances.data(), rtLink.instances.size() * sizeof(rt_link::InstanceRecord));
+    header.epoch = rtLink.epoch;
+    header.geometryCount = geometries;
+    header.geometryBytes = std::uint32_t(rtLink.geometry.size());
+    header.instanceCount = std::uint32_t(rtLink.instances.size());
+    MemoryBarrier();
+    header.serial = ++rtLink.serial;
+    ++rtLink.payloads;
+    rtLink.lastGeometries = geometries;
+    rtLink.lastInstances = unsigned(rtLink.instances.size());
+    rtLink.lastBytes = rtLink.geometry.size();
+}
+
 // A draw without indices, only for the sampled frame
 void RtSceneSampleDraw(IDirect3DDevice9* device, UINT count)
 {
@@ -4851,6 +4975,20 @@ void RtSceneEndFrame()
         if (stats.problems[i])
             problems += std::string(" ") + rt_scene::ProblemName(rt_scene::Problem(i)) + "=" + std::to_string(stats.problems[i]);
     if (!problems.empty()) Log("status stage=rt-scene-problems%s", problems.c_str());
+    if (rtLink.view) {
+        const auto& header = *reinterpret_cast<const rt_link::Header*>(rtLink.view);
+        char message[sizeof(header.message) + 1]{};
+        std::memcpy(message, header.message, sizeof(header.message));
+        static const char* states[] = {"starting", "unsupported", "ready", "failed"};
+        Log("status stage=rt-link payloads=%u epoch=%u epochs=%u level_parts=%zu sent_geometries=%zu last_geometries=%u "
+            "last_kb=%zu last_instances=%u deferred=%u helper=%s seen=%u bottom_levels=%u bottom_mb=%.1f helper_triangles=%llu "
+            "top_instances=%u helper_ms=%.3f message=\"%s\"", rtLink.payloads, rtLink.epoch, rtLink.epochs, rtLink.level.size(),
+            rtLink.sent.size(), rtLink.lastGeometries, rtLink.lastBytes / 1024, rtLink.lastInstances, rtLink.deferred,
+            unsigned(header.state) < 4 ? states[unsigned(header.state)] : "?", header.seenSerial, header.blasCount,
+            double(header.blasBytes) / 1048576.0, (unsigned long long)header.triangles, header.instancesBuilt, header.buildMs, message);
+    } else if (rtLink.failed) {
+        Log("status stage=rt-link failed=1");
+    }
     // One placed instance as a sanity check of the derived matrices: its translation in game units
     for (const auto& instance : rtGather.frame.Last())
         if (instance.hasWorld && !instance.skinned) {

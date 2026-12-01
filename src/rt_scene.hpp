@@ -56,6 +56,7 @@ public:
         bytes_ -= found->second.bytes.size();
         copies_.erase(found);
         ++generation_;
+        ++erasures_;
     }
 
     // Runs f(const BufferCopy*) under the lock; nullptr for a buffer without a copy
@@ -93,12 +94,15 @@ public:
     std::size_t Bytes() const { std::lock_guard lock(mutex_); return bytes_; }
     std::size_t Count() const { std::lock_guard lock(mutex_); return copies_.size(); }
     std::uint64_t Generation() const { std::lock_guard lock(mutex_); return generation_; }
+    // Copies dropped with their buffers so far: geometry built from them may no longer exist
+    std::uint64_t Erasures() const { std::lock_guard lock(mutex_); return erasures_; }
 
 private:
     mutable std::mutex mutex_;
     std::unordered_map<const void*, BufferCopy> copies_;
     std::size_t bytes_ = 0;
     std::uint64_t generation_ = 0;
+    std::uint64_t erasures_ = 0;
 };
 
 // Where a vertex's position is: D3DDECLTYPE_FLOAT3 or FLOAT4 at this byte offset in stream 0
@@ -201,6 +205,55 @@ inline bool DeriveWorld(const fsr_live::Matrix& clipToWorld, Instance& instance)
             instance.objectToWorld[r][c] = float(value);
         }
     instance.hasWorld = true;
+    return true;
+}
+
+// The instance's triangles as their own small mesh: the float3 positions of the vertices they use, in the order first
+// used, and the triangles' indices into them. False when the copies don't hold it (see Check).
+inline bool Extract(const Store& store, const Instance& instance, std::vector<float>& positions, std::vector<std::uint32_t>& indices)
+{
+    positions.clear();
+    indices.clear();
+    if (Check(store, instance) != Problem::None) return false;
+    return store.WithBoth(instance.indexBuffer, instance.vertexBuffer, [&](const BufferCopy* indexCopy, const BufferCopy* vertexCopy) {
+        if (!indexCopy || !vertexCopy) return false;
+        std::vector<std::uint32_t> remap(instance.vertexCount, 0xffffffffu);
+        const std::uint64_t first = std::uint64_t(instance.startIndex) * indexCopy->indexSize;
+        const std::uint64_t count = std::uint64_t(instance.triangleCount) * 3;
+        indices.reserve(count);
+        for (std::uint64_t i = 0; i < count; ++i) {
+            std::uint32_t index = 0;
+            if (indexCopy->indexSize == 2) {
+                std::uint16_t value;
+                std::memcpy(&value, indexCopy->bytes.data() + first + i * 2, 2);
+                index = value;
+            } else {
+                std::memcpy(&index, indexCopy->bytes.data() + first + i * 4, 4);
+            }
+            auto& local = remap[index - instance.minIndex];
+            if (local == 0xffffffffu) {
+                local = std::uint32_t(positions.size() / 3);
+                const std::size_t at = std::size_t(instance.streamOffset) +
+                    std::size_t(std::int64_t(instance.baseVertex) + index) * instance.stride + instance.position.offset;
+                float position[3];
+                std::memcpy(position, vertexCopy->bytes.data() + at, sizeof(position));
+                positions.insert(positions.end(), position, position + 3);
+            }
+            indices.push_back(local);
+        }
+        return true;
+    });
+}
+
+// The level itself: placed by the identity, drawn in world coordinates
+inline bool PlacedAsIs(const Instance& instance)
+{
+    if (!instance.hasWorld) return false;
+    for (unsigned r = 0; r < 3; ++r)
+        for (unsigned c = 0; c < 4; ++c) {
+            const float expected = r == c ? 1.0f : 0.0f;
+            if (std::abs(instance.objectToWorld[r][c] - expected) > (c == 3 ? 0.5f : 1e-3f)) return false;
+        }
     return true;
 }
 

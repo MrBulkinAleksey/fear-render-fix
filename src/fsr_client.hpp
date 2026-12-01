@@ -20,7 +20,8 @@ public:
     ~Helper() { Stop(); }
 
     // Starts the helper and waits until it has made its device on the game's adapter and loaded FSR
-    bool Start(const wchar_t* executable, HANDLE log, LUID adapter, DWORD timeoutMs)
+    // scene: the ray-traced scene's mapping (rt_link.hpp), handed to the helper as a fifth handle, or nullptr
+    bool Start(const wchar_t* executable, HANDLE log, LUID adapter, DWORD timeoutMs, HANDLE scene = nullptr)
     {
         Stop();
         mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(fsr_link::Shared), nullptr);
@@ -46,15 +47,20 @@ public:
         const fsr_live::Handle childResponse(fsr_live::Inheritable(response_, EVENT_MODIFY_STATE, 0));
         const fsr_live::Handle childGame(fsr_live::Inheritable(GetCurrentProcess(), PROCESS_DUP_HANDLE | SYNCHRONIZE, 0));
         if (!childMapping || !childRequest || !childResponse || !childGame) return Fail("inherit-handles");
+        const fsr_live::Handle childScene(scene ? fsr_live::Inheritable(scene, FILE_MAP_READ | FILE_MAP_WRITE, 0) : nullptr);
+        if (scene && !childScene) return Fail("inherit-scene");
 
-        wchar_t arguments[160];
-        const int length = std::swprintf(arguments, sizeof(arguments) / sizeof(arguments[0]), L"--serve %llu %llu %llu %llu",
+        wchar_t arguments[200];
+        int length = std::swprintf(arguments, sizeof(arguments) / sizeof(arguments[0]), L"--serve %llu %llu %llu %llu",
             fsr_live::HandleArgument(childMapping.Get()), fsr_live::HandleArgument(childRequest.Get()),
             fsr_live::HandleArgument(childResponse.Get()), fsr_live::HandleArgument(childGame.Get()));
+        if (length > 0 && scene)
+            length += std::swprintf(arguments + length, sizeof(arguments) / sizeof(arguments[0]) - length, L" %llu",
+                fsr_live::HandleArgument(childScene.Get()));
         if (length < 0 || size_t(length) >= sizeof(arguments) / sizeof(arguments[0])) return Fail("format-arguments");
-        const HANDLE inherited[] = {childMapping.Get(), childRequest.Get(), childResponse.Get(), childGame.Get()};
+        const HANDLE inherited[] = {childMapping.Get(), childRequest.Get(), childResponse.Get(), childGame.Get(), childScene.Get()};
         const char* launchFailure = nullptr;
-        process_ = fsr_live::StartProcess(executable, arguments, log, inherited, 4, error, launchFailure);
+        process_ = fsr_live::StartProcess(executable, arguments, log, inherited, scene ? 5 : 4, error, launchFailure);
         if (!process_) {
             failure = launchFailure;
             return false;

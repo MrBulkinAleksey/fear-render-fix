@@ -527,7 +527,7 @@ int wmain(int argc, wchar_t** argv)
             CheckLiveDecoder();
             return 0;
         }
-        if (argc == 6 && std::wstring_view(argv[1]) == L"--serve") return Serve(argv + 2);
+        if ((argc == 6 || argc == 7) && std::wstring_view(argv[1]) == L"--serve") return Serve(argv + 2, argc - 2);
         const bool liveReplay = argc == 4 && std::wstring_view(argv[1]) == L"--live-input";
         if (argc != 3 && !liveReplay) {
             std::fprintf(stderr, "Usage: FEAR.FsrReplay.exe <capture.ffsr> <output.bmp>\n");
