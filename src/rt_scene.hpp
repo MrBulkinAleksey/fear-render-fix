@@ -1,0 +1,250 @@
+#pragma once
+
+// The scene for ray tracing, gathered on the game's side. F.E.A.R. fills each level's vertex and index buffers once,
+// in the managed pool (system memory behind them), so a copy taken when the game unlocks a buffer holds the level's
+// geometry for good. Sikkmod's depth pass then draws every opaque object with its own mObjectToClip: each such draw
+// is an instance of a range of those buffers, placed in the world by that matrix and the frame's camera.
+// D3D-free: the hooks in diagnostics.cpp feed it, tests can drive it directly.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+#include "fsr_camera.hpp"
+
+namespace rt_scene {
+
+// A CPU copy of one managed buffer, filled from the game's own writes
+struct BufferCopy {
+    std::vector<std::uint8_t> bytes;
+    std::uint64_t written = 0;  // bytes the game wrote into it so far (whole-buffer writes count its size)
+    std::uint32_t indexSize = 0; // 2 or 4 for an index buffer, 0 for a vertex buffer
+};
+
+class Store {
+public:
+    // The game wrote [offset, offset + size) of a buffer of totalSize bytes; data is what it wrote
+    void Write(const void* buffer, std::uint32_t totalSize, std::uint32_t indexSize, std::uint32_t offset,
+        std::uint32_t size, const void* data)
+    {
+        if (!buffer || !data || !totalSize || offset >= totalSize) return;
+        if (!size || size > totalSize - offset) size = totalSize - offset;
+        std::lock_guard lock(mutex_);
+        auto& copy = copies_[buffer];
+        if (copy.bytes.size() != totalSize) {
+            bytes_ -= copy.bytes.size();
+            copy.bytes.assign(totalSize, 0);
+            copy.written = 0;
+            bytes_ += totalSize;
+        }
+        copy.indexSize = indexSize;
+        std::memcpy(copy.bytes.data() + offset, data, size);
+        copy.written += size;
+        ++generation_;
+    }
+
+    void Erase(const void* buffer)
+    {
+        std::lock_guard lock(mutex_);
+        const auto found = copies_.find(buffer);
+        if (found == copies_.end()) return;
+        bytes_ -= found->second.bytes.size();
+        copies_.erase(found);
+        ++generation_;
+    }
+
+    // Runs f(const BufferCopy*) under the lock; nullptr for a buffer without a copy
+    template <typename F>
+    auto With(const void* buffer, F&& f) const
+    {
+        std::lock_guard lock(mutex_);
+        const auto found = copies_.find(buffer);
+        return f(found == copies_.end() ? nullptr : &found->second);
+    }
+
+    // f(first, second) with the copies of two buffers under one lock
+    template <typename F>
+    auto WithBoth(const void* first, const void* second, F&& f) const
+    {
+        std::lock_guard lock(mutex_);
+        const auto a = copies_.find(first);
+        const auto b = copies_.find(second);
+        return f(a == copies_.end() ? nullptr : &a->second, b == copies_.end() ? nullptr : &b->second);
+    }
+
+    std::size_t Bytes() const { std::lock_guard lock(mutex_); return bytes_; }
+    std::size_t Count() const { std::lock_guard lock(mutex_); return copies_.size(); }
+    std::uint64_t Generation() const { std::lock_guard lock(mutex_); return generation_; }
+
+private:
+    mutable std::mutex mutex_;
+    std::unordered_map<const void*, BufferCopy> copies_;
+    std::size_t bytes_ = 0;
+    std::uint64_t generation_ = 0;
+};
+
+// Where a vertex's position is: D3DDECLTYPE_FLOAT3 or FLOAT4 at this byte offset in stream 0
+struct PositionLayout {
+    std::uint32_t offset = 0;
+    bool valid = false;
+};
+
+// One opaque object drawn in the depth pass this frame
+struct Instance {
+    const void* vertexBuffer = nullptr;
+    const void* indexBuffer = nullptr;
+    std::uint32_t streamOffset = 0;   // bytes, from SetStreamSource
+    std::uint32_t stride = 0;
+    std::int32_t baseVertex = 0;
+    std::uint32_t minIndex = 0;
+    std::uint32_t vertexCount = 0;
+    std::uint32_t startIndex = 0;
+    std::uint32_t triangleCount = 0;
+    PositionLayout position;
+    bool skinned = false;
+    bool hasWorld = false;           // objectToWorld read from the shader, else derived from the camera at frame end
+    float objectToClip[4][4]{};
+    float objectToWorld[3][4]{};
+};
+
+// The geometry an instance reads, the unit a BLAS will be built for
+inline std::uint64_t GeometryKey(const Instance& instance)
+{
+    std::uint64_t key = 0xcbf29ce484222325ull;
+    for (const std::uint64_t part : {std::uint64_t(reinterpret_cast<std::uintptr_t>(instance.vertexBuffer)),
+             std::uint64_t(reinterpret_cast<std::uintptr_t>(instance.indexBuffer)), std::uint64_t(instance.streamOffset),
+             std::uint64_t(instance.stride), std::uint64_t(std::uint32_t(instance.baseVertex)), std::uint64_t(instance.minIndex),
+             std::uint64_t(instance.vertexCount), std::uint64_t(instance.startIndex), std::uint64_t(instance.triangleCount),
+             std::uint64_t(instance.position.offset)})
+        key = (key ^ part) * 0x100000001b3ull;
+    return key;
+}
+
+enum class Problem : unsigned { None, NoVertexCopy, NoIndexCopy, VertexRange, IndexRange, IndexValue, Position, Count };
+
+inline const char* ProblemName(Problem problem)
+{
+    static const char* names[] = {"none", "no-vertex-copy", "no-index-copy", "vertex-range", "index-range", "index-value",
+        "position-layout"};
+    return names[unsigned(problem)];
+}
+
+// Whether an instance's triangles can be built from the copies: every index in range of the vertex copy, the
+// positions readable. Reads each index once.
+inline Problem Check(const Store& store, const Instance& instance)
+{
+    if (!instance.position.valid || instance.stride < instance.position.offset + 12) return Problem::Position;
+    return store.WithBoth(instance.indexBuffer, instance.vertexBuffer, [&](const BufferCopy* indices, const BufferCopy* vertices) {
+        if (!indices || !indices->indexSize) return Problem::NoIndexCopy;
+        if (!vertices || vertices->indexSize) return Problem::NoVertexCopy;
+        const std::uint64_t first = std::uint64_t(instance.startIndex) * indices->indexSize;
+        const std::uint64_t count = std::uint64_t(instance.triangleCount) * 3;
+        if (first + count * indices->indexSize > indices->bytes.size()) return Problem::IndexRange;
+        std::uint32_t lowest = 0xffffffffu, highest = 0;
+        for (std::uint64_t i = 0; i < count; ++i) {
+            std::uint32_t index = 0;
+            if (indices->indexSize == 2) {
+                std::uint16_t value;
+                std::memcpy(&value, indices->bytes.data() + first + i * 2, 2);
+                index = value;
+            } else {
+                std::memcpy(&index, indices->bytes.data() + first + i * 4, 4);
+            }
+            lowest = std::min(lowest, index);
+            highest = std::max(highest, index);
+        }
+        if (!count) return Problem::IndexRange;
+        if (lowest < instance.minIndex || highest >= std::uint64_t(instance.minIndex) + instance.vertexCount)
+            return Problem::IndexValue;
+        const std::int64_t begin = std::int64_t(instance.streamOffset) + (std::int64_t(instance.baseVertex) + lowest) * instance.stride;
+        const std::int64_t end = std::int64_t(instance.streamOffset) + (std::int64_t(instance.baseVertex) + highest) * instance.stride +
+            instance.position.offset + 12;
+        if (begin < 0 || end > std::int64_t(vertices->bytes.size())) return Problem::VertexRange;
+        return Problem::None;
+    });
+}
+
+// objectToWorld from the object's and the camera's clip transforms: inverse(world to clip) * object to clip
+inline bool DeriveWorld(const fsr_live::Matrix& clipToWorld, Instance& instance)
+{
+    fsr_live::Matrix objectToClip{};
+    for (unsigned r = 0; r < 4; ++r)
+        for (unsigned c = 0; c < 4; ++c) objectToClip[r][c] = instance.objectToClip[r][c];
+    const auto world = fsr_live::Multiply(clipToWorld, objectToClip);
+    // An affine result: the bottom row 0 0 0 1 within rounding
+    const double w = world[3][3];
+    if (!std::isfinite(w) || std::abs(w) < 1e-9) return false;
+    for (unsigned c = 0; c < 3; ++c)
+        if (std::abs(world[3][c] / w) > 1e-3) return false;
+    for (unsigned r = 0; r < 3; ++r)
+        for (unsigned c = 0; c < 4; ++c) {
+            const double value = world[r][c] / w;
+            if (!std::isfinite(value)) return false;
+            instance.objectToWorld[r][c] = float(value);
+        }
+    instance.hasWorld = true;
+    return true;
+}
+
+// What one frame of instances adds up to, for the log
+struct FrameStats {
+    unsigned instances = 0, skinned = 0, worldFromShader = 0, worldFromCamera = 0, worldMissing = 0;
+    unsigned geometries = 0, usableGeometries = 0;
+    std::uint64_t triangles = 0, usableTriangles = 0, uniqueTriangles = 0;
+    std::array<unsigned, unsigned(Problem::Count)> problems{};
+};
+
+class Frame {
+public:
+    static constexpr std::size_t MaxInstances = 16384;
+
+    void Add(const Instance& instance)
+    {
+        if (instances_.size() < MaxInstances) instances_.push_back(instance);
+        else ++dropped_;
+    }
+
+    // Places the instances read without objectToWorld, checks the geometry and counts; clears the frame
+    FrameStats Finish(const Store& store, const fsr_live::Matrix* clipToWorld)
+    {
+        FrameStats stats;
+        std::unordered_map<std::uint64_t, Problem> checked;
+        for (auto& instance : instances_) {
+            ++stats.instances;
+            stats.skinned += instance.skinned;
+            if (instance.hasWorld) ++stats.worldFromShader;
+            else if (clipToWorld && DeriveWorld(*clipToWorld, instance)) ++stats.worldFromCamera;
+            else ++stats.worldMissing;
+            stats.triangles += instance.triangleCount;
+            const auto key = GeometryKey(instance);
+            auto [entry, inserted] = checked.try_emplace(key, Problem::None);
+            if (inserted) {
+                entry->second = Check(store, instance);
+                ++stats.geometries;
+                ++stats.problems[unsigned(entry->second)];
+                if (entry->second == Problem::None) {
+                    ++stats.usableGeometries;
+                    stats.uniqueTriangles += instance.triangleCount;
+                }
+            }
+            if (entry->second == Problem::None) stats.usableTriangles += instance.triangleCount;
+        }
+        last_.swap(instances_);
+        instances_.clear();
+        return stats;
+    }
+
+    const std::vector<Instance>& Last() const { return last_; }
+    unsigned Dropped() const { return dropped_; }
+
+private:
+    std::vector<Instance> instances_, last_;
+    unsigned dropped_ = 0;
+};
+
+} // namespace rt_scene

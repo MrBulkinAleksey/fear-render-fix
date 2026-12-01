@@ -29,6 +29,7 @@
 #include "material_filtering.hpp"
 #include "object_motion.hpp"
 #include "reflection_filter.hpp"
+#include "rt_scene.hpp"
 #include "screen_reflections_bytecode.hpp"
 #include "shader_bytecode.hpp"
 #include "skin_scatter_bytecode.hpp"
@@ -1766,6 +1767,10 @@ void FinishPick()
     pickEntries.clear();
 }
 
+void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start,
+    UINT count);
+void RtSceneEndFrame();
+
 HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
 {
     LiveBeforeDraw(device);
@@ -1792,6 +1797,8 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     LiveBeforeDraw(device);
     ProbeDraw(device);
     const MotionDraw motionDraw(device, (std::uint64_t(type) << 56) ^ (std::uint64_t(std::uint32_t(base)) << 40) ^ (std::uint64_t(minIndex) << 28) ^ (std::uint64_t(vertices) << 16) ^ (std::uint64_t(start) * 0x10001) ^ (std::uint64_t(count) << 4) ^ 1);
+    // Before JitterDraw shifts mObjectToClip
+    RtSceneDraw(device, type, base, minIndex, vertices, start, count);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device),
@@ -4285,6 +4292,8 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     fsrKeyWasDown = fsrKeyDown;
     DWORD foreground = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+    // Before LiveEndFrame forgets the frame's camera
+    RtSceneEndFrame();
     LiveEndFrame(fsrKeyPressed && foreground == GetCurrentProcessId());
     if (anisotropyKeyDown && !anisotropyKeyWasDown && foreground == GetCurrentProcessId()) {
         anisotropy = anisotropy ? 0 : anisotropyOn;
@@ -4442,18 +4451,121 @@ void Locked(Counters& counters, D3DPOOL pool, DWORD usage, DWORD flags)
     if (!(usage & D3DUSAGE_DYNAMIC)) changes.fetch_add(1, std::memory_order_relaxed);
 }
 
+// The ray-traced scene's copies: a managed, static buffer's lock is remembered and what the game wrote is copied at
+// Unlock (system memory, cheap to read). Each copied buffer carries a sentinel in its private data, which the runtime
+// releases with the buffer, and the copy goes with it.
+bool copyBuffers = false;
+rt_scene::Store store;
+
+struct PendingLock {
+    void* data;
+    UINT offset, size, total;
+    std::uint32_t indexSize;
+};
+std::mutex pendingMutex;
+std::unordered_map<const void*, PendingLock> pending;
+
+struct Sentinel {
+    IUnknownVtbl* lpVtbl;
+    LONG references;
+    const void* buffer;
+};
+HRESULT WINAPI SentinelQueryInterface(IUnknown*, REFIID, void** object)
+{
+    if (object) *object = nullptr;
+    return E_NOINTERFACE;
+}
+ULONG WINAPI SentinelAddRef(IUnknown* self)
+{
+    return ULONG(InterlockedIncrement(&reinterpret_cast<Sentinel*>(self)->references));
+}
+ULONG WINAPI SentinelRelease(IUnknown* self)
+{
+    auto* sentinel = reinterpret_cast<Sentinel*>(self);
+    const LONG references = InterlockedDecrement(&sentinel->references);
+    if (!references) {
+        store.Erase(sentinel->buffer);
+        delete sentinel;
+    }
+    return ULONG(references);
+}
+IUnknownVtbl sentinelTable = {SentinelQueryInterface, SentinelAddRef, SentinelRelease};
+// {0E2B6F3A-5C1D-4F7E-9A48-3B7D1C9E2F61}
+constexpr GUID SentinelGuid = {0x0e2b6f3a, 0x5c1d, 0x4f7e, {0x9a, 0x48, 0x3b, 0x7d, 0x1c, 0x9e, 0x2f, 0x61}};
+
+bool Copied(D3DPOOL pool, DWORD usage, DWORD flags)
+{
+    return copyBuffers && pool == D3DPOOL_MANAGED && !(usage & D3DUSAGE_DYNAMIC) && !(flags & D3DLOCK_READONLY);
+}
+
+void Remember(const void* buffer, void* data, UINT offset, UINT size, UINT total, std::uint32_t indexSize)
+{
+    std::lock_guard lock(pendingMutex);
+    pending[buffer] = {data, offset, size, total, indexSize};
+}
+
+// The game's writes into the copy; true for a buffer copied for the first time, which then needs its sentinel
+bool Take(const void* buffer)
+{
+    PendingLock lock{};
+    {
+        std::lock_guard guard(pendingMutex);
+        const auto found = pending.find(buffer);
+        if (found == pending.end()) return false;
+        lock = found->second;
+        pending.erase(found);
+    }
+    const bool fresh = !store.With(buffer, [](const rt_scene::BufferCopy* copy) { return copy != nullptr; });
+    store.Write(buffer, lock.total, lock.indexSize, lock.offset, lock.size, lock.data);
+    return fresh;
+}
+
+template <typename Buffer>
+void AttachSentinel(Buffer* buffer, HRESULT (WINAPI* setPrivateData)(Buffer*, REFGUID, const void*, DWORD, DWORD))
+{
+    auto* sentinel = new (std::nothrow) Sentinel{&sentinelTable, 1, buffer};
+    if (!sentinel) return;
+    IUnknown* unknown = reinterpret_cast<IUnknown*>(sentinel);
+    // With D3DSPD_IUNKNOWN the data pointer is the interface itself (d3d9, DXVK and wined3d all AddRef it)
+    if (FAILED(setPrivateData(buffer, SentinelGuid, unknown, sizeof(unknown), D3DSPD_IUNKNOWN))) {
+        // No way to learn when it goes: drop the copy rather than keep one a later buffer at this address could match
+        store.Erase(buffer);
+    }
+    SentinelRelease(unknown);
+}
+
 HRESULT WINAPI LockVertex(IDirect3DVertexBuffer9* buffer, UINT offset, UINT size, void** data, DWORD flags)
 {
     D3DVERTEXBUFFER_DESC desc;
-    if (SUCCEEDED(originalVertex.GetDesc(buffer, &desc))) Locked(vertex, desc.Pool, desc.Usage, flags);
-    return originalVertex.Lock(buffer, offset, size, data, flags);
+    const bool described = SUCCEEDED(originalVertex.GetDesc(buffer, &desc));
+    if (described) Locked(vertex, desc.Pool, desc.Usage, flags);
+    const HRESULT result = originalVertex.Lock(buffer, offset, size, data, flags);
+    if (SUCCEEDED(result) && described && data && *data && Copied(desc.Pool, desc.Usage, flags))
+        Remember(buffer, *data, offset, size, desc.Size, 0);
+    return result;
+}
+
+HRESULT WINAPI UnlockVertex(IDirect3DVertexBuffer9* buffer)
+{
+    if (copyBuffers && Take(buffer)) AttachSentinel(buffer, originalVertex.SetPrivateData);
+    return originalVertex.Unlock(buffer);
 }
 
 HRESULT WINAPI LockIndex(IDirect3DIndexBuffer9* buffer, UINT offset, UINT size, void** data, DWORD flags)
 {
     D3DINDEXBUFFER_DESC desc;
-    if (SUCCEEDED(originalIndex.GetDesc(buffer, &desc))) Locked(index, desc.Pool, desc.Usage, flags);
-    return originalIndex.Lock(buffer, offset, size, data, flags);
+    const bool described = SUCCEEDED(originalIndex.GetDesc(buffer, &desc));
+    if (described) Locked(index, desc.Pool, desc.Usage, flags);
+    const HRESULT result = originalIndex.Lock(buffer, offset, size, data, flags);
+    if (SUCCEEDED(result) && described && data && *data && Copied(desc.Pool, desc.Usage, flags))
+        Remember(buffer, *data, offset, size, desc.Size, desc.Format == D3DFMT_INDEX32 ? 4 : 2);
+    return result;
+}
+
+HRESULT WINAPI UnlockIndex(IDirect3DIndexBuffer9* buffer)
+{
+    if (copyBuffers && Take(buffer)) AttachSentinel(buffer, originalIndex.SetPrivateData);
+    return originalIndex.Unlock(buffer);
 }
 
 template <typename Method>
@@ -4476,7 +4588,7 @@ void HookVertexTable(IDirect3DVertexBuffer9* buffer)
     if (!vertexTable) {
         vertexTable = buffer->lpVtbl;
         originalVertex = *vertexTable;
-        const bool hooked = Patch(vertexTable->Lock, LockVertex);
+        const bool hooked = Patch(vertexTable->Lock, LockVertex) && Patch(vertexTable->Unlock, UnlockVertex);
         Log("status stage=buffer-census-hook kind=vertex lock=%d", hooked);
     }
     ReleaseSRWLockExclusive(&captureLock);
@@ -4489,7 +4601,7 @@ void HookIndexTable(IDirect3DIndexBuffer9* buffer)
     if (!indexTable) {
         indexTable = buffer->lpVtbl;
         originalIndex = *indexTable;
-        const bool hooked = Patch(indexTable->Lock, LockIndex);
+        const bool hooked = Patch(indexTable->Lock, LockIndex) && Patch(indexTable->Unlock, UnlockIndex);
         Log("status stage=buffer-census-hook kind=index lock=%d", hooked);
     }
     ReleaseSRWLockExclusive(&captureLock);
@@ -4512,6 +4624,136 @@ void LogCounters(const char* name, Counters& counters)
 }
 
 } // namespace buffer_census
+
+// The ray-traced scene's instances: Sikkmod's depth-pass draws of opaque objects into the scene's depth target
+struct RtGather {
+    rt_scene::Frame frame;
+    rt_scene::FrameStats last;
+    ULONGLONG lastLog = 0;
+    unsigned frames = 0, noCamera = 0;
+    unsigned noPosition = 0;     // draws whose declaration has no float3/float4 position in stream 0
+} rtGather;
+
+void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start,
+    UINT count)
+{
+    if (!buffer_census::copyBuffers || type != D3DPT_TRIANGLELIST || !count || !LiveBackBuffer(device)) return;
+    IDirect3DPixelShader9* pixel = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return;
+    UseShaderTable(device);
+    // LookupShader takes the references; the device keeps both shaders alive through the draw
+    const auto& pixelMetadata = LookupShader(pixel);
+    if (!pixelMetadata.depthEncodeRG || !pixelMetadata.depthEncodeBA) return;
+    IDirect3DVertexShader9* vertexShader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertexShader)) || !vertexShader) return;
+    const auto& vertexMetadata = LookupShader(vertexShader);
+    const int scaleRegister = object_motion::DepthScaleRegister(vertexMetadata.hash);
+    if (scaleRegister < 0 || vertexMetadata.objectToClip < 0) return;
+
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    D3DSURFACE_DESC desc{};
+    const HRESULT described = IDirect3DSurface9_GetDesc(target, &desc);
+    IDirect3DSurface9_Release(target);
+    DWORD blend = 0;
+    IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend);
+    if (FAILED(described) || target == live.backBuffer || desc.Width != live.width || desc.Height != live.height ||
+        desc.Format != D3DFMT_A8R8G8B8 || blend) return;
+
+    rt_scene::Instance instance;
+    IDirect3DVertexBuffer9* buffer = nullptr;
+    IDirect3DIndexBuffer9* indices = nullptr;
+    UINT offset = 0, stride = 0;
+    IDirect3DDevice9_GetStreamSource(device, 0, &buffer, &offset, &stride);
+    IDirect3DDevice9_GetIndices(device, &indices);
+    instance.vertexBuffer = buffer;
+    instance.indexBuffer = indices;
+    if (buffer) IDirect3DVertexBuffer9_Release(buffer);
+    if (indices) IDirect3DIndexBuffer9_Release(indices);
+    if (!buffer || !indices) return;
+    instance.streamOffset = offset;
+    instance.stride = stride;
+    instance.baseVertex = base;
+    instance.minIndex = minIndex;
+    instance.vertexCount = vertices;
+    instance.startIndex = start;
+    instance.triangleCount = count;
+    instance.skinned = vertexMetadata.skinned || scaleRegister == 76;
+
+    IDirect3DVertexDeclaration9* declaration = nullptr;
+    if (SUCCEEDED(IDirect3DDevice9_GetVertexDeclaration(device, &declaration)) && declaration) {
+        D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH + 1]{};
+        UINT elementCount = MAXD3DDECLLENGTH + 1;
+        if (SUCCEEDED(IDirect3DVertexDeclaration9_GetDeclaration(declaration, elements, &elementCount))) {
+            for (UINT i = 0; i < elementCount && elements[i].Stream != 0xff; ++i) {
+                const auto& element = elements[i];
+                if (element.Usage == D3DDECLUSAGE_POSITION && element.UsageIndex == 0 && element.Stream == 0 &&
+                    (element.Type == D3DDECLTYPE_FLOAT3 || element.Type == D3DDECLTYPE_FLOAT4)) {
+                    instance.position.offset = element.Offset;
+                    instance.position.valid = true;
+                }
+            }
+        }
+        IDirect3DVertexDeclaration9_Release(declaration);
+    }
+    if (!instance.position.valid) ++rtGather.noPosition;
+
+    if (FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertexMetadata.objectToClip, &instance.objectToClip[0][0], 4)))
+        return;
+    if (vertexMetadata.objectToWorld >= 0)
+        instance.hasWorld = SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertexMetadata.objectToWorld,
+            &instance.objectToWorld[0][0], 3));
+    rtGather.frame.Add(instance);
+}
+
+void RtSceneEndFrame()
+{
+    if (!buffer_census::copyBuffers) return;
+    fsr_live::Matrix clipToWorld{};
+    bool camera = false;
+    if (live.cameraSeen) {
+        fsr_live::Matrix objectToClip{}, objectToWorld{};
+        objectToWorld[3][3] = 1;
+        for (unsigned r = 0; r < 4; ++r)
+            for (unsigned c = 0; c < 4; ++c) {
+                objectToClip[r][c] = live.camera.objectToClip[r][c];
+                if (r < 3) objectToWorld[r][c] = live.camera.objectToWorld[r][c];
+            }
+        try {
+            clipToWorld = fsr_live::Inverse(fsr_live::Multiply(objectToClip, fsr_live::Inverse(objectToWorld)));
+            camera = true;
+        } catch (const std::runtime_error&) {
+        }
+    }
+    rtGather.noCamera += !camera;
+    rtGather.last = rtGather.frame.Finish(buffer_census::store, camera ? &clipToWorld : nullptr);
+    ++rtGather.frames;
+
+    const ULONGLONG now = GetTickCount64();
+    if (now - rtGather.lastLog < 10000 || !rtGather.last.instances) return;
+    rtGather.lastLog = now;
+    const auto& stats = rtGather.last;
+    Log("status stage=rt-scene frames=%u no_camera=%u instances=%u skinned=%u world_shader=%u world_camera=%u "
+        "world_missing=%u geometries=%u usable=%u triangles=%llu usable_triangles=%llu unique_triangles=%llu "
+        "copies=%zu copies_mb=%.1f dropped=%u no_position_draws=%u",
+        rtGather.frames, rtGather.noCamera, stats.instances, stats.skinned, stats.worldFromShader, stats.worldFromCamera,
+        stats.worldMissing, stats.geometries, stats.usableGeometries, (unsigned long long)stats.triangles,
+        (unsigned long long)stats.usableTriangles, (unsigned long long)stats.uniqueTriangles, buffer_census::store.Count(),
+        double(buffer_census::store.Bytes()) / (1024.0 * 1024.0), rtGather.frame.Dropped(), rtGather.noPosition);
+    std::string problems;
+    for (unsigned i = 1; i < unsigned(rt_scene::Problem::Count); ++i)
+        if (stats.problems[i])
+            problems += std::string(" ") + rt_scene::ProblemName(rt_scene::Problem(i)) + "=" + std::to_string(stats.problems[i]);
+    if (!problems.empty()) Log("status stage=rt-scene-problems%s", problems.c_str());
+    // One placed instance as a sanity check of the derived matrices: its translation in game units
+    for (const auto& instance : rtGather.frame.Last())
+        if (instance.hasWorld && !instance.skinned) {
+            Log("status stage=rt-scene-sample translation=%.1f,%.1f,%.1f triangles=%u stride=%u position_offset=%u",
+                instance.objectToWorld[0][3], instance.objectToWorld[1][3], instance.objectToWorld[2][3],
+                instance.triangleCount, instance.stride, instance.position.offset);
+            break;
+        }
+}
 
 HRESULT WINAPI ObserveCreateVertexBuffer(IDirect3DDevice9* device, UINT length, DWORD usage, DWORD fvf, D3DPOOL pool,
     IDirect3DVertexBuffer9** buffer, HANDLE* shared)
@@ -4673,6 +4915,8 @@ DWORD WINAPI Initialize(void* self)
         Log("status stage=volumetric-clouds-settings enabled=%d coverage=%.2f opacity=%.2f toggle=Ctrl+Shift+F6",
             cloudsEnabled, cloudCoverage, cloudOpacity);
         ReadEffectsSettings(path);
+        buffer_census::copyBuffers = GetPrivateProfileIntW(L"RayTracing", L"Enabled", 0, path) != 0;
+        Log("status stage=rt-settings enabled=%d", buffer_census::copyBuffers);
         GetPrivateProfileStringW(L"Lighting", L"IndirectLight", L"8", sharpness, 32, path);
         const float indirect = std::wcstof(sharpness, nullptr);
         indirectLightEnabled = std::isfinite(indirect) && indirect > 0.0f;
