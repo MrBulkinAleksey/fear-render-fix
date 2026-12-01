@@ -1042,7 +1042,7 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     }
     IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 14);
     // y: the albedo comes back linear (written through sRGB conversion and read with it), x alone: as the shader had it
-    const float gbufferFlag[4] = {gbuffer ? 1.0f : 0.0f, gbuffer && gbufferTargets.srgb ? 1.0f : 0.0f, 0, 0};
+    float gbufferFlag[4] = {gbuffer ? 1.0f : 0.0f, gbuffer && gbufferTargets.srgb ? 1.0f : 0.0f, 0, 0};
     IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbufferFlag, 1);
     const float rays[4] = {indirectRayLength, indirectRayThickness, indirectRayFeedback, 0};
     IDirect3DDevice9_SetPixelShaderConstantF(device, 15, rays, 1);
@@ -1078,6 +1078,10 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     if (SUCCEEDED(result) && occlusion && !traced) result = effect(3, 3);
     if (SUCCEEDED(result)) {
         // An effect that is off reads nothing: its strength is 0 in the constants
+        if (tracedBounce) {
+            gbufferFlag[2] = 1;
+            IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbufferFlag, 1);
+        }
         original.SetTexture(device, 3, tracedBounce ? reinterpret_cast<IDirect3DBaseTexture9*>(tracedBounce) :
             bounce ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[written]) : nullptr);
         original.SetTexture(device, 5, traced ? reinterpret_cast<IDirect3DBaseTexture9*>(traced) :
@@ -4934,6 +4938,7 @@ struct RtLink {
     struct ColorTexture {
         rt_link::TextureRecord record{};
         std::vector<std::uint32_t> pixels;
+        bool hasColor = false;
     };
     struct Material {
         std::uint32_t diffuse = 0, emissive = 0;
@@ -5010,6 +5015,8 @@ bool ReadRtTextureImage(IDirect3DBaseTexture9* base, D3DRESOURCETYPE type, RtLin
                         (2 * x + 1) * desc.Width / (2 * width)];
         }
     }
+    texture.hasColor = std::any_of(texture.pixels.begin(), texture.pixels.end(),
+        [](std::uint32_t pixel) { return (pixel & 0x00ffffffu) != 0; });
     rtLink.textureCacheBytes += texture.pixels.size() * sizeof(std::uint32_t);
     return true;
 }
@@ -5800,8 +5807,10 @@ void RtSceneEndFrame()
             unsigned(header.state) < 4 ? states[unsigned(header.state)] : "?", header.seenSerial, header.blasCount,
             double(header.blasBytes) / 1048576.0, (unsigned long long)header.triangles, header.instancesBuilt, header.buildMs, rtLink.alphaSent,
             rtLink.alphaUnreadable, header.lightCount, rtShadowLightCount, rtLink.boundMaterials.size(),
-            static_cast<std::size_t>(std::count_if(rtLink.boundMaterials.begin(), rtLink.boundMaterials.end(),
-                [](const auto& entry) { return entry.second.emissive != 0; })), rtLink.sentTextures.size(),
+            static_cast<std::size_t>(std::count_if(rtLink.boundMaterials.begin(), rtLink.boundMaterials.end(), [](const auto& entry) {
+                const auto texture = rtLink.textures.find(entry.second.emissive);
+                return texture != rtLink.textures.end() && texture->second.hasColor;
+            })), rtLink.sentTextures.size(),
             static_cast<unsigned>(std::count_if(header.lights, header.lights + header.lightCount,
                 [](const auto& light) { return light.texture != 0; })), message);
     } else if (rtLink.failed) {

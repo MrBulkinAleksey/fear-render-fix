@@ -17,6 +17,7 @@ float4 GBuffer : register(c13);
 float4 Reflection : register(c15); // strength, max ray length, DXR result from the previous frame
 
 #include "scene_view.hlsli"
+#include "scene_radiance.hlsli"
 
 float2 ReceiverUV(float2 halfPixel)
 {
@@ -37,7 +38,8 @@ float EdgeFade(float2 uv)
 float3 LinearScene(float2 uv)
 {
     float3 rgb = tex2Dlod(Scene, float4(uv, 0, 0)).rgb;
-    return rgb * rgb;
+    float3 linearColor = rgb * rgb;
+    return Reflection.z > 0 ? ExpandRadiance(linearColor, 0.25) : linearColor;
 }
 
 float3 HitRadiance(float2 uv, float z, float distance, float roughness)

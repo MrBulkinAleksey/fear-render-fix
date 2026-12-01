@@ -3,6 +3,8 @@
 // at half the render size ("trace texels"); every texture but the depth and the scene stays in the unordered-access
 // state, read with loads (and a bilinear of four where needed), so the passes need only UAV barriers between them.
 //
+#include "scene_radiance.hlsli"
+
 // Trace: raw ambient occlusion and, with wantBounce, the light bounced in. Each texel's surface is the view ray's first
 // hit in the traced scene (or the depth's, where the scene lacks it); its normal from the neighbouring depths. Rays
 // leave over the cosine-weighted hemisphere: the occlusion counts what they hit within reach, nearer hits weighing more;
@@ -127,11 +129,10 @@ float Random(inout uint state)
     return (state >> 8) * (1.0 / 16777216.0);
 }
 
-float3 Hemisphere(float3 normal, float3 tangent, float3 bitangent, inout uint state)
+float3 Hemisphere(float3 normal, float3 tangent, float3 bitangent, float2 samplePoint)
 {
-    const float u = Random(state), v = Random(state);
-    const float radius = sqrt(u), angle = 6.2831853 * v;
-    return tangent * (radius * cos(angle)) + bitangent * (radius * sin(angle)) + normal * sqrt(1 - u);
+    const float radius = sqrt(samplePoint.x), angle = 6.2831853 * samplePoint.y;
+    return tangent * (radius * cos(angle)) + bitangent * (radius * sin(angle)) + normal * sqrt(1 - samplePoint.x);
 }
 
 float AlphaAt(uint firstWord, uint width, uint x, uint y)
@@ -463,14 +464,15 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, out bool covered)
     // A real hit still owns the reflection where native and reconstructed radiance are both dark.
     covered = reflection || visible > 0;
     const float falloff = 1 - smoothstep(ray.TMax * 0.8, ray.TMax, hit);
-    if (reflection && confidence >= 0.999) return measured * falloff;
-    const uint diffuse = surface.material.z & 0xffffu;
     const uint emissive = surface.material.z >> 16;
+    if (confidence >= 0.999 && !emissive) return ExpandRadiance(measured, 0.25) * falloff;
+    const uint diffuse = surface.material.z & 0xffffu;
     const float2 uv = surface.material.z ? SurfaceUv(surface) : 0;
-    const float3 emission = emissive ? SampleMaterial(emissive, 0, uv, true) : 0;
-    float3 light = reflection ? measured : max(shown, emission) * visible;
+    const float3 emission = emissive ? ExpandRadiance(SampleMaterial(emissive, 0, uv, true), 0) : 0;
+    const float3 observed = ExpandRadiance(measured / max(confidence, 1e-4), 0.25);
+    float3 light = max(observed, emission) * confidence;
     if (confidence < 1) {
-        float3 rebuilt = emission;
+        float3 rebuilt = 0;
         const uint ambient = reflection ? surface.material.w : 0;
         if (wantLampLight != 0 || ambient) {
             const float3 albedo = diffuse ? SampleMaterial(diffuse, 0, uv, true) : 0.18;
@@ -481,8 +483,8 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, out bool covered)
             }
             if (wantLampLight != 0) rebuilt += LampRadiance(world, surface.normal, albedo, reflection);
         }
-        light += saturate(rebuilt) * (1 - confidence);
-        covered = covered || any(rebuilt > 1e-5);
+        light += (saturate(rebuilt) + emission) * (1 - confidence);
+        covered = covered || any(rebuilt + emission > 1e-5);
     }
     return light * falloff;
 }
@@ -582,7 +584,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
     for (uint i = 0; i < rays; ++i) {
         RayDesc ray;
         ray.Origin = origin;
-        ray.Direction = Hemisphere(normal, tangent, bitangent, state);
+        const float u = Random(state), v = Random(state);
+        ray.Direction = Hemisphere(normal, tangent, bitangent, float2(u, v));
         ray.TMin = 0;
         ray.TMax = reach;
         const float t = TraceAny(ray);
@@ -592,10 +595,13 @@ void Trace(uint3 id : SV_DispatchThreadID)
 
     float3 bounce = 0;
     if (wantBounce != 0) {
+        const float rotation = Random(state);
         for (uint i = 0; i < bounceRays; ++i) {
             RayDesc ray;
             ray.Origin = origin;
-            ray.Direction = Hemisphere(normal, tangent, bitangent, state);
+            const float radiusSample = Random(state);
+            const float azimuthSample = frac(rotation + (i + Random(state)) / bounceRays);
+            ray.Direction = Hemisphere(normal, tangent, bitangent, float2(radiusSample, azimuthSample));
             ray.TMin = 0;
             ray.TMax = bounceReach;
             bool covered;
