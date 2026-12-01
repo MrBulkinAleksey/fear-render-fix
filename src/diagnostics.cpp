@@ -4340,6 +4340,12 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     }
     rtViewKeyWasDown = rtViewKeyDown;
     live_server::rtViewStatus.store(rtEnabled ? int(rtView) : -1, std::memory_order_relaxed);
+    if (const int ao = live_server::rtAoRequest.exchange(-1, std::memory_order_relaxed); ao >= 0 && rtEnabled &&
+        bool(ao) != rtAmbientOcclusion) {
+        rtAmbientOcclusion = ao != 0;
+        Log("status stage=rt-ao enabled=%d source=live", rtAmbientOcclusion);
+    }
+    live_server::rtAoStatus.store(rtEnabled ? int(rtAmbientOcclusion) : -1, std::memory_order_relaxed);
     const bool keyPressed = keyDown && !keyWasDown;
     const bool replayKeyPressed = replayKeyDown && !replayKeyWasDown;
     keyWasDown = keyDown;
@@ -4737,7 +4743,7 @@ struct RtLink {
     std::vector<rt_link::InstanceRecord> instances;
     std::vector<float> positions;
     std::vector<std::uint32_t> indices;
-    unsigned payloads = 0, epochs = 0, lastGeometries = 0, lastInstances = 0, deferred = 0;
+    unsigned payloads = 0, epochs = 0, lastGeometries = 0, lastInstances = 0, deferred = 0, lastSkinned = 0;
     std::size_t lastBytes = 0;
 } rtLink;
 
@@ -4814,14 +4820,40 @@ void RtWritePayload()
         rtLink.instances.push_back(record);
     };
 
-    // Characters wait for skinning; everything else of the last frame, the level's parts kept for good
+    // Characters, skinned here every frame and rebuilt by the helper every payload (the dynamic bit on their records);
+    // everything else of the last frame, the level's parts kept for good
     std::vector<std::pair<const rt_scene::Instance*, std::uint64_t>> moving;
+    std::unordered_map<std::uint64_t, unsigned> skinnedSeen;
+    unsigned skinnedSent = 0;
     for (const auto& instance : rtGather.frame.Last()) {
-        if (instance.skinned || !instance.hasWorld) continue;
+        if (!instance.hasWorld) continue;
         const auto key = rt_scene::GeometryKey(instance);
+        if (instance.skinned) {
+            const auto* bones = rtGather.frame.LastBones(instance);
+            if (!bones || !rt_scene::ExtractSkinned(store, instance, bones, rtLink.positions, rtLink.indices)) continue;
+            // Several characters share a mesh: one dynamic geometry each, told apart by their order in the frame
+            const auto occurrence = skinnedSeen[key]++;
+            const std::uint64_t dynamicKey = (key ^ (std::uint64_t(occurrence + 1) * 0x9e3779b97f4a7c15ull)) | 1;
+            const auto vertexCount = std::uint32_t(rtLink.positions.size() / 3);
+            const auto triangleCount = std::uint32_t(rtLink.indices.size() / 3);
+            const auto bytes = rt_link::RecordBytes(vertexCount, triangleCount);
+            if (rtLink.geometry.size() + bytes > Budget || triangleCount >= rt_link::DynamicGeometry) continue;
+            const auto at = rtLink.geometry.size();
+            rtLink.geometry.resize(at + bytes, 0);
+            const rt_link::GeometryRecord record{dynamicKey, vertexCount, triangleCount | rt_link::DynamicGeometry};
+            std::memcpy(rtLink.geometry.data() + at, &record, sizeof(record));
+            std::memcpy(rtLink.geometry.data() + at + sizeof(record), rtLink.positions.data(), rtLink.positions.size() * sizeof(float));
+            std::memcpy(rtLink.geometry.data() + at + sizeof(record) + rtLink.positions.size() * sizeof(float),
+                rtLink.indices.data(), rtLink.indices.size() * sizeof(std::uint32_t));
+            ++geometries;
+            ++skinnedSent;
+            place(instance, dynamicKey);
+            continue;
+        }
         if (rt_scene::PlacedAsIs(instance)) rtLink.level.try_emplace(key, instance);
         else moving.emplace_back(&instance, key);
     }
+    rtLink.lastSkinned = skinnedSent;
     for (const auto& [key, instance] : rtLink.level) {
         if (!have(instance, key)) continue;
         // Exactly where the game draws it: the derived matrix carries the rounding of two inverted clip transforms
@@ -4957,6 +4989,7 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     instance.skinned = vertexMetadata.skinned || scaleRegister == 76;
 
     IDirect3DVertexDeclaration9* declaration = nullptr;
+    bool weights = false, indexed = false;
     if (SUCCEEDED(IDirect3DDevice9_GetVertexDeclaration(device, &declaration)) && declaration) {
         D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH + 1]{};
         UINT elementCount = MAXD3DDECLLENGTH + 1;
@@ -4967,6 +5000,16 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
                     (element.Type == D3DDECLTYPE_FLOAT3 || element.Type == D3DDECLTYPE_FLOAT4)) {
                     instance.position.offset = element.Offset;
                     instance.position.valid = true;
+                }
+                if (element.Usage == D3DDECLUSAGE_BLENDWEIGHT && element.UsageIndex == 0 && element.Stream == 0 &&
+                    (element.Type == D3DDECLTYPE_FLOAT3 || element.Type == D3DDECLTYPE_FLOAT4)) {
+                    instance.skin.weightOffset = element.Offset;
+                    weights = true;
+                }
+                if (element.Usage == D3DDECLUSAGE_BLENDINDICES && element.UsageIndex == 0 && element.Stream == 0 &&
+                    (element.Type == D3DDECLTYPE_D3DCOLOR || element.Type == D3DDECLTYPE_UBYTE4)) {
+                    instance.skin.indexOffset = element.Offset;
+                    indexed = true;
                 }
             }
         }
@@ -4981,7 +5024,16 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     if (vertexMetadata.objectToWorld >= 0)
         instance.hasWorld = SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertexMetadata.objectToWorld,
             &instance.objectToWorld[0][0], 3));
-    rtGather.frame.Add(instance);
+    // Characters: their bones, three registers each, for the skinning the scene's payload does
+    float bones[96][4];
+    const bool skinnable = instance.skinned && weights && indexed && vertexMetadata.bones >= 0 &&
+        vertexMetadata.boneRegisters >= 3 && vertexMetadata.boneRegisters <= 96 && vertexMetadata.boneRegisters % 3 == 0 &&
+        SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertexMetadata.bones, &bones[0][0], vertexMetadata.boneRegisters));
+    if (skinnable) {
+        instance.skin.valid = true;
+        instance.boneRegisters = std::uint32_t(vertexMetadata.boneRegisters);
+    }
+    rtGather.frame.Add(instance, skinnable ? bones : nullptr);
 }
 
 void RtSceneEndFrame()
@@ -5073,10 +5125,10 @@ void RtSceneEndFrame()
         char message[sizeof(header.message) + 1]{};
         std::memcpy(message, header.message, sizeof(header.message));
         static const char* states[] = {"starting", "unsupported", "ready", "failed"};
-        Log("status stage=rt-link payloads=%u epoch=%u epochs=%u level_parts=%zu sent_geometries=%zu last_geometries=%u "
+        Log("status stage=rt-link payloads=%u epoch=%u epochs=%u level_parts=%zu sent_geometries=%zu last_skinned=%u last_geometries=%u "
             "last_kb=%zu last_instances=%u deferred=%u helper=%s seen=%u bottom_levels=%u bottom_mb=%.1f helper_triangles=%llu "
             "top_instances=%u helper_ms=%.3f message=\"%s\"", rtLink.payloads, rtLink.epoch, rtLink.epochs, rtLink.level.size(),
-            rtLink.sent.size(), rtLink.lastGeometries, rtLink.lastBytes / 1024, rtLink.lastInstances, rtLink.deferred,
+            rtLink.sent.size(), rtLink.lastSkinned, rtLink.lastGeometries, rtLink.lastBytes / 1024, rtLink.lastInstances, rtLink.deferred,
             unsigned(header.state) < 4 ? states[unsigned(header.state)] : "?", header.seenSerial, header.blasCount,
             double(header.blasBytes) / 1048576.0, (unsigned long long)header.triangles, header.instancesBuilt, header.buildMs, message);
     } else if (rtLink.failed) {

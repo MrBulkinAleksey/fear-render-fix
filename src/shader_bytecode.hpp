@@ -39,6 +39,8 @@ struct Metadata {
     int normalSampler = -1;
     int specularSampler = -1;
     bool skinned = false; // a vertex shader with bones (mModelObjectNodes): characters, the arms and weapon in hand
+    int bones = -1;       // mModelObjectNodes' first register and how many it takes (3 a bone, rows of a 3x4 matrix)
+    int boneRegisters = 0;
 
     bool depthEncodeRG = false;
     bool depthEncodeBA = false;
@@ -119,7 +121,13 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
             if (registerCount == 4 && !std::strcmp(name, "mObjectToClip")) result.objectToClip = slot;
             if (registerCount == 3 && !std::strcmp(name, "mObjectToWorld")) result.objectToWorld = slot;
         }
-        if (registerSet == 2 && !std::strcmp(name, "mModelObjectNodes")) result.skinned = true;
+        if (registerSet == 2 && !std::strcmp(name, "mModelObjectNodes")) {
+            result.skinned = true;
+            if (slot + registerCount <= 256) {
+                result.bones = slot;
+                result.boneRegisters = registerCount;
+            }
+        }
         if (registerSet == 2 && slot < 256 && registerCount == 1 && !std::strcmp(name, "vObjectSpaceLightPos"))
             result.objectSpaceLight = slot;
     }

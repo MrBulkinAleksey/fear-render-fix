@@ -111,6 +111,14 @@ struct PositionLayout {
     bool valid = false;
 };
 
+// A skinned vertex's bones: three weights (D3DDECLTYPE_FLOAT3 or FLOAT4) and four bone indices in bytes
+// (D3DCOLOR, which Sikkmod reads back with D3DCOLORtoUBYTE4 into memory order, or UBYTE4), both in stream 0
+struct SkinLayout {
+    std::uint32_t weightOffset = 0;
+    std::uint32_t indexOffset = 0;
+    bool valid = false;
+};
+
 // One opaque object drawn in the depth pass this frame
 struct Instance {
     const void* vertexBuffer = nullptr;
@@ -124,6 +132,9 @@ struct Instance {
     std::uint32_t triangleCount = 0;
     PositionLayout position;
     bool skinned = false;
+    SkinLayout skin;
+    std::int32_t bones = -1;          // first of its bone registers in its frame's bone store, -1 without
+    std::uint32_t boneRegisters = 0;  // 3 a bone
     bool hasWorld = false;           // objectToWorld read from the shader, else derived from the camera at frame end
     float objectToClip[4][4]{};
     float objectToWorld[3][4]{};
@@ -245,6 +256,55 @@ inline bool Extract(const Store& store, const Instance& instance, std::vector<fl
     });
 }
 
+// A skinned instance's triangles as Extract gives them, each vertex moved by its bones as Sikkmod's SkinPoint does:
+// the weighted sum of three bones' 3x4 rows applied to it, in object space before mObjectToClip
+inline bool ExtractSkinned(const Store& store, const Instance& instance, const float (*bones)[4], std::vector<float>& positions,
+    std::vector<std::uint32_t>& indices)
+{
+    if (!bones || !instance.skin.valid || instance.boneRegisters < 3) return false;
+    if (!Extract(store, instance, positions, indices)) return false;
+    const std::uint32_t boneCount = instance.boneRegisters / 3;
+    // Extract keeps the vertices in the order the triangles first use them: walk the indices again to find each one's source
+    return store.WithBoth(instance.indexBuffer, instance.vertexBuffer, [&](const BufferCopy* indexCopy, const BufferCopy* vertexCopy) {
+        if (!indexCopy || !vertexCopy) return false;
+        const std::uint64_t first = std::uint64_t(instance.startIndex) * indexCopy->indexSize;
+        const std::uint64_t count = std::uint64_t(instance.triangleCount) * 3;
+        const std::size_t need = std::size_t(instance.stride);
+        std::vector<bool> done(positions.size() / 3, false);
+        for (std::uint64_t i = 0; i < count; ++i) {
+            std::uint32_t index = 0;
+            if (indexCopy->indexSize == 2) {
+                std::uint16_t value;
+                std::memcpy(&value, indexCopy->bytes.data() + first + i * 2, 2);
+                index = value;
+            } else {
+                std::memcpy(&index, indexCopy->bytes.data() + first + i * 4, 4);
+            }
+            const std::uint32_t local = indices[i];
+            if (done[local]) continue;
+            done[local] = true;
+            const std::size_t vertex = std::size_t(instance.streamOffset) + std::size_t(std::int64_t(instance.baseVertex) + index) * instance.stride;
+            if (vertex + need > vertexCopy->bytes.size() || instance.skin.weightOffset + 12 > need || instance.skin.indexOffset + 4 > need)
+                return false;
+            float weights[3];
+            std::uint8_t which[4];
+            std::memcpy(weights, vertexCopy->bytes.data() + vertex + instance.skin.weightOffset, sizeof(weights));
+            std::memcpy(which, vertexCopy->bytes.data() + vertex + instance.skin.indexOffset, sizeof(which));
+            const float* p = &positions[local * 3];
+            const float point[4] = {p[0], p[1], p[2], 1.0f};
+            float result[3] = {0, 0, 0};
+            for (unsigned b = 0; b < 3; ++b) {
+                if (which[b] >= boneCount || !std::isfinite(weights[b])) return false;
+                const float (*bone)[4] = bones + which[b] * 3;
+                for (unsigned r = 0; r < 3; ++r)
+                    result[r] += weights[b] * (bone[r][0] * point[0] + bone[r][1] * point[1] + bone[r][2] * point[2] + bone[r][3]);
+            }
+            std::memcpy(&positions[local * 3], result, sizeof(result));
+        }
+        return true;
+    });
+}
+
 // The level itself: placed by the identity, drawn in world coordinates
 inline bool PlacedAsIs(const Instance& instance)
 {
@@ -269,10 +329,29 @@ class Frame {
 public:
     static constexpr std::size_t MaxInstances = 16384;
 
-    void Add(const Instance& instance)
+    // bones: the instance's bone registers (instance.boneRegisters of them), kept with the frame
+    void Add(Instance instance, const float (*bones)[4] = nullptr)
     {
-        if (instances_.size() < MaxInstances) instances_.push_back(instance);
-        else ++dropped_;
+        if (instances_.size() >= MaxInstances) {
+            ++dropped_;
+            return;
+        }
+        if (bones && instance.boneRegisters) {
+            instance.bones = std::int32_t(bones_.size());
+            for (std::uint32_t i = 0; i < instance.boneRegisters; ++i)
+                bones_.push_back({bones[i][0], bones[i][1], bones[i][2], bones[i][3]});
+        } else {
+            instance.bones = -1;
+        }
+        instances_.push_back(instance);
+    }
+
+    // The bone registers of an instance of the last finished frame, or nullptr
+    const float (*LastBones(const Instance& instance) const)[4]
+    {
+        if (instance.bones < 0 || std::size_t(instance.bones) + instance.boneRegisters > lastBones_.size()) return nullptr;
+        static_assert(sizeof(std::array<float, 4>) == 16);
+        return reinterpret_cast<const float (*)[4]>(lastBones_[std::size_t(instance.bones)].data());
     }
 
     // Places the instances read without objectToWorld, checks the geometry and counts; clears the frame
@@ -302,6 +381,8 @@ public:
         }
         last_.swap(instances_);
         instances_.clear();
+        lastBones_.swap(bones_);
+        bones_.clear();
         return stats;
     }
 
@@ -310,6 +391,7 @@ public:
 
 private:
     std::vector<Instance> instances_, last_;
+    std::vector<std::array<float, 4>> bones_, lastBones_;
     unsigned dropped_ = 0;
 };
 

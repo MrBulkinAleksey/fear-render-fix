@@ -226,19 +226,42 @@ public:
         const std::uint8_t* geometry = base + rt_link::GeometryOffset;
         const std::size_t geometryBytes = std::min<std::size_t>(header.geometryBytes, rt_link::GeometryBytes);
         std::size_t offset = 0;
-        unsigned built = 0;
+        unsigned built = 0, rebuilt = 0;
+        std::vector<std::uint64_t> dynamicSeen;
         for (std::uint32_t i = 0; i < header.geometryCount; ++i) {
             if (offset + sizeof(rt_link::GeometryRecord) > geometryBytes) break;
             rt_link::GeometryRecord record;
             std::memcpy(&record, geometry + offset, sizeof(record));
+            const bool dynamic = (record.triangleCount & rt_link::DynamicGeometry) != 0;
+            record.triangleCount &= ~rt_link::DynamicGeometry;
             const std::size_t bytes = rt_link::RecordBytes(record.vertexCount, record.triangleCount);
             if (!record.vertexCount || !record.triangleCount || offset + bytes > geometryBytes) break;
-            if (!blas_.contains(record.key)) {
-                BuildBottom(record, geometry + offset + sizeof(record));
+            if (dynamic) {
+                // A character's pose of this payload: the last one goes once the GPU is past this payload
+                if (const auto found = blas_.find(record.key); found != blas_.end()) {
+                    pending_.push_back({std::move(found->second.result), 0});
+                    blas_.erase(found);
+                }
+                BuildBottom(record, geometry + offset + sizeof(record), true);
+                dynamicSeen.push_back(record.key);
+                ++rebuilt;
+            } else if (!blas_.contains(record.key)) {
+                BuildBottom(record, geometry + offset + sizeof(record), false);
                 ++built;
             }
             offset += bytes;
         }
+        // Characters that did not come this time (gone from view, or no longer drawn) are dropped
+        std::sort(dynamicSeen.begin(), dynamicSeen.end());
+        for (auto it = blas_.begin(); it != blas_.end();) {
+            if (it->second.dynamic && !std::binary_search(dynamicSeen.begin(), dynamicSeen.end(), it->first)) {
+                pending_.push_back({std::move(it->second.result), 0});
+                it = blas_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        built += rebuilt;
         if (built) {
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -474,6 +497,7 @@ private:
 
     struct Bottom {
         ComPtr<ID3D12Resource> result;
+        bool dynamic = false;   // a character's pose, rebuilt each payload
     };
     struct Retired {
         ComPtr<ID3D12Resource> resource;
@@ -507,7 +531,7 @@ private:
         return resource;
     }
 
-    void BuildBottom(const rt_link::GeometryRecord& record, const std::uint8_t* data)
+    void BuildBottom(const rt_link::GeometryRecord& record, const std::uint8_t* data, bool dynamic)
     {
         const UINT64 positionBytes = UINT64(record.vertexCount) * 12;
         const UINT64 indexBytes = UINT64(record.triangleCount) * 12;
@@ -531,7 +555,8 @@ private:
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
         build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
-        build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+        build.Inputs.Flags = dynamic ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD :
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
         build.Inputs.NumDescs = 1;
         build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         build.Inputs.pGeometryDescs = &geometry;
@@ -545,9 +570,12 @@ private:
         build.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
         list_->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
 
-        blasBytes_ += prebuild.ResultDataMaxSizeInBytes;
-        triangles_ += record.triangleCount;
-        ++builds_;
+        bottom.dynamic = dynamic;
+        if (!dynamic) {
+            blasBytes_ += prebuild.ResultDataMaxSizeInBytes;
+            triangles_ += record.triangleCount;
+            ++builds_;
+        }
         blas_.emplace(record.key, std::move(bottom));
         pending_.push_back({std::move(upload), 0});
         pending_.push_back({std::move(scratch), 0});

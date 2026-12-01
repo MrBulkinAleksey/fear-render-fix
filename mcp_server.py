@@ -299,6 +299,17 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
         return live_state(live_port, f"rt-view {view}")
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
+    def live_set_rt_ao(enabled: bool) -> dict[str, Any]:
+        """Use the ray-traced ambient occlusion in the game's image (on) or the screen-space one (off). Needs
+        [RayTracing] Enabled, FSR on and [Lighting] AmbientOcclusion above 0."""
+        status = live_state(live_port)
+        if "rt_ao" not in status:
+            raise ToolError("The running F.E.A.R. plugin needs an update to switch the ray-traced occlusion")
+        if status["rt_ao"] < 0:
+            raise ToolError("Ray tracing is off in the game: [RayTracing] Enabled = 1 and a restart")
+        return live_state(live_port, f"rt-ao {'on' if enabled else 'off'}")
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
     def live_set_indirect_rays(
         enabled: bool | None = None, length: float | None = None, thickness: float | None = None,
         feedback: float | None = None,

@@ -29,7 +29,8 @@ struct InstanceRecord {
 static_assert(sizeof(InstanceRecord) == 64);
 
 // Followed by vertexCount float3 positions (object space), then triangleCount * 3 uint32 indices into them; the next
-// record starts at the next multiple of 16 bytes
+// record starts at the next multiple of 16 bytes. DynamicGeometry in triangleCount: a skinned character's pose of this
+// payload, rebuilt every time it comes; one that stops coming is dropped.
 struct GeometryRecord {
     std::uint64_t key;
     std::uint32_t vertexCount;
@@ -37,8 +38,11 @@ struct GeometryRecord {
 };
 static_assert(sizeof(GeometryRecord) == 16);
 
+constexpr std::uint32_t DynamicGeometry = 0x80000000u;
+
 constexpr std::size_t RecordBytes(std::uint32_t vertexCount, std::uint32_t triangleCount)
 {
+    triangleCount &= ~DynamicGeometry;
     return (sizeof(GeometryRecord) + std::size_t(vertexCount) * 12 + std::size_t(triangleCount) * 12 + 15) & ~std::size_t(15);
 }
 
