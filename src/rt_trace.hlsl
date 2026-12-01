@@ -42,6 +42,11 @@ cbuffer Constants : register(b0)
 RaytracingAccelerationStructure scene : register(t0);
 Texture2D<float> depth : register(t1);
 Texture2D<float4> sceneColor : register(t2);       // the scene before FSR, RGBA
+// Alpha tested geometries (InstanceID one up into the table): uint4 a geometry (its first texture coordinate, first
+// mask word, mask width, height), six floats a triangle, mask bits set where the texel is solid
+ByteAddressBuffer alphaInfo : register(t3);
+ByteAddressBuffer alphaUv : register(t4);
+ByteAddressBuffer alphaMask : register(t5);
 RWTexture2D<float> occlusion : register(u0);       // the denoised occlusion
 RWTexture2D<unorm float4> outputBgra : register(u1);
 RWTexture2D<float> raw : register(u2);             // this frame's occlusion rays
@@ -101,6 +106,52 @@ float3 Hemisphere(float3 normal, float3 tangent, float3 bitangent, inout uint st
     return tangent * (radius * cos(angle)) + bitangent * (radius * sin(angle)) + normal * sqrt(1 - u);
 }
 
+// Whether a candidate hit on an alpha tested triangle is on its solid part
+bool Solid(uint instance, uint primitive, float2 barycentrics)
+{
+    if (instance == 0) return true;
+    const uint4 info = alphaInfo.Load4((instance - 1) * 16);
+    const uint at = (info.x + primitive * 6) * 4;
+    const float2 a = asfloat(alphaUv.Load2(at)), b = asfloat(alphaUv.Load2(at + 8)), c = asfloat(alphaUv.Load2(at + 16));
+    const float2 uv = frac(a * (1 - barycentrics.x - barycentrics.y) + b * barycentrics.x + c * barycentrics.y);
+    const uint x = min(uint(uv.x * info.z), info.z - 1), y = min(uint(uv.y * info.w), info.w - 1);
+    const uint bit = y * info.z + x;
+    return (alphaMask.Load((info.y + (bit >> 5)) * 4) >> (bit & 31)) & 1;
+}
+
+// Alpha tests a ray makes before it takes the next candidate as solid: dense foliage stays bounded
+static const uint AlphaTestsPerRay = 24;
+
+// The nearest hit's distance, or -1
+float TraceNearest(RayDesc ray)
+{
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    uint tests = 0;
+    while (query.Proceed()) {
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            (++tests > AlphaTestsPerRay || Solid(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
+                query.CandidateTriangleBarycentrics())))
+            query.CommitNonOpaqueTriangleHit();
+    }
+    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : -1;
+}
+
+// Any hit's distance (not the nearest), or -1
+float TraceAny(RayDesc ray)
+{
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    uint tests = 0;
+    while (query.Proceed()) {
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            (++tests > AlphaTestsPerRay || Solid(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
+                query.CandidateTriangleBarycentrics())))
+            query.CommitNonOpaqueTriangleHit();
+    }
+    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : -1;
+}
+
 // The scene's light where a world point is seen on screen, or false where it is off screen or hidden there
 bool LightAt(float3 world, float3 eye, out float3 light)
 {
@@ -151,17 +202,14 @@ void Trace(uint3 id : SV_DispatchThreadID)
     // lacks it (characters out of the scene, the weapon in hand).
     const float distance = length(position - eye);
     const float3 forward = (position - eye) / distance;
-    float hit = -1;
+    float hit;
     {
         RayDesc ray;
         ray.Origin = eye;
         ray.Direction = forward;
         ray.TMin = 0;
         ray.TMax = distance * 1.05 + 50;
-        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-        query.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
-        query.Proceed();
-        if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) hit = query.CommittedRayT();
+        hit = TraceNearest(ray);
     }
     if (view == 3) {
         // The hit's offset from the depth, a share of the distance (negative: the scene is nearer); 1000 no hit
@@ -184,11 +232,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
         ray.Direction = Hemisphere(normal, tangent, bitangent, state);
         ray.TMin = 0;
         ray.TMax = reach;
-        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-        query.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
-        query.Proceed();
-        if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-            occluded += 1 - query.CommittedRayT() / reach;
+        const float t = TraceAny(ray);
+        if (t >= 0) occluded += 1 - t / reach;
     }
     raw[id.xy] = 1 - occluded / max(rays, 1u);
 
@@ -200,12 +245,10 @@ void Trace(uint3 id : SV_DispatchThreadID)
             ray.Direction = Hemisphere(normal, tangent, bitangent, state);
             ray.TMin = 0;
             ray.TMax = bounceReach;
-            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-            query.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
-            query.Proceed();
-            if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) continue;
+            const float t = TraceNearest(ray);
+            if (t < 0) continue;
             float3 light;
-            if (LightAt(ray.Origin + ray.Direction * query.CommittedRayT(), eye, light)) bounce += light;
+            if (LightAt(ray.Origin + ray.Direction * t, eye, light)) bounce += light;
         }
         bounce /= max(bounceRays, 1u);
     }

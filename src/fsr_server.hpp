@@ -555,7 +555,9 @@ private:
             Passthrough(value, error.what());
             return;
         }
-        const double clipScale = double(constants.clipDepthScale) / (255.0 * 65536.0);
+        // Sikkmod encodes through 256-texel lookup maps (the code is about the scaled depth times 2^24) and decodes by
+        // 255 * 65536, 0.39 % long, which its own effects never see; the rays need the depth where the scene is
+        const double clipScale = double(constants.clipDepthScale) / (256.0 * 65536.0);
         if (!std::isfinite(clipScale) || clipScale <= 0 || camera.verticalFov <= 0 || camera.verticalFov >= 3.14) {
             Passthrough(value, "invalid depth packing or field of view");
             return;

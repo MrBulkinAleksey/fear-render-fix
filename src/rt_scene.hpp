@@ -138,6 +138,11 @@ struct Instance {
     bool hasWorld = false;           // objectToWorld read from the shader, else derived from the camera at frame end
     float objectToClip[4][4]{};
     float objectToWorld[3][4]{};
+    // Alpha tested (fences, grilles, leaves): the diffuse map whose alpha cuts the holes, its texture coordinates
+    // (D3DDECLTYPE_FLOAT2 at this offset in stream 0) and the alpha it must pass (D3DRS_ALPHAREF, greater)
+    const void* alphaTexture = nullptr;
+    std::uint32_t uvOffset = 0;
+    std::uint32_t alphaRef = 96;
 };
 
 // The geometry an instance reads, the unit a BLAS will be built for
@@ -148,7 +153,8 @@ inline std::uint64_t GeometryKey(const Instance& instance)
              std::uint64_t(reinterpret_cast<std::uintptr_t>(instance.indexBuffer)), std::uint64_t(instance.streamOffset),
              std::uint64_t(instance.stride), std::uint64_t(std::uint32_t(instance.baseVertex)), std::uint64_t(instance.minIndex),
              std::uint64_t(instance.vertexCount), std::uint64_t(instance.startIndex), std::uint64_t(instance.triangleCount),
-             std::uint64_t(instance.position.offset)})
+             std::uint64_t(instance.position.offset), std::uint64_t(reinterpret_cast<std::uintptr_t>(instance.alphaTexture)),
+             std::uint64_t(instance.uvOffset), std::uint64_t(instance.alphaRef)})
         key = (key ^ part) * 0x100000001b3ull;
     return key;
 }
@@ -303,6 +309,132 @@ inline bool ExtractSkinned(const Store& store, const Instance& instance, const f
         }
         return true;
     });
+}
+
+// The texture coordinates of an instance's triangles, three float2 a triangle in the order Extract gives its triangles
+inline bool ExtractUvs(const Store& store, const Instance& instance, std::vector<float>& uvs)
+{
+    uvs.clear();
+    if (!instance.alphaTexture || instance.uvOffset + 8 > instance.stride) return false;
+    return store.WithBoth(instance.indexBuffer, instance.vertexBuffer, [&](const BufferCopy* indexCopy, const BufferCopy* vertexCopy) {
+        if (!indexCopy || !vertexCopy) return false;
+        const std::uint64_t first = std::uint64_t(instance.startIndex) * indexCopy->indexSize;
+        const std::uint64_t count = std::uint64_t(instance.triangleCount) * 3;
+        if (first + count * indexCopy->indexSize > indexCopy->bytes.size()) return false;
+        uvs.reserve(count * 2);
+        for (std::uint64_t i = 0; i < count; ++i) {
+            std::uint32_t index = 0;
+            if (indexCopy->indexSize == 2) {
+                std::uint16_t value;
+                std::memcpy(&value, indexCopy->bytes.data() + first + i * 2, 2);
+                index = value;
+            } else {
+                std::memcpy(&index, indexCopy->bytes.data() + first + i * 4, 4);
+            }
+            const std::int64_t at = std::int64_t(instance.streamOffset) + (std::int64_t(instance.baseVertex) + index) * instance.stride +
+                instance.uvOffset;
+            if (at < 0 || std::size_t(at) + 8 > vertexCopy->bytes.size()) return false;
+            float uv[2];
+            std::memcpy(uv, vertexCopy->bytes.data() + at, sizeof(uv));
+            uvs.push_back(std::isfinite(uv[0]) ? uv[0] : 0.0f);
+            uvs.push_back(std::isfinite(uv[1]) ? uv[1] : 0.0f);
+        }
+        return true;
+    });
+}
+
+// Which texels of a diffuse map let rays through: one bit a texel, set where its alpha passes the test (greater than
+// the reference, as Sikkmod's depth pass tests it), rows of width bits packed into 32-bit words
+struct AlphaMask {
+    std::uint32_t width = 0, height = 0;
+    std::vector<std::uint32_t> bits;
+
+    void Set(std::uint32_t x, std::uint32_t y)
+    {
+        const std::uint32_t at = y * width + x;
+        bits[at >> 5] |= 1u << (at & 31);
+    }
+};
+
+// D3DFORMAT values the masks are read from (the D3D-free side of them)
+enum class AlphaFormat : std::uint32_t {
+    A8R8G8B8 = 21, A1R5G5B5 = 25, A4R4G4B4 = 26, A8 = 28,
+    Dxt1 = 0x31545844, Dxt3 = 0x33545844, Dxt5 = 0x35545844,
+};
+
+// The mask of one locked level; false for a format it does not read
+inline bool ReadAlphaMask(std::uint32_t format, const std::uint8_t* data, std::size_t pitch, std::uint32_t width,
+    std::uint32_t height, std::uint32_t reference, AlphaMask& mask)
+{
+    mask.width = width;
+    mask.height = height;
+    mask.bits.assign((std::size_t(width) * height + 31) / 32, 0);
+    const auto pass = [&](std::uint32_t alpha) { return alpha > reference; };
+    switch (AlphaFormat(format)) {
+    case AlphaFormat::A8R8G8B8:
+        for (std::uint32_t y = 0; y < height; ++y)
+            for (std::uint32_t x = 0; x < width; ++x)
+                if (pass(data[y * pitch + x * 4 + 3])) mask.Set(x, y);
+        return true;
+    case AlphaFormat::A8:
+        for (std::uint32_t y = 0; y < height; ++y)
+            for (std::uint32_t x = 0; x < width; ++x)
+                if (pass(data[y * pitch + x])) mask.Set(x, y);
+        return true;
+    case AlphaFormat::A1R5G5B5:
+    case AlphaFormat::A4R4G4B4:
+        for (std::uint32_t y = 0; y < height; ++y)
+            for (std::uint32_t x = 0; x < width; ++x) {
+                std::uint16_t texel;
+                std::memcpy(&texel, data + y * pitch + x * 2, 2);
+                const std::uint32_t alpha = AlphaFormat(format) == AlphaFormat::A1R5G5B5 ? (texel >> 15) * 255 : (texel >> 12) * 17;
+                if (pass(alpha)) mask.Set(x, y);
+            }
+        return true;
+    case AlphaFormat::Dxt1:
+    case AlphaFormat::Dxt3:
+    case AlphaFormat::Dxt5: {
+        const bool dxt1 = AlphaFormat(format) == AlphaFormat::Dxt1, dxt3 = AlphaFormat(format) == AlphaFormat::Dxt3;
+        const std::size_t blockBytes = dxt1 ? 8 : 16;
+        for (std::uint32_t by = 0; by < (height + 3) / 4; ++by)
+            for (std::uint32_t bx = 0; bx < (width + 3) / 4; ++bx) {
+                const std::uint8_t* block = data + by * pitch + bx * blockBytes;
+                std::uint32_t alpha[16];
+                if (dxt1) {
+                    // Three-colour blocks (first colour not above the second) leave index 3 transparent
+                    std::uint16_t c0, c1;
+                    std::uint32_t indices;
+                    std::memcpy(&c0, block, 2);
+                    std::memcpy(&c1, block + 2, 2);
+                    std::memcpy(&indices, block + 4, 4);
+                    for (unsigned i = 0; i < 16; ++i)
+                        alpha[i] = c0 <= c1 && ((indices >> (2 * i)) & 3) == 3 ? 0 : 255;
+                } else if (dxt3) {
+                    for (unsigned i = 0; i < 16; ++i) alpha[i] = ((block[i / 2] >> (4 * (i & 1))) & 15) * 17;
+                } else {
+                    const std::uint32_t a0 = block[0], a1 = block[1];
+                    std::uint64_t indices = 0;
+                    for (unsigned i = 0; i < 6; ++i) indices |= std::uint64_t(block[2 + i]) << (8 * i);
+                    for (unsigned i = 0; i < 16; ++i) {
+                        const std::uint32_t code = std::uint32_t(indices >> (3 * i)) & 7;
+                        std::uint32_t value;
+                        if (code == 0) value = a0;
+                        else if (code == 1) value = a1;
+                        else if (a0 > a1) value = ((8 - code) * a0 + (code - 1) * a1) / 7;
+                        else if (code < 6) value = ((6 - code) * a0 + (code - 1) * a1) / 5;
+                        else value = code == 6 ? 0 : 255;
+                        alpha[i] = value;
+                    }
+                }
+                for (unsigned i = 0; i < 16; ++i) {
+                    const std::uint32_t x = bx * 4 + (i & 3), y = by * 4 + (i >> 2);
+                    if (x < width && y < height && pass(alpha[i])) mask.Set(x, y);
+                }
+            }
+        return true;
+    }
+    }
+    return false;
 }
 
 // The level itself: placed by the identity, drawn in world coordinates

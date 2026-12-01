@@ -30,7 +30,9 @@ static_assert(sizeof(InstanceRecord) == 64);
 
 // Followed by vertexCount float3 positions (object space), then triangleCount * 3 uint32 indices into them; the next
 // record starts at the next multiple of 16 bytes. DynamicGeometry in triangleCount: a skinned character's pose of this
-// payload, rebuilt every time it comes; one that stops coming is dropped.
+// payload, rebuilt every time it comes; one that stops coming is dropped. AlphaGeometry in vertexCount: alpha tested,
+// the indices followed by six floats a triangle (its corners' texture coordinates), then the mask's width and height
+// (uint32 each) and its bits, one a texel, rows packed into uint32 words (ceil(width * height / 32) of them).
 struct GeometryRecord {
     std::uint64_t key;
     std::uint32_t vertexCount;
@@ -39,11 +41,23 @@ struct GeometryRecord {
 static_assert(sizeof(GeometryRecord) == 16);
 
 constexpr std::uint32_t DynamicGeometry = 0x80000000u;
+constexpr std::uint32_t AlphaGeometry = 0x80000000u;
+constexpr std::uint32_t MaxMaskSide = 256;
 
-constexpr std::size_t RecordBytes(std::uint32_t vertexCount, std::uint32_t triangleCount)
+constexpr std::size_t MaskWords(std::uint32_t width, std::uint32_t height)
 {
+    return (std::size_t(width) * height + 31) / 32;
+}
+
+// A record's size; for an alpha tested one, give its mask's size too
+constexpr std::size_t RecordBytes(std::uint32_t vertexCount, std::uint32_t triangleCount, std::uint32_t maskWidth = 0,
+    std::uint32_t maskHeight = 0)
+{
+    const bool alpha = (vertexCount & AlphaGeometry) != 0;
+    vertexCount &= ~AlphaGeometry;
     triangleCount &= ~DynamicGeometry;
-    return (sizeof(GeometryRecord) + std::size_t(vertexCount) * 12 + std::size_t(triangleCount) * 12 + 15) & ~std::size_t(15);
+    const std::size_t extra = alpha ? std::size_t(triangleCount) * 24 + 8 + MaskWords(maskWidth, maskHeight) * 4 : 0;
+    return (sizeof(GeometryRecord) + std::size_t(vertexCount) * 12 + std::size_t(triangleCount) * 12 + extra + 15) & ~std::size_t(15);
 }
 
 enum class State : std::uint32_t { Starting, Unsupported, Ready, Failed };
