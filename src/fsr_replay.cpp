@@ -29,6 +29,8 @@
 
 #include "fsr_camera.hpp"
 #include "fsr_link.hpp"
+// Before the anonymous namespace fsr_server.hpp is included in: it brings standard headers of its own
+#include "rt_server.hpp"
 
 namespace {
 
