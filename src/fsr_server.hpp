@@ -192,6 +192,7 @@ private:
     bool contextInfinite_ = false;
     fsr_live::Camera previous_{};
     bool hasPrevious_ = false;
+    float previousJitter_[2]{};
 
     std::uint64_t frames_ = 0;
     unsigned statsFrames_ = 0, statsGpuFrames_ = 0, statsPassthrough_ = 0;
@@ -420,6 +421,7 @@ private:
         sharedTextures_[fsr_link::PackedDepth] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::ObjectMotion] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::ReflectionNormals] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
+        sharedTextures_[fsr_link::ReflectionSpecular] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::NativeColor] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::Output] = Texture2D(outputWidth, outputHeight, rgba, true, true, D3D12_RESOURCE_STATE_COMMON);
         for (auto texture : {fsr_link::Occlusion, fsr_link::Bounce, fsr_link::Reflection, fsr_link::LampShadows}) {
@@ -657,6 +659,7 @@ private:
                 }
                 settings.jitterX = jitterX;
                 settings.jitterY = jitterY;
+                std::copy_n(previousJitter_, 2, settings.previousJitter);
                 // The last frame's camera, for the occlusion's history
                 settings.historyValid = !reset && hasPrevious_;
                 if (settings.historyValid) {
@@ -676,24 +679,27 @@ private:
                 ID3D12Resource* gameShadows = lampShadows ? sharedTextures_[fsr_link::LampShadows].Get() : nullptr;
                 ID3D12Resource* reflectionNormals = settings.reflection && (shared_->rtView & fsr_link::RtReflectionNormals)
                     ? sharedTextures_[fsr_link::ReflectionNormals].Get() : nullptr;
+                ID3D12Resource* reflectionSpecular = reflectionNormals ? sharedTextures_[fsr_link::ReflectionSpecular].Get() : nullptr;
                 ID3D12Resource* nativeColor = sharedTextures_[fsr_link::NativeColor].Get();
                 settings.nativeColor = (shared_->rtView & fsr_link::RtNativeColor) != 0;
                 for (unsigned row = 0; row < 4; ++row)
                     for (unsigned col = 0; col < 4; ++col)
                         settings.worldToClip[row][col] = static_cast<float>(camera.viewProjection[row][col]);
-                D3D12_RESOURCE_BARRIER handOver[fsr_link::LightingTextures + 2];
+                D3D12_RESOURCE_BARRIER handOver[fsr_link::LightingTextures + 3];
                 unsigned handed = 0;
                 for (ID3D12Resource* copy : {gameOcclusion, gameBounce, gameReflection, gameShadows})
                     if (copy) Transition(handOver[handed++], copy, common, write);
                 if (reflectionNormals) Transition(handOver[handed++], reflectionNormals, common, read);
+                if (reflectionSpecular) Transition(handOver[handed++], reflectionSpecular, common, read);
                 if (settings.nativeColor) Transition(handOver[handed++], nativeColor, common, read);
                 if (handed) list->ResourceBarrier(handed, handOver);
                 traced = scene_.Trace(list, depth_.Get(), color_.Get(), matrix, width_, height_, settings,
-                    gameOcclusion, gameBounce, gameReflection, gameShadows, reflectionNormals, nativeColor);
+                    gameOcclusion, gameBounce, gameReflection, gameShadows, reflectionNormals, nativeColor, reflectionSpecular);
                 handed = 0;
                 for (ID3D12Resource* copy : {gameOcclusion, gameBounce, gameReflection, gameShadows})
                     if (copy) Transition(handOver[handed++], copy, write, common);
                 if (reflectionNormals) Transition(handOver[handed++], reflectionNormals, read, common);
+                if (reflectionSpecular) Transition(handOver[handed++], reflectionSpecular, read, common);
                 if (settings.nativeColor) Transition(handOver[handed++], nativeColor, read, common);
                 if (handed) list->ResourceBarrier(handed, handOver);
             } catch (const std::runtime_error&) {
@@ -732,6 +738,8 @@ private:
         }
         SubmitList(value);
         previous_ = camera;
+        previousJitter_[0] = jitterX;
+        previousJitter_[1] = jitterY;
         hasPrevious_ = true;
         if (frames_++ == 0) Log("First frame evaluated");
 

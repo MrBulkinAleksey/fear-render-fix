@@ -264,13 +264,14 @@ public:
     template <typename Surface, typename Texture>
     bool SubmitFrame(Surface* scene, Texture* packedDepth, Texture* objectMotion, Surface* target, uint64_t value,
         const std::array<Texture*, fsr_link::LightingTextures>& lighting = {}, Texture* reflectionNormals = nullptr,
-        Texture* nativeColor = nullptr)
+        Texture* nativeColor = nullptr, Texture* reflectionSpecular = nullptr)
     {
-        GameImage color, depth, moving, destination, normals, native;
+        GameImage color, depth, moving, destination, normals, native, specular;
         std::array<GameImage, fsr_link::LightingTextures> lightingImages{};
         if (!GetGameImage(scene, color) || !GetGameImage(packedDepth, depth) || !GetGameImage(target, destination) ||
             (objectMotion && !GetGameImage(objectMotion, moving)) ||
             (reflectionNormals && !GetGameImage(reflectionNormals, normals)) ||
+            (reflectionSpecular && !GetGameImage(reflectionSpecular, specular)) ||
             (nativeColor && !GetGameImage(nativeColor, native))) {
             return Fail("game-image-lookup");
         }
@@ -290,6 +291,7 @@ public:
         if (!Matches(color, width_, height_) || !Matches(depth, width_, height_) ||
             (objectMotion && !Matches(moving, width_, height_)) ||
             (reflectionNormals && !Matches(normals, width_, height_)) ||
+            (reflectionSpecular && !Matches(specular, width_, height_)) ||
             (nativeColor && !Matches(native, width_, height_)) || !Matches(destination, outputWidth_, outputHeight_)) {
             result = static_cast<int>(color.info.format) * 1000 + static_cast<int>(depth.info.format);
             return Fail("game-image-format");
@@ -315,6 +317,7 @@ public:
         shareInput(depth, fsr_link::PackedDepth);
         if (objectMotion) shareInput(moving, fsr_link::ObjectMotion);
         if (reflectionNormals) shareInput(normals, fsr_link::ReflectionNormals);
+        if (reflectionSpecular) shareInput(specular, fsr_link::ReflectionSpecular);
         if (nativeColor) shareInput(native, fsr_link::NativeColor);
         vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
             0, nullptr, count, before);
@@ -330,6 +333,10 @@ public:
         if (reflectionNormals) {
             vk_.vkCmdCopyImage(inputs, normals.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 images_[fsr_link::ReflectionNormals].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inputCopy);
+        }
+        if (reflectionSpecular) {
+            vk_.vkCmdCopyImage(inputs, specular.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                images_[fsr_link::ReflectionSpecular].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inputCopy);
         }
         if (nativeColor) {
             vk_.vkCmdCopyImage(inputs, native.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,

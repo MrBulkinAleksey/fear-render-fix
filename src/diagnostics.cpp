@@ -4143,9 +4143,10 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     IDirect3DTexture9* rtReflection = RtReflectionForFrame(device);
     IDirect3DTexture9* rtShadows = RtShadowsForFrame(device);
     auto* reflectionNormals = (rtReflection || rtView == 5) && gbufferTargets.specularWritten ? gbufferTargets.textures[0] : nullptr;
+    auto* reflectionSpecular = reflectionNormals ? gbufferTargets.textures[2] : nullptr;
     live.bridge->Flush();
     const bool submitted = live.bridge->SubmitFrame(source, SceneDepth(), objectMotion, target, value,
-        {rtOcclusion, rtBounced, rtReflection, rtShadows}, reflectionNormals, nativeColor);
+        {rtOcclusion, rtBounced, rtReflection, rtShadows}, reflectionNormals, nativeColor, reflectionSpecular);
     RtCopied(submitted && rtOcclusion, submitted && rtBounced, submitted && rtReflection, submitted && rtShadows);
     if (scaled) IDirect3DSurface9_Release(target);
     if (!submitted) {
@@ -4953,6 +4954,8 @@ struct RtLink {
     std::unordered_map<std::uint64_t, std::vector<MaterialRange>> materials;
     std::unordered_set<std::uint32_t> sentTextures;
     std::unordered_map<std::uint64_t, Material> boundMaterials;
+    std::unordered_map<std::uint64_t, std::vector<rt_link::Emitter>> emissiveGeometry;
+    std::vector<rt_link::Emitter> emitterCandidates;
     std::vector<std::uint8_t> texturePayload, materialPayload;
     std::uint32_t nextTexture = 0;
     std::size_t textureCacheBytes = 0;
@@ -5071,6 +5074,57 @@ bool QueueRtTexture(std::uint32_t id)
     return true;
 }
 
+float EmitterArea(const rt_link::Emitter& emitter)
+{
+    const auto& u = emitter.edgeU;
+    const auto& v = emitter.edgeV;
+    return 0.5f * std::hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]);
+}
+
+void CacheRtEmitters(const rt_scene::Instance& instance, std::uint64_t key, const rt_scene::Store& store, std::uint32_t emissive)
+{
+    rtLink.emissiveGeometry.erase(key);
+    const auto texture = rtLink.textures.find(emissive);
+    if (texture == rtLink.textures.end() || !texture->second.hasColor || (texture->second.record.faces & ~rt_link::TextureSrgb) != 1 ||
+        !rt_scene::Extract(store, instance, rtLink.positions, rtLink.indices)) return;
+    const auto& image = texture->second;
+    const auto peak = [&](float u, float v) {
+        if (!std::isfinite(u) || !std::isfinite(v)) return 0.0f;
+        const auto x = std::min(unsigned((u - std::floor(u)) * image.record.width), image.record.width - 1);
+        const auto y = std::min(unsigned((v - std::floor(v)) * image.record.height), image.record.height - 1);
+        const auto rgb = image.pixels[std::size_t(y) * image.record.width + x];
+        const float level = float(std::max({rgb & 255u, (rgb >> 8) & 255u, (rgb >> 16) & 255u})) / 255.0f;
+        return image.record.faces & rt_link::TextureSrgb ? level * level : level;
+    };
+    std::vector<rt_link::Emitter> triangles;
+    for (std::uint32_t i = 0; i < instance.triangleCount; ++i) {
+        const float* uv = rtLink.uvs.data() + std::size_t(i) * 6;
+        if (!std::all_of(uv, uv + 6, [](float value) { return std::isfinite(value); })) continue;
+        const float intensity = (peak(uv[0], uv[1]) + peak(uv[2], uv[3]) + peak(uv[4], uv[5]) +
+            peak((uv[0] + uv[2] + uv[4]) / 3, (uv[1] + uv[3] + uv[5]) / 3)) * 0.25f;
+        const auto* indices = rtLink.indices.data() + std::size_t(i) * 3;
+        const auto* a = rtLink.positions.data() + std::size_t(indices[0]) * 3;
+        const auto* b = rtLink.positions.data() + std::size_t(indices[1]) * 3;
+        const auto* c = rtLink.positions.data() + std::size_t(indices[2]) * 3;
+        rt_link::Emitter triangle{};
+        triangle.primitive = i;
+        triangle.power = std::max(intensity, 0.005f);
+        for (unsigned j = 0; j < 3; ++j) {
+            triangle.origin[j] = a[j];
+            triangle.edgeU[j] = b[j] - a[j];
+            triangle.edgeV[j] = c[j] - a[j];
+        }
+        if (const float area = EmitterArea(triangle); std::isfinite(area) && area > 0) triangles.push_back(triangle);
+    }
+    // Keep some of each emitting mesh's area in the dispatch budget. Unlisted triangles still use hemisphere rays.
+    const auto kept = std::min<std::size_t>(triangles.size(), 8);
+    std::partial_sort(triangles.begin(), triangles.begin() + kept, triangles.end(), [](const auto& a, const auto& b) {
+        return EmitterArea(a) * a.power > EmitterArea(b) * b.power;
+    });
+    triangles.resize(kept);
+    if (kept) rtLink.emissiveGeometry.emplace(key, std::move(triangles));
+}
+
 void QueueRtMaterial(const rt_scene::Instance& instance, std::uint64_t key, const rt_scene::Store& store)
 {
     if (!instance.hasUv || (!rtBounce && !rtReflections && !rtLampLight && rtView != 4 && rtView != 5)) return;
@@ -5091,6 +5145,7 @@ void QueueRtMaterial(const rt_scene::Instance& instance, std::uint64_t key, cons
     if (!material.diffuse && !material.emissive) return;
     const auto bound = rtLink.boundMaterials.find(key);
     if (bound != rtLink.boundMaterials.end() && bound->second == material) return;
+    const bool emissiveChanged = bound == rtLink.boundMaterials.end() || bound->second.emissive != material.emissive;
     const auto start = rtLink.materialPayload.size();
     const auto bytes = std::size_t(instance.triangleCount) * 24;
     if (start + sizeof(rt_link::MaterialRecord) + bytes > rt_link::MaterialBytes ||
@@ -5102,6 +5157,7 @@ void QueueRtMaterial(const rt_scene::Instance& instance, std::uint64_t key, cons
     std::memcpy(output, &record, sizeof(record));
     std::memcpy(output + sizeof(record), rtLink.uvs.data(), bytes);
     rtLink.boundMaterials[key] = material;
+    if (emissiveChanged) CacheRtEmitters(instance, key, store, material.emissive);
 }
 
 HANDLE RtSceneMapping()
@@ -5185,6 +5241,7 @@ void RtWritePayload()
         rtLink.materials.clear();
         rtLink.sentTextures.clear();
         rtLink.boundMaterials.clear();
+        rtLink.emissiveGeometry.clear();
         rtLink.textureCacheBytes = 0;
         rtLink.recentLights.clear();
         for (auto& light : rtFrameLights) light.texture = 0;
@@ -5195,6 +5252,7 @@ void RtWritePayload()
     rtLink.instances.clear();
     rtLink.texturePayload.clear();
     rtLink.materialPayload.clear();
+    rtLink.emitterCandidates.clear();
     unsigned geometries = 0;
     const auto have = [&](const rt_scene::Instance& instance, std::uint64_t key) {
         if (rtLink.sent.contains(key)) return true;
@@ -5243,6 +5301,26 @@ void RtWritePayload()
         record.geometry = key;
         if (level) record.flags = rt_link::LevelInstance;
         std::memcpy(record.objectToWorld, instance.objectToWorld, sizeof(record.objectToWorld));
+        if (rtBounce || rtView == 4) {
+            const auto emitting = rtLink.emissiveGeometry.find(key);
+            if (emitting != rtLink.emissiveGeometry.end()) for (const auto& triangle : emitting->second) {
+                rt_link::Emitter placed{};
+                placed.instance = static_cast<std::uint32_t>(rtLink.instances.size());
+                placed.primitive = triangle.primitive;
+                placed.power = triangle.power;
+                for (unsigned i = 0; i < 3; ++i) {
+                    const auto& row = instance.objectToWorld[i];
+                    placed.origin[i] = row[3];
+                    for (unsigned j = 0; j < 3; ++j) {
+                        placed.origin[i] += row[j] * triangle.origin[j];
+                        placed.edgeU[i] += row[j] * triangle.edgeU[j];
+                        placed.edgeV[i] += row[j] * triangle.edgeV[j];
+                    }
+                }
+                placed.power *= EmitterArea(placed);
+                if (std::isfinite(placed.power) && placed.power > 0) rtLink.emitterCandidates.push_back(placed);
+            }
+        }
         rtLink.instances.push_back(record);
     };
 
@@ -5301,15 +5379,29 @@ void RtWritePayload()
     header.geometryCount = geometries;
     header.geometryBytes = std::uint32_t(rtLink.geometry.size());
     header.instanceCount = std::uint32_t(rtLink.instances.size());
+    header.emitterCount = 0;
     auto& candidates = rtLink.lightCandidates;
     candidates = rtFrameLights;
     AppendRecentRtLights(candidates);
     header.lightCount = static_cast<std::uint32_t>(std::min<std::size_t>(candidates.size(), rt_link::MaxLights));
     header.shadowLightCount = rtLampShadows
         ? static_cast<std::uint32_t>(std::min<std::size_t>(rtFrameLights.size(), rt_link::ShadowLights)) : 0;
-    if (header.lightCount) try {
+    if (header.lightCount || !rtLink.emitterCandidates.empty()) try {
         const auto inverse = fsr_live::Inverse(fsr_live::RecoverCamera(live.camera).viewProjection);
         const double eye[3] = {inverse[0][2] / inverse[3][2], inverse[1][2] / inverse[3][2], inverse[2][2] / inverse[3][2]};
+        auto& emitters = rtLink.emitterCandidates;
+        header.emitterCount = static_cast<std::uint32_t>(std::min<std::size_t>(emitters.size(), rt_link::MaxEmitters));
+        const auto emitterPriority = [&](const rt_link::Emitter& emitter) {
+            double distanceSquared = 0;
+            for (unsigned i = 0; i < 3; ++i) {
+                const double offset = emitter.origin[i] + (emitter.edgeU[i] + emitter.edgeV[i]) / 3 - eye[i];
+                distanceSquared += offset * offset;
+            }
+            return emitter.power / (160000.0 + distanceSquared);
+        };
+        std::partial_sort(emitters.begin(), emitters.begin() + header.emitterCount, emitters.end(),
+            [&](const auto& a, const auto& b) { return emitterPriority(a) > emitterPriority(b); });
+        std::copy_n(emitters.begin(), header.emitterCount, header.emitters);
         const auto priority = [&](const rt_link::Light& light) {
             double distance = 0;
             for (unsigned i = 0; i < 3; ++i) {
@@ -5336,6 +5428,7 @@ void RtWritePayload()
     } catch (const std::runtime_error&) {
         header.lightCount = 0;
         header.shadowLightCount = 0;
+        header.emitterCount = 0;
     }
     if (!rtLink.texturePayload.empty())
         std::memcpy(rtLink.view + rt_link::TexturesOffset, rtLink.texturePayload.data(), rtLink.texturePayload.size());
@@ -5801,7 +5894,7 @@ void RtSceneEndFrame()
         Log("status stage=rt-link payloads=%u epoch=%u epochs=%u level_parts=%zu sent_geometries=%zu last_skinned=%u last_geometries=%u "
             "last_kb=%zu last_instances=%u deferred=%u helper=%s seen=%u bottom_levels=%u bottom_mb=%.1f helper_triangles=%llu "
             "top_instances=%u helper_ms=%.3f alpha_sent=%u alpha_unreadable=%u lamps=%u shadow_lamps=%u "
-            "materials=%zu emissive_materials=%zu textures=%zu projector_masks=%u message=\"%s\"",
+            "materials=%zu emissive_materials=%zu emitters=%u textures=%zu projector_masks=%u message=\"%s\"",
             rtLink.payloads, rtLink.epoch, rtLink.epochs, rtLink.level.size(),
             rtLink.sent.size(), rtLink.lastSkinned, rtLink.lastGeometries, rtLink.lastBytes / 1024, rtLink.lastInstances, rtLink.deferred,
             unsigned(header.state) < 4 ? states[unsigned(header.state)] : "?", header.seenSerial, header.blasCount,
@@ -5810,7 +5903,7 @@ void RtSceneEndFrame()
             static_cast<std::size_t>(std::count_if(rtLink.boundMaterials.begin(), rtLink.boundMaterials.end(), [](const auto& entry) {
                 const auto texture = rtLink.textures.find(entry.second.emissive);
                 return texture != rtLink.textures.end() && texture->second.hasColor;
-            })), rtLink.sentTextures.size(),
+            })), header.emitterCount, rtLink.sentTextures.size(),
             static_cast<unsigned>(std::count_if(header.lights, header.lights + header.lightCount,
                 [](const auto& light) { return light.texture != 0; })), message);
     } else if (rtLink.failed) {

@@ -24,11 +24,6 @@ float2 ReceiverUV(float2 halfPixel)
     return min(halfPixel * 2 + 0.5, rcp(Frame.xy) - 0.5) * Frame.xy;
 }
 
-float Roughness(float gloss)
-{
-    return lerp(0.94, 0.10, saturate(gloss));
-}
-
 float EdgeFade(float2 uv)
 {
     float2 edge = min(uv, 1 - uv);
@@ -137,7 +132,7 @@ float4 ReflectionTrace(float2 halfUV : TEXCOORD0) : COLOR0
         previousDelta = separation;
     }
     if (hitConfidence <= 0) return miss;
-    return float4(HitRadiance(hitUV, hitDepth, hitDistance, Roughness(spec.a)) * hitConfidence, hitConfidence);
+    return float4(HitRadiance(hitUV, hitDepth, hitDistance, MaterialRoughness(spec.a)) * hitConfidence, hitConfidence);
 }
 
 float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
@@ -203,7 +198,7 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
         }
     }
 
-    float roughness = Roughness(spec.a);
+    float roughness = MaterialRoughness(spec.a);
     float3 f0 = min(spec.rgb * spec.rgb * 0.55, 0.65);
     float grazing = 1 - saturate(dot(n, normalize(-p)));
     float3 f90 = saturate(f0 * 4 + 0.04) * (1 - 0.85 * roughness);

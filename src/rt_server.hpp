@@ -10,6 +10,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -98,6 +99,7 @@ public:
         float worldToClip[4][4]{};
         float previousWorldToClip[4][4]{};
         float previousEye[3]{};
+        float previousJitter[2]{};
         std::uint32_t lightCount = 0;
         std::uint32_t shadowLightCount = 0;
         rt_link::Light lights[rt_link::MaxLights]{};
@@ -108,7 +110,8 @@ public:
     bool Trace(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, ID3D12Resource* color, const float clipToWorld[4][4],
         std::uint32_t width, std::uint32_t height, const TraceSettings& settings, ID3D12Resource* gameOcclusion = nullptr,
         ID3D12Resource* gameBounce = nullptr, ID3D12Resource* gameReflection = nullptr, ID3D12Resource* gameShadows = nullptr,
-        ID3D12Resource* reflectionNormals = nullptr, ID3D12Resource* nativeColor = nullptr)
+        ID3D12Resource* reflectionNormals = nullptr, ID3D12Resource* nativeColor = nullptr,
+        ID3D12Resource* reflectionSpecular = nullptr)
     {
         if (!built_ || !depth || !color || !width || !height) return false;
         const std::uint32_t traceWidth = (width + 1) / 2, traceHeight = (height + 1) / 2;
@@ -123,6 +126,13 @@ public:
             bounce_[0] = Texture(traceWidth, traceHeight, half4);
             bounce_[1] = Texture(traceWidth, traceHeight, half4);
             reflectionRaw_ = Texture(traceWidth, traceHeight, half4);
+            reflectionGuide_ = Texture(traceWidth, traceHeight, half4);
+            for (unsigned i = 0; i < 2; ++i) {
+                reflectionHistory_[i] = Texture(traceWidth, traceHeight, half4);
+                reflectionGeometry_[i] = Texture(traceWidth, traceHeight, half4);
+                WriteView(reflectionHistory_[i].Get(), half4, Descriptor(ReflectionHistoryA + i));
+                WriteView(reflectionGeometry_[i].Get(), half4, Descriptor(ReflectionGeometryA + i));
+            }
             WriteView(occlusion_.Get(), DXGI_FORMAT_R16_FLOAT, OcclusionWrite);
             WriteView(raw_.Get(), DXGI_FORMAT_R16_FLOAT, RawWrite);
             WriteView(history_[0].Get(), half4, HistoryA);
@@ -131,6 +141,7 @@ public:
             WriteView(bounce_[0].Get(), half4, BounceA);
             WriteView(bounce_[1].Get(), half4, BounceB);
             WriteView(reflectionRaw_.Get(), half4, ReflectionRaw);
+            WriteView(reflectionGuide_.Get(), half4, ReflectionGuide);
             traceWidth_ = traceWidth;
             traceHeight_ = traceHeight;
             fresh = true;
@@ -154,6 +165,10 @@ public:
         if (reflectionNormals && reflectionNormals != reflectionNormalsView_) {
             ReadView(reflectionNormals, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionNormalRead);
             reflectionNormalsView_ = reflectionNormals;
+        }
+        if (reflectionSpecular && reflectionSpecular != reflectionSpecularView_) {
+            ReadView(reflectionSpecular, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionSpecularRead);
+            reflectionSpecularView_ = reflectionSpecular;
         }
         if (depth != depthView_) {
             ReadView(depth, DXGI_FORMAT_R32_FLOAT, DepthRead);
@@ -204,10 +219,15 @@ public:
         constants.wantReflection = settings.reflection;
         constants.wantOcclusion = settings.occlusion;
         constants.wantLampLight = settings.lampLight;
-        constants.reflectionNormalMode = reflectionNormals ? (settings.reflectionNormalsSrgb ? 2 : 1) : 0;
+        constants.reflectionNormalMode = reflectionNormals && reflectionSpecular ? (settings.reflectionNormalsSrgb ? 2 : 1) : 0;
         constants.useNativeColor = useNativeColor;
         constants.shadowLightCount = settings.shadowLightCount;
-        const bool cacheRadiance = settings.reflection && useNativeColor;
+        constants.reflectionHistoryValid = settings.historyValid && reflectionKept_ && !fresh && !colorChanged;
+        reflectionKept_ = settings.reflection && settings.view != 3;
+        std::copy_n(settings.previousJitter, 2, constants.previousJitter);
+        constants.emitterCount = settings.bounce ? activeEmitterCount_ : 0;
+        std::copy_n(activeEmitters_.begin(), constants.emitterCount, constants.emitters);
+        const bool cacheRadiance = (settings.reflection || settings.bounce) && useNativeColor;
         const bool clearRadiance = cacheRadiance && (!reflectionRadianceValid_ || !settings.historyValid || fresh);
         std::memcpy(constants.lights, settings.lights, sizeof(constants.lights));
         for (unsigned i = 0; i < constants.lightCount; ++i) {
@@ -241,18 +261,18 @@ public:
             return true;
         }
         Barrier(list);
-        if (!settings.occlusion && !settings.bounce) {
-            historyFrames_ = 0;
-            return true;
-        }
         list->SetPipelineState(temporal_.Get());
         list->Dispatch(groupsX, groupsY, 1);
         Barrier(list);
-        list->SetPipelineState(spatial_.Get());
-        list->Dispatch(groupsX, groupsY, 1);
-        Barrier(list);
+        if (settings.occlusion || settings.bounce) {
+            list->SetPipelineState(spatial_.Get());
+            list->Dispatch(groupsX, groupsY, 1);
+            Barrier(list);
+            ++historyFrames_;
+        } else {
+            historyFrames_ = 0;
+        }
         parity_ ^= 1;
-        ++historyFrames_;
         return true;
     }
 
@@ -311,6 +331,8 @@ public:
             materialUpload_.clear();
             textureWritten_ = texcoordsWritten_ = 0;
             reflectionRadianceValid_ = false;
+            reflectionKept_ = bounceKept_ = false;
+            historyFrames_ = 0;
             blasBytes_ = 0;
             triangles_ = 0;
             built_ = false;
@@ -397,9 +419,12 @@ public:
         }
         const auto* records = reinterpret_cast<const rt_link::InstanceRecord*>(base + rt_link::InstancesOffset);
         const std::uint32_t count = std::min<std::uint32_t>(header.instanceCount, std::uint32_t(rt_link::MaxInstances));
+        std::array<std::uint32_t, rt_link::MaxInstances> tlasIndices;
+        const auto emitterCount = std::min(header.emitterCount, rt_link::MaxEmitters);
         UINT placed = 0;
         for (std::uint32_t i = 0; i < count; ++i) {
             const auto found = blas_.find(records[i].geometry);
+            if (emitterCount) tlasIndices[i] = UINT32_MAX;
             if (found == blas_.end()) continue;
             D3D12_RAYTRACING_INSTANCE_DESC desc{};
             std::memcpy(desc.Transform, records[i].objectToWorld, sizeof(desc.Transform));
@@ -410,7 +435,15 @@ public:
             desc.InstanceMask = 0xff;
             desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
             desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
+            if (emitterCount && found->second.emissiveSlot) tlasIndices[i] = placed;
             descs[placed++] = desc;
+        }
+        activeEmitterCount_ = 0;
+        for (std::uint32_t i = 0; i < emitterCount; ++i) {
+            auto emitter = header.emitters[i];
+            if (emitter.instance >= count || tlasIndices[emitter.instance] == UINT32_MAX) continue;
+            emitter.instance = tlasIndices[emitter.instance];
+            activeEmitters_[activeEmitterCount_++] = emitter;
         }
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
         build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
@@ -490,11 +523,17 @@ private:
         std::uint32_t reflectionNormalMode;
         std::uint32_t useNativeColor;
         std::uint32_t shadowLightCount;
-        std::uint32_t padding[2];
+        std::uint32_t reflectionHistoryValid;
+        std::uint32_t emitterCount;
         rt_link::Light lights[rt_link::MaxLights];
+        rt_link::Emitter emitters[rt_link::MaxEmitters];
+        float previousJitter[2];
+        float padding[2];
     };
     static_assert(offsetof(TraceConstants, lights) == 20 * 16);
     static_assert(rt_link::MaxLights == 12 && rt_link::ShadowLights == 4); // rt_trace.hlsl's cbuffer and atlas channels
+    static_assert(rt_link::MaxEmitters == 32 && offsetof(TraceConstants, emitters) == 20 * 16 + 12 * 128 &&
+        offsetof(TraceConstants, previousJitter) == 20 * 16 + 12 * 128 + 32 * 48);
     static constexpr unsigned ConstantStride = (sizeof(TraceConstants) + 255) & ~255u;
     static constexpr unsigned ConstantEntries = 64;
     static constexpr unsigned RadianceSide = 1024; // matches rt_trace.hlsl's world-space radiance cache
@@ -502,10 +541,11 @@ private:
     // The table rt_trace.hlsl reads: t1 depth, t2 scene, then u0 occlusion, u1 output, u2 raw, u3 and u4 the
     // histories, u5 the game's occlusion, u6 raw bounce, u7 and u8 its histories, u9 the game's bounce
     enum Descriptor : unsigned { DepthRead, ColorRead, AlphaInfoRead, AlphaUvRead, AlphaTexelsRead, NormalRead, ReflectionNormalRead,
-        MaterialRead, NativeColorRead,
+        MaterialRead, NativeColorRead, ReflectionSpecularRead,
         OcclusionWrite, OutputWrite, RawWrite, HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce,
-        ReflectionRaw, GameReflection, GameShadows, ReflectionRadiance, DescriptorCount };
-    static constexpr unsigned ReadDescriptors = NativeColorRead + 1;
+        ReflectionRaw, GameReflection, GameShadows, ReflectionRadiance, ReflectionGuide, ReflectionHistoryA, ReflectionHistoryB,
+        ReflectionGeometryA, ReflectionGeometryB, DescriptorCount };
+    static constexpr unsigned ReadDescriptors = ReflectionSpecularRead + 1;
 
     void CreateTracing()
     {
@@ -559,11 +599,13 @@ private:
         ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ColorRead);
         ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionNormalRead);
         ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, NativeColorRead);
+        ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionSpecularRead);
         WriteView(nullptr, DXGI_FORMAT_R16_FLOAT, OcclusionWrite);
         WriteView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, OutputWrite);
         WriteView(nullptr, DXGI_FORMAT_R16_FLOAT, RawWrite);
         for (auto index : {HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce,
-                ReflectionRaw, GameReflection, GameShadows})
+                ReflectionRaw, GameReflection, GameShadows, ReflectionGuide, ReflectionHistoryA, ReflectionHistoryB,
+                ReflectionGeometryA, ReflectionGeometryB})
             WriteView(nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, index);
         heap.NumDescriptors = 1;
         heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
@@ -683,12 +725,14 @@ private:
     ComPtr<ID3D12DescriptorHeap> radianceClearHeap_;
     UINT descriptorSize_ = 0;
     ComPtr<ID3D12Resource> occlusion_, raw_, history_[2], bounceRaw_, bounce_[2], reflectionRaw_;
+    ComPtr<ID3D12Resource> reflectionGuide_, reflectionHistory_[2], reflectionGeometry_[2];
     ComPtr<ID3D12Resource> constants_;
     ComPtr<ID3D12Resource> reflectionRadiance_;
     bool reflectionRadianceValid_ = false;
     std::uint8_t* constantsMap_ = nullptr;
     unsigned constantEntry_ = 0;
     bool bounceKept_ = false;
+    bool reflectionKept_ = false;
     bool nativeColorKept_ = false;
     std::uint32_t parity_ = 0, historyFrames_ = 0;
     std::uint32_t traceWidth_ = 0, traceHeight_ = 0, traceFrame_ = 0;
@@ -699,6 +743,7 @@ private:
     ID3D12Resource* gameReflectionView_ = nullptr;
     ID3D12Resource* gameShadowsView_ = nullptr;
     ID3D12Resource* reflectionNormalsView_ = nullptr;
+    ID3D12Resource* reflectionSpecularView_ = nullptr;
     ID3D12Resource* colorView_ = nullptr;
     ID3D12Resource* nativeColorView_ = nullptr;
 
@@ -710,6 +755,7 @@ private:
         std::uint32_t surface = 0;
         std::uint32_t triangles = 0;
         std::uint32_t texcoords = 0;
+        std::uint32_t emissiveSlot = 0;
     };
 
     static constexpr std::size_t NormalBytes = 8u << 20;
@@ -731,6 +777,8 @@ private:
     D3D12_RESOURCE_STATES materialState_ = D3D12_RESOURCE_STATE_COMMON;
     unsigned surfaceCount_ = 0;
     std::unordered_map<std::uint32_t, std::uint32_t> textureSlots_;
+    std::array<rt_link::Emitter, rt_link::MaxEmitters> activeEmitters_{};
+    std::uint32_t activeEmitterCount_ = 0;
     std::size_t textureWritten_ = 0, texcoordsWritten_ = 0;
     struct MaterialCopy { std::size_t destination, offset, bytes; };
     std::vector<MaterialCopy> materialCopies_;
@@ -789,6 +837,7 @@ private:
                     if (bottom.texcoords) {
                         const std::uint32_t diffuseSlot = diffuse == textureSlots_.end() ? 0 : diffuse->second;
                         const std::uint32_t emissiveSlot = emissive == textureSlots_.end() ? 0 : emissive->second;
+                        bottom.emissiveSlot = emissiveSlot;
                         const std::uint32_t surface[]{bottom.normalBase, bottom.texcoords,
                             diffuseSlot | (emissiveSlot << 16), record.ambient};
                         StageMaterial((bottom.surface - 1) * 16, surface, sizeof(surface));

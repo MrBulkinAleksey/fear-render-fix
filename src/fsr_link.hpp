@@ -16,7 +16,7 @@
 namespace fsr_link {
 
 constexpr std::uint32_t Magic = 0x314b4c46; // FLK1, little endian
-constexpr std::uint32_t Version = 11;
+constexpr std::uint32_t Version = 12;
 
 enum class Command : std::uint32_t { None, Configure, Evaluate, Shutdown };
 enum class Status : std::uint32_t { Pending, Ok, Failed };
@@ -26,7 +26,8 @@ enum class Status : std::uint32_t { Pending, Ok, Failed };
 // R16G16B16A16_FLOAT. Occlusion, Bounce and Reflection are
 // half resolution with view depth in alpha. LampShadows holds four radial depth maps in a fixed-size cube atlas.
 enum Texture : unsigned {
-    Color, PackedDepth, ObjectMotion, ReflectionNormals, NativeColor, Output, Occlusion, Bounce, Reflection, LampShadows, TextureCount
+    Color, PackedDepth, ObjectMotion, ReflectionNormals, ReflectionSpecular, NativeColor,
+    Output, Occlusion, Bounce, Reflection, LampShadows, TextureCount
 };
 constexpr unsigned LightingTextures = TextureCount - Occlusion;
 
@@ -83,7 +84,7 @@ struct Shared {
 // The same layout in the 32-bit plugin and the 64-bit helper
 static_assert(offsetof(Shared, fenceValue) == 56 && offsetof(Shared, camera) == 64);
 static_assert(offsetof(Shared, responseSerial) == 180 && offsetof(Shared, textureHandles) == 192);
-static_assert(offsetof(Shared, message) == 288 && offsetof(Shared, jitterX) == 544 && offsetof(Shared, objectMotion) == 552 &&
-    sizeof(Shared) == 560);
+static_assert(offsetof(Shared, message) == 296 && offsetof(Shared, jitterX) == 552 && offsetof(Shared, objectMotion) == 560 &&
+    sizeof(Shared) == 568);
 
 } // namespace fsr_link

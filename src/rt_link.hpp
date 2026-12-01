@@ -14,7 +14,7 @@
 namespace rt_link {
 
 constexpr std::uint32_t Magic = 0x31545246; // FRT1, little endian
-constexpr std::uint32_t Version = 7;
+constexpr std::uint32_t Version = 8;
 
 constexpr std::size_t HeaderBytes = 4096;
 constexpr std::size_t MaxInstances = 16384;
@@ -24,6 +24,7 @@ constexpr std::size_t MaterialBytes = 4u << 20;
 constexpr unsigned MaxTextureSide = 256;
 constexpr unsigned MaxCubeSide = 128;
 constexpr unsigned MaxLights = 12;
+constexpr unsigned MaxEmitters = 32;
 constexpr unsigned ShadowLights = 4;
 constexpr unsigned ShadowFaceSize = 256;
 constexpr unsigned ShadowWidth = 3 * ShadowFaceSize;
@@ -42,6 +43,16 @@ struct Light {
     std::uint32_t padding[3];
 };
 static_assert(sizeof(Light) == 128);
+
+struct Emitter {
+    float origin[3];
+    std::uint32_t instance; // index in this payload's instance table, remapped to the TLAS index by the helper
+    float edgeU[3];
+    std::uint32_t primitive;
+    float edgeV[3];
+    float power; // approximate emissive intensity times world area, for selection; shading uses the actual texture
+};
+static_assert(sizeof(Emitter) == 48);
 
 struct TextureRecord {
     std::uint32_t id;
@@ -127,7 +138,9 @@ struct Header {
     std::uint32_t shadowLightCount;
     std::uint32_t textureBytes;
     std::uint32_t materialBytes;
+    std::uint32_t emitterCount;
     Light lights[MaxLights];    // the first shadowLightCount also get shadow maps
+    Emitter emitters[MaxEmitters];
 
     // The helper's, for the game's log
     State state;

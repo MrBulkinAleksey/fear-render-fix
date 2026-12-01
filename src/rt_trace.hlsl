@@ -29,6 +29,16 @@ struct PointLight
     uint3 padding;
 };
 
+struct Emitter
+{
+    float3 origin;
+    uint instance;
+    float3 edgeU;
+    uint primitive;
+    float3 edgeV;
+    float power;
+};
+
 cbuffer Constants : register(b0)
 {
     row_major float4x4 clipToWorld;
@@ -58,7 +68,11 @@ cbuffer Constants : register(b0)
     uint reflectionNormalMode;
     uint useNativeColor;
     uint shadowLightCount;
+    uint reflectionHistoryValid;
+    uint emitterCount;
     PointLight lights[12];
+    Emitter emitters[32];
+    float2 previousJitter;
 };
 
 RaytracingAccelerationStructure scene : register(t0);
@@ -73,6 +87,7 @@ ByteAddressBuffer surfaceNormals : register(t6);
 Texture2D<float4> reflectionNormals : register(t7);    // bytes from the D3D9 G-buffer, BGR
 ByteAddressBuffer materialData : register(t8);
 Texture2D<float4> nativeColor : register(t9);       // D3D9 scene before our lighting and effects, BGR
+Texture2D<float4> reflectionSpecular : register(t10); // material's specular colour and gloss, BGR and alpha
 RWTexture2D<float> occlusion : register(u0);       // the denoised occlusion
 RWTexture2D<unorm float4> outputBgra : register(u1);
 RWTexture2D<float> raw : register(u2);             // this frame's occlusion rays
@@ -87,6 +102,11 @@ RWTexture2D<float4> reflectionRaw : register(u10);
 RWTexture2D<float4> gameReflection : register(u11);
 RWTexture2D<float4> gameLampShadows : register(u12);
 RWTexture2D<uint> reflectionRadiance : register(u13);
+RWTexture2D<float4> reflectionGuide : register(u14);    // octahedral receiver normal, hit distance, roughness
+RWTexture2D<float4> reflectionHistoryA : register(u15); // RGB and hit coverage
+RWTexture2D<float4> reflectionHistoryB : register(u16);
+RWTexture2D<float4> reflectionGeometryA : register(u17); // receiver normal, eye depth, reflected hit distance
+RWTexture2D<float4> reflectionGeometryB : register(u18);
 
 float3 WorldAt(int2 pixel, out bool valid)
 {
@@ -172,6 +192,8 @@ struct HitSurface
     uint4 material;
     uint slot;
     bool level;
+    bool frontFace;
+    uint instance;
     uint primitive;
     float2 barycentrics;
 };
@@ -190,13 +212,15 @@ float TraceNearest(RayDesc ray, bool readHit, bool readMaterial, out HitSurface 
     surface = (HitSurface)0;
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return -1;
     if (readHit) {
+        surface.instance = query.CommittedInstanceIndex();
+        surface.frontFace = query.CommittedTriangleFrontFace();
+        surface.primitive = query.CommittedPrimitiveIndex();
         const uint group = query.CommittedInstanceContributionToHitGroupIndex();
         const uint level = 1u << 23; // rt_link::LevelHit
         const uint slot = group & ~level;
         if (slot > 0) {
             surface.slot = slot;
             surface.level = (group & level) != 0;
-            surface.primitive = query.CommittedPrimitiveIndex();
             if (readMaterial) {
                 surface.material = materialData.Load4((slot - 1) * 16);
                 surface.barycentrics = query.CommittedTriangleBarycentrics();
@@ -263,7 +287,7 @@ float LightAt(float3 world, float3 eye, bool reflection, out float3 light)
 uint RadianceKey(int3 cell, HitSurface surface)
 {
     return Hash(asuint(cell.x) * 73856093u ^ asuint(cell.y) * 19349663u ^ asuint(cell.z) * 83492791u ^
-        Hash(surface.slot * 65537u + surface.primitive));
+        Hash(surface.slot * 65537u + surface.primitive + (surface.frontFace ? 0x9e3779b9u : 0u)));
 }
 
 uint2 RadianceTexel(uint key)
@@ -427,23 +451,22 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
     return min(result * (albedo / 3.14159265), 1);
 }
 
-float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, out bool covered)
+float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, out float hit)
 {
     HitSurface surface;
-    const float hit = TraceNearest(ray, true, true, surface);
-    covered = false;
+    hit = TraceNearest(ray, true, true, surface);
     if (hit < 0) return 0;
     const float3 world = ray.Origin + ray.Direction * hit;
     float3 shown;
     const float visible = LightAt(world, eye, reflection, shown);
     float confidence = visible;
     float3 measured = shown * visible;
-    if (reflection && useNativeColor && surface.level) {
+    if (useNativeColor && surface.level) {
         const float3 cellPosition = world / 6;
         const int3 cell = int3(round(cellPosition));
         const uint key = RadianceKey(cell, surface);
         if (visible >= 0.6) {
-            StoreReflectionRadiance(key, shown);
+            if (reflection) StoreReflectionRadiance(key, shown);
             measured = shown;
             confidence = 1;
         } else {
@@ -461,8 +484,6 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, out bool covered)
             confidence += weight;
         }
     }
-    // A real hit still owns the reflection where native and reconstructed radiance are both dark.
-    covered = reflection || visible > 0;
     const float falloff = 1 - smoothstep(ray.TMax * 0.8, ray.TMax, hit);
     const uint emissive = surface.material.z >> 16;
     if (confidence >= 0.999 && !emissive) return ExpandRadiance(measured, 0.25) * falloff;
@@ -484,20 +505,108 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, out bool covered)
             if (wantLampLight != 0) rebuilt += LampRadiance(world, surface.normal, albedo, reflection);
         }
         light += (saturate(rebuilt) + emission) * (1 - confidence);
-        covered = covered || any(rebuilt + emission > 1e-5);
+    }
+    // Sample listed emitters explicitly. Keep the rest of the hit's radiance in the hemisphere estimator.
+    if (!reflection && any(emission > 0)) {
+        [loop]
+        for (uint i = 0; i < emitterCount; ++i) {
+            if (emitters[i].instance != surface.instance || emitters[i].primitive != surface.primitive) continue;
+            light = max(0, light - emission);
+            break;
+        }
     }
     return light * falloff;
 }
 
+float3 SampleEmitter(float3 origin, float3 normal, inout uint state)
+{
+    uint selected = 0;
+    float total = 0, selectedWeight = 0;
+    // The projected size is a selection heuristic. Every listed triangle retains a nonzero probability.
+    [loop]
+    for (uint i = 0; i < emitterCount; ++i) {
+        const Emitter candidate = emitters[i];
+        const float3 toward = candidate.origin + (candidate.edgeU + candidate.edgeV) / 3 - origin;
+        const float squared = max(1, dot(toward, toward));
+        const float facing = max(0.02, dot(normal, toward) * rsqrt(squared));
+        const float weight = candidate.power * facing / (squared + 16 * 16);
+        total += weight;
+        if (Random(state) * total < weight) {
+            selected = i;
+            selectedWeight = weight;
+        }
+    }
+    if (selectedWeight <= 0) return 0;
+    const Emitter emitter = emitters[selected];
+    const float u = sqrt(Random(state));
+    const float v = Random(state);
+    const float3 target = emitter.origin + emitter.edgeU * (u * (1 - v)) + emitter.edgeV * (u * v);
+    const float3 offset = target - origin;
+    const float distance = length(offset);
+    if (distance <= 2 || distance >= bounceReach) return 0;
+    const float3 direction = offset / distance;
+    const float cosine = dot(normal, direction);
+    if (cosine <= 0) return 0;
+
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = 0;
+    ray.TMax = distance + 1;
+    HitSurface surface;
+    const float hit = TraceNearest(ray, true, true, surface);
+    if (hit < 0 || surface.instance != emitter.instance || surface.primitive != emitter.primitive) return 0;
+    const uint texture = surface.material.z >> 16;
+    if (!texture) return 0;
+    const float3 emission = ExpandRadiance(SampleMaterial(texture, 0, SurfaceUv(surface), true), 0);
+    const float3 areaNormal = cross(emitter.edgeU, emitter.edgeV) * 0.5;
+    const float falloff = 1 - smoothstep(bounceReach * 0.8, bounceReach, distance);
+    const float weight = cosine * abs(dot(areaNormal, direction)) * total /
+        (3.14159265 * distance * distance * selectedWeight);
+    return emission * (min(weight, 8) * falloff);
+}
+
 float3 ReflectionNormal(int2 pixel, float3 geometric)
 {
-    if (reflectionNormalMode == 0) return geometric;
+    [branch] if (reflectionNormalMode == 0) return geometric;
     const float4 encoded = reflectionNormals[pixel];
     if (encoded.a <= 0.5) return 0;
     float3 value = encoded.bgr;
     if (reflectionNormalMode == 2) value = DecodeSrgb(value);
     const float3 shading = normalize(value * 2 - 1);
     return dot(shading, geometric) > 0.15 ? shading : geometric;
+}
+
+// Sample the visible GGX normals by stretching the view to the unit-roughness hemisphere (Heitz, JCGT 2018).
+float3 GlossyDirection(float3 forward, float3 normal, float alpha, float2 samplePoint)
+{
+    const float3 seed = abs(normal.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
+    const float3 tangent = normalize(cross(seed, normal));
+    const float3 bitangent = cross(normal, tangent);
+    const float3 viewLocal = -float3(dot(forward, tangent), dot(forward, bitangent), dot(forward, normal));
+    const float3 stretched = normalize(float3(viewLocal.xy * alpha, max(1e-4, viewLocal.z)));
+    const float planar = dot(stretched.xy, stretched.xy);
+    const float3 horizontal = planar > 1e-8 ? float3(-stretched.y, stretched.x, 0) * rsqrt(planar) : float3(1, 0, 0);
+    const float3 vertical = cross(stretched, horizontal);
+    const float angle = 6.2831853 * samplePoint.y;
+    float2 disk = sqrt(samplePoint.x) * float2(cos(angle), sin(angle));
+    disk.y = lerp(sqrt(saturate(1 - disk.x * disk.x)), disk.y, 0.5 + 0.5 * stretched.z);
+    const float3 hemi = disk.x * horizontal + disk.y * vertical + sqrt(saturate(1 - dot(disk, disk))) * stretched;
+    const float3 localNormal = normalize(float3(hemi.xy * alpha, max(0, hemi.z)));
+    return reflect(forward, localNormal.x * tangent + localNormal.y * bitangent + localNormal.z * normal);
+}
+
+float2 PackNormal(float3 normal)
+{
+    normal /= max(1e-4, dot(abs(normal), 1));
+    return normal.z >= 0 ? normal.xy : (1 - abs(normal.yx)) * (step(0, normal.xy) * 2 - 1);
+}
+
+float3 UnpackNormal(float2 encoded)
+{
+    float3 normal = float3(encoded, 1 - dot(abs(encoded), 1));
+    normal.xy += saturate(-normal.z) * (1 - step(0, normal.xy) * 2);
+    return normalize(normal);
 }
 
 [numthreads(8, 8, 1)]
@@ -512,7 +621,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         bounceRaw[id.xy] = 0;
         if (wantReflection != 0) {
             reflectionRaw[id.xy] = 0;
-            if (writeGame & 4) gameReflection[id.xy] = 0;
+            reflectionGuide[id.xy] = 0;
         }
         return;
     }
@@ -534,7 +643,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
     // lacks it (characters out of the scene, the weapon in hand).
     const float distance = length(position - eye);
     const float3 forward = (position - eye) / distance;
-    const bool observeRadiance = wantReflection && useNativeColor && ((id.x & 1) | ((id.y & 1) << 1)) == (frame & 3);
+    const bool observeRadiance = (wantReflection || wantBounce) && useNativeColor &&
+        ((id.x & 1) | ((id.y & 1) << 1)) == (frame & 3);
     HitSurface primary;
     float hit;
     {
@@ -562,24 +672,39 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 bitangent = cross(normal, tangent);
     const float3 origin = surface + normal * (onScene ? bias : bias + 0.01 * distance);
 
+    uint state = Hash(id.x * 1973 + id.y * 9277 + frame * 26699);
     if (wantReflection != 0) {
         const float3 shading = ReflectionNormal(pixel, normal);
         const float viewDepth = dot(worldToClip[3], float4(position, 1));
-        float3 reflection = 0;
-        RayDesc ray;
-        ray.Origin = origin;
-        ray.Direction = reflect(forward, shading);
-        ray.TMin = 2;
-        ray.TMax = 1200;
-        bool covered = false;
-        if (dot(shading, shading) > 0.5 && dot(ray.Direction, normal) > 0)
-            reflection = HitRadiance(ray, eye, true, covered);
-        const float4 value = float4(reflection, covered ? viewDepth : 0);
-        reflectionRaw[id.xy] = value;
-        if (writeGame & 4) gameReflection[id.xy] = value;
+        float4 spec = 1;
+        [branch] if (reflectionNormalMode) spec = reflectionSpecular[pixel];
+        const float3 specColor = reflectionNormalMode == 2 ? DecodeSrgb(spec.rgb) : spec.rgb;
+        const bool reflective = viewDepth > 0 && dot(shading, shading) > 0.5 && dot(-forward, shading) > 0 &&
+            max(specColor.r, max(specColor.g, specColor.b)) >= 0.02;
+        reflectionRaw[id.xy] = 0;
+        reflectionGuide[id.xy] = 0;
+        if (reflective) {
+            const float rough = reflectionNormalMode ? MaterialRoughness(spec.a) : 0;
+            const float alpha = rough * rough;
+            uint reflectedState = Hash(state ^ 0x6ab3f923u);
+            const float u = Random(reflectedState), v = Random(reflectedState);
+            RayDesc ray;
+            ray.Origin = origin;
+            ray.Direction = rough > 0 ? GlossyDirection(forward, shading, alpha, float2(u, v)) : reflect(forward, shading);
+            ray.TMin = 2;
+            ray.TMax = 1200;
+            float hit = -1;
+            float3 reflection = 0;
+            const float cosine = dot(ray.Direction, shading);
+            if (cosine > 0 && dot(ray.Direction, normal) > 0) {
+                const float masking = 2 * cosine / (cosine + sqrt(lerp(cosine * cosine, 1, alpha * alpha)));
+                reflection = HitRadiance(ray, eye, true, hit) * masking;
+            }
+            reflectionRaw[id.xy] = float4(reflection, viewDepth);
+            reflectionGuide[id.xy] = float4(PackNormal(shading), hit, rough);
+        }
     }
     if (wantOcclusion == 0 && wantBounce == 0) return;
-    uint state = Hash(id.x * 1973 + id.y * 9277 + frame * 26699);
     float occluded = 0;
     for (uint i = 0; i < rays; ++i) {
         RayDesc ray;
@@ -595,19 +720,21 @@ void Trace(uint3 id : SV_DispatchThreadID)
 
     float3 bounce = 0;
     if (wantBounce != 0) {
+        const uint hemisphereRays = bounceRays > 1 && emitterCount > 0 ? bounceRays - 1 : bounceRays;
         const float rotation = Random(state);
-        for (uint i = 0; i < bounceRays; ++i) {
+        for (uint i = 0; i < hemisphereRays; ++i) {
             RayDesc ray;
             ray.Origin = origin;
             const float radiusSample = Random(state);
-            const float azimuthSample = frac(rotation + (i + Random(state)) / bounceRays);
+            const float azimuthSample = frac(rotation + (i + Random(state)) / hemisphereRays);
             ray.Direction = Hemisphere(normal, tangent, bitangent, float2(radiusSample, azimuthSample));
             ray.TMin = 0;
             ray.TMax = bounceReach;
-            bool covered;
-            bounce += HitRadiance(ray, eye, false, covered);
+            float distanceHit;
+            bounce += HitRadiance(ray, eye, false, distanceHit);
         }
-        bounce /= max(bounceRays, 1u);
+        bounce /= max(hemisphereRays, 1u);
+        if (emitterCount > 0 && bounceRays > 0) bounce += SampleEmitter(origin, normal, state);
     }
     bounceRaw[id.xy] = float4(bounce, 0);
 }
@@ -657,14 +784,82 @@ float3 ReadBounce(int2 texel)
     return (parity == 0 ? bounceA[texel] : bounceB[texel]).rgb;
 }
 
+void ResolveReflection(uint2 coord, float3 position)
+{
+    const float4 current = reflectionRaw[coord];
+    const float4 guide = reflectionGuide[coord];
+    float4 color = 0, geometry = 0;
+    if (current.a > 0) {
+        color = float4(current.rgb, guide.z > 0 ? 1 : 0);
+        geometry = float4(guide.xy, current.a, guide.z);
+        if (reflectionHistoryValid) {
+            const float4 previous = mul(previousWorldToClip, float4(position, 1));
+            if (previous.w > 0) {
+                const float2 ndc = previous.xy / previous.w;
+                const float2 pixel = (ndc * float2(0.5, -0.5) + 0.5) * renderSize + previousJitter;
+                const float2 texel = pixel * traceSize / renderSize;
+                const int2 base = int2(floor(texel));
+                const float2 f = frac(texel);
+                const float3 normal = UnpackNormal(guide.xy);
+                float4 history = 0;
+                float total = 0, hitTotal = 0, hitWeight = 0;
+                [unroll]
+                for (int i = 0; i < 4; ++i) {
+                    const int2 corner = int2(i & 1, i >> 1);
+                    const int2 tap = base + corner;
+                    if (any(tap < 0) || any(tap >= int2(traceSize))) continue;
+                    const float4 old = parity == 0 ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
+                    if (old.z <= 0 || abs(old.z - previous.w) > max(3, previous.w * 0.015) ||
+                        dot(normal, UnpackNormal(old.xy)) < 0.96) continue;
+                    const bool currentHit = guide.z > 0, oldHit = old.w > 0;
+                    if (currentHit && oldHit) {
+                        // A wider lobe samples more of the reflected geometry, so allow a wider distance interval.
+                        const float tolerance = max(6, min(guide.z, old.w) * (0.06 + 0.45 * guide.w * guide.w));
+                        if (abs(guide.z - old.w) > tolerance) continue;
+                    } else if (currentHit != oldHit && guide.w < 0.25) continue;
+                    const float4 oldColor = parity == 0 ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
+                    const float2 weights = lerp(1 - f, f, float2(corner));
+                    const float weight = weights.x * weights.y;
+                    history += oldColor * weight;
+                    total += weight;
+                    if (oldHit) {
+                        hitTotal += old.w * weight;
+                        hitWeight += weight;
+                    }
+                }
+                if (total > 0.2) {
+                    const float blend = lerp(0.38, 0.12, guide.w);
+                    color = lerp(history / total, color, blend);
+                    if (hitWeight > 0 && color.a > 0.08) {
+                        const float oldHit = hitTotal / hitWeight;
+                        geometry.w = guide.z > 0 ? lerp(oldHit, guide.z, blend) : oldHit;
+                    }
+                }
+            }
+        }
+    }
+    if (parity == 0) {
+        reflectionHistoryB[coord] = color;
+        reflectionGeometryB[coord] = geometry;
+    } else {
+        reflectionHistoryA[coord] = color;
+        reflectionGeometryA[coord] = geometry;
+    }
+    const float4 resolved = float4(color.rgb, color.a > 0.08 ? current.a : 0);
+    reflectionRaw[coord] = resolved;
+    if (writeGame & 4) gameReflection[coord] = resolved;
+}
+
 [numthreads(8, 8, 1)]
 void Temporal(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= traceSize)) return;
-    const float current = raw[id.xy];
-    const float3 currentBounce = bounceRaw[id.xy].rgb;
     bool valid;
     const float3 position = WorldAt(PixelOf(id.xy), valid);
+    if (wantReflection != 0) ResolveReflection(id.xy, position);
+    if (wantOcclusion == 0 && wantBounce == 0) return;
+    const float current = raw[id.xy];
+    const float3 currentBounce = bounceRaw[id.xy].rgb;
     const float distance = valid ? length(position - Eye()) : 0;
 
     float blended = current;
