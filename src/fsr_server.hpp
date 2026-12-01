@@ -626,6 +626,18 @@ private:
                 settings.view = rtView;
                 settings.jitterX = jitterX;
                 settings.jitterY = jitterY;
+                // The last frame's camera, for the occlusion's history
+                settings.historyValid = !reset && hasPrevious_;
+                if (settings.historyValid) {
+                    const fsr_live::Matrix previousClipToWorld = fsr_live::Inverse(previous_.viewProjection);
+                    double eye[4]{};
+                    for (unsigned row = 0; row < 4; ++row) {
+                        eye[row] = previousClipToWorld[row][2];
+                        for (unsigned col = 0; col < 4; ++col)
+                            settings.previousWorldToClip[row][col] = static_cast<float>(previous_.viewProjection[row][col]);
+                    }
+                    for (unsigned i = 0; i < 3; ++i) settings.previousEye[i] = static_cast<float>(eye[i] / eye[3]);
+                }
                 traced = scene_.Trace(list, depth_.Get(), matrix, width_, height_, settings);
             } catch (const std::runtime_error&) {
             }
