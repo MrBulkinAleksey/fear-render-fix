@@ -6,7 +6,8 @@
 // neighbouring depths. Rays leave over the cosine-weighted hemisphere and count what they hit within reach, nearer
 // hits weighing more.
 // Show: the occlusion over the left half (or all) of FSR's output, for comparing with what the screen-space AO sees.
-// View 3, the alignment check: one ray from the eye through each pixel, its first hit against the pixel's depth.
+// View 3, the alignment check: one ray from the eye through each pixel, its first hit against the pixel's depth, as a
+// share of the distance.
 
 cbuffer Constants : register(b0)
 {
@@ -81,25 +82,36 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 eye = eyeClip.xyz / eyeClip.w;
     if (dot(normal, eye - position) < 0) normal = -normal;
 
-    if (view == 3) {
-        // How far the scene's first hit is from the depth's surface along the view ray, in game units; 1000 a miss
-        const float distance = length(position - eye);
+    // The view ray's first hit in the traced scene. The depth puts far surfaces a little behind where the scene has
+    // them (about 0.5-1 % of the distance, view 3 measures it), enough for occlusion rays started from the depth to
+    // begin behind the very surface they leave. Where the scene has the pixel's surface the rays start on its hit;
+    // from the depth only where the scene lacks it (characters, the weapon in hand).
+    const float distance = length(position - eye);
+    const float3 forward = (position - eye) / distance;
+    float hit = -1;
+    {
         RayDesc ray;
         ray.Origin = eye;
-        ray.Direction = (position - eye) / distance;
+        ray.Direction = forward;
         ray.TMin = 0;
-        ray.TMax = distance + 500;
+        ray.TMax = distance * 1.05 + 50;
         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
         query.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
         query.Proceed();
-        occlusionWrite[id.xy] = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() - distance : 1000;
+        if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) hit = query.CommittedRayT();
+    }
+    if (view == 3) {
+        // The hit's offset from the depth, a share of the distance (negative: the scene is nearer); 1000 no hit
+        occlusionWrite[id.xy] = hit >= 0 ? (hit - distance) / distance : 1000;
         return;
     }
+    const bool onScene = hit >= 0 && abs(hit - distance) < max(4.0, 0.03 * distance);
+    const float3 surface = onScene ? eye + forward * hit : position;
 
     const float3 tangentSeed = abs(normal.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
     const float3 tangent = normalize(cross(tangentSeed, normal));
     const float3 bitangent = cross(normal, tangent);
-    const float3 origin = position + normal * bias;
+    const float3 origin = surface + normal * (onScene ? bias : bias + 0.01 * distance);
 
     uint state = Hash(id.x * 1973 + id.y * 9277 + frame * 26699);
     float occluded = 0;
@@ -129,12 +141,16 @@ void Show(uint3 id : SV_DispatchThreadID)
     if (view == 1 && id.x >= outputSize.x / 2) return;
     const float2 uv = (float2(id.xy) + 0.5) / float2(outputSize);
     if (view == 3) {
-        // Green: the scene lies on the depth (within 2 units); red: it is nearer than the depth by up to 50 units,
-        // yellow: further; blue: no hit. Bytes in the back buffer's order: blue in .r
+        // The offset as a share of the distance: green within 0.1 %; red the scene nearer than the depth, yellow
+        // further, brightness from 0.1 % (dim) to 2 % (full), with a dark band at every 0.25 % so the share can be
+        // counted on a screenshot; blue no hit. Bytes in the back buffer's order: blue in .r
         const uint2 at = min(uint2(uv * float2(traceSize)), traceSize - 1);
-        const float offset = occlusionRead[at];
-        float3 rgb = offset >= 999 ? float3(0, 0, 1) : abs(offset) < 2 ? float3(0, 1, 0) :
-            offset < 0 ? float3(saturate(-offset / 50) * 0.7 + 0.3, 0, 0) : float3(1, 1, 0) * (saturate(offset / 50) * 0.7 + 0.3);
+        const float share = occlusionRead[at];
+        const float percent = abs(share) * 100;
+        const float band = frac(percent / 0.25) < 0.08 ? 0.4 : 1.0;
+        const float level = (saturate((percent - 0.1) / 1.9) * 0.7 + 0.3) * band;
+        float3 rgb = share >= 999 ? float3(0, 0, 1) : percent < 0.1 ? float3(0, 1, 0) :
+            share < 0 ? float3(level, 0, 0) : float3(level, level, 0);
         outputBgra[id.xy] = float4(rgb.b, rgb.g, rgb.r, 1);
         return;
     }
