@@ -161,7 +161,7 @@ bool fsrKeyWasDown = false;
 bool anisotropyKeyWasDown = false;
 bool contactKeyWasDown = false;
 bool cloudsKeyWasDown = false;
-// The ray-traced occlusion over FSR's output: 0 off, 1 left half, 2 whole frame; Ctrl+Shift+F5 steps through them
+// The ray-traced occlusion over FSR's output: 0 off, 1 left half, 2 whole frame, 3 the alignment check; Ctrl+Shift+F5 steps
 std::uint32_t rtView = 0;
 bool rtViewKeyWasDown = false;
 bool rtEnabled = false; // [RayTracing] Enabled, as buffer_census::copyBuffers further down
@@ -4321,7 +4321,7 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     cloudsKeyWasDown = cloudsKeyDown;
     const bool rtViewKeyDown = modifiers && (GetAsyncKeyState(VK_F5) & 0x8000);
     if (rtViewKeyDown && !rtViewKeyWasDown && foreground == GetCurrentProcessId() && rtEnabled) {
-        rtView = (rtView + 1) % 3;
+        rtView = (rtView + 1) % 4;
         Log("status stage=rt-view view=%u", rtView);
     }
     rtViewKeyWasDown = rtViewKeyDown;
@@ -4807,8 +4807,14 @@ void RtWritePayload()
         if (rt_scene::PlacedAsIs(instance)) rtLink.level.try_emplace(key, instance);
         else moving.emplace_back(&instance, key);
     }
-    for (const auto& [key, instance] : rtLink.level)
-        if (have(instance, key)) place(instance, key);
+    for (const auto& [key, instance] : rtLink.level) {
+        if (!have(instance, key)) continue;
+        // Exactly where the game draws it: the derived matrix carries the rounding of two inverted clip transforms
+        auto exact = instance;
+        std::memset(exact.objectToWorld, 0, sizeof(exact.objectToWorld));
+        exact.objectToWorld[0][0] = exact.objectToWorld[1][1] = exact.objectToWorld[2][2] = 1;
+        place(exact, key);
+    }
     for (const auto& [instance, key] : moving)
         if (have(*instance, key)) place(*instance, key);
 
@@ -5172,7 +5178,7 @@ DWORD WINAPI Initialize(void* self)
         ReadEffectsSettings(path);
         buffer_census::copyBuffers = GetPrivateProfileIntW(L"RayTracing", L"Enabled", 0, path) != 0;
         rtEnabled = buffer_census::copyBuffers;
-        rtView = std::min<UINT>(GetPrivateProfileIntW(L"RayTracing", L"DebugView", 0, path), 2);
+        rtView = std::min<UINT>(GetPrivateProfileIntW(L"RayTracing", L"DebugView", 0, path), 3);
         Log("status stage=rt-settings enabled=%d debug_view=%u toggle=Ctrl+Shift+F5", buffer_census::copyBuffers, rtView);
         GetPrivateProfileStringW(L"Lighting", L"IndirectLight", L"8", sharpness, 32, path);
         const float indirect = std::wcstof(sharpness, nullptr);

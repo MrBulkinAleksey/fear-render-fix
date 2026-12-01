@@ -59,7 +59,7 @@ struct Shared {
     float jitterX;
     float jitterY;
     std::uint32_t objectMotion;   // Evaluate: ObjectMotion holds this frame's moving objects
-    std::uint32_t rtView;         // Evaluate: 1 the ray-traced occlusion over the left half of the output, 2 over all of it
+    std::uint32_t rtView;         // Evaluate: 1 the ray-traced occlusion over the left half of the output, 2 over all of it, 3 the alignment check
 };
 
 // The same layout in the 32-bit plugin and the 64-bit helper

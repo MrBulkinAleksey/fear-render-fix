@@ -81,6 +81,7 @@ public:
         float reach = 150.0f;   // game units: 1.5 m
         float bias = 1.0f;
         std::uint32_t rays = 8;
+        std::uint32_t view = 1;   // 3: the alignment check instead of occlusion
     };
 
     bool Trace(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, const float clipToWorld[4][4], std::uint32_t width,
@@ -126,6 +127,7 @@ public:
         constants.reach = settings.reach;
         constants.bias = settings.bias;
         constants.rays = settings.rays;
+        constants.view = settings.view;
         Bind(list, constants);
         list->SetPipelineState(trace_.Get());
         list->Dispatch((traceWidth + 7) / 8, (traceHeight + 7) / 8, 1);
@@ -151,6 +153,8 @@ public:
         list->ResourceBarrier(1, &barrier);
 
         TraceConstants constants{};
+        constants.traceSize[0] = traceWidth_;
+        constants.traceSize[1] = traceHeight_;
         constants.outputSize[0] = width;
         constants.outputSize[1] = height;
         constants.view = view;

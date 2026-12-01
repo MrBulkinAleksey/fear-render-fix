@@ -614,7 +614,7 @@ private:
         list->ResourceBarrier(6, barriers);
 
         // Ray-traced occlusion from the decoded depth, for now only while the game asks to see it
-        const std::uint32_t rtView = std::min<std::uint32_t>(shared_->rtView, 2);
+        const std::uint32_t rtView = std::min<std::uint32_t>(shared_->rtView, 3);
         bool traced = false;
         if (rtView && sceneView_ && scene_.Ready()) {
             try {
@@ -622,7 +622,9 @@ private:
                 float matrix[4][4];
                 for (unsigned row = 0; row < 4; ++row)
                     for (unsigned col = 0; col < 4; ++col) matrix[row][col] = static_cast<float>(clipToWorld[row][col]);
-                traced = scene_.Trace(list, depth_.Get(), matrix, width_, height_, {});
+                rt_server::Scene::TraceSettings settings;
+                settings.view = rtView;
+                traced = scene_.Trace(list, depth_.Get(), matrix, width_, height_, settings);
             } catch (const std::runtime_error&) {
             }
         }

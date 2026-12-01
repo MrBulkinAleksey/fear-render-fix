@@ -6,6 +6,7 @@
 // neighbouring depths. Rays leave over the cosine-weighted hemisphere and count what they hit within reach, nearer
 // hits weighing more.
 // Show: the occlusion over the left half (or all) of FSR's output, for comparing with what the screen-space AO sees.
+// View 3, the alignment check: one ray from the eye through each pixel, its first hit against the pixel's depth.
 
 cbuffer Constants : register(b0)
 {
@@ -14,7 +15,7 @@ cbuffer Constants : register(b0)
     uint2 traceSize;
     uint2 outputSize;
     uint frame;
-    uint view;          // Show: 1 left half, 2 the whole frame
+    uint view;          // Trace and Show: 1 occlusion on the left half, 2 on the whole frame, 3 the alignment check
     float reach;        // game units
     float bias;         // game units the rays start off the surface
     uint rays;
@@ -76,8 +77,24 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 dy = dot(down, down) < dot(up, up) ? down : up;
     float3 normal = normalize(cross(dy, dx));
     // The eye is where clip w is 0 on the view axis: clip (0, 0, 1, 0) back into the world
-    const float4 eye = mul(clipToWorld, float4(0, 0, 1, 0));
-    if (abs(eye.w) > 1e-9 && dot(normal, eye.xyz / eye.w - position) < 0) normal = -normal;
+    const float4 eyeClip = mul(clipToWorld, float4(0, 0, 1, 0));
+    const float3 eye = eyeClip.xyz / eyeClip.w;
+    if (dot(normal, eye - position) < 0) normal = -normal;
+
+    if (view == 3) {
+        // How far the scene's first hit is from the depth's surface along the view ray, in game units; 1000 a miss
+        const float distance = length(position - eye);
+        RayDesc ray;
+        ray.Origin = eye;
+        ray.Direction = (position - eye) / distance;
+        ray.TMin = 0;
+        ray.TMax = distance + 500;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+        query.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+        query.Proceed();
+        occlusionWrite[id.xy] = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() - distance : 1000;
+        return;
+    }
 
     const float3 tangentSeed = abs(normal.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
     const float3 tangent = normalize(cross(tangentSeed, normal));
@@ -111,6 +128,16 @@ void Show(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= outputSize)) return;
     if (view == 1 && id.x >= outputSize.x / 2) return;
     const float2 uv = (float2(id.xy) + 0.5) / float2(outputSize);
+    if (view == 3) {
+        // Green: the scene lies on the depth (within 2 units); red: it is nearer than the depth by up to 50 units,
+        // yellow: further; blue: no hit. Bytes in the back buffer's order: blue in .r
+        const uint2 at = min(uint2(uv * float2(traceSize)), traceSize - 1);
+        const float offset = occlusionRead[at];
+        float3 rgb = offset >= 999 ? float3(0, 0, 1) : abs(offset) < 2 ? float3(0, 1, 0) :
+            offset < 0 ? float3(saturate(-offset / 50) * 0.7 + 0.3, 0, 0) : float3(1, 1, 0) * (saturate(offset / 50) * 0.7 + 0.3);
+        outputBgra[id.xy] = float4(rgb.b, rgb.g, rgb.r, 1);
+        return;
+    }
     const float visible = occlusionRead.SampleLevel(linearClamp, uv, 0);
     // A thin dark line at the split
     const float edge = view == 1 && id.x + 2 >= outputSize.x / 2 ? 0.0 : 1.0;
