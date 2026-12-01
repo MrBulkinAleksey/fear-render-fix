@@ -85,3 +85,47 @@ float4 ContactVisibility(float2 pixel : VPOS) : COLOR0
     // FSR averages the moving phase, so two are enough there; three without it.
     return 1 - Contact.z * saturate(occlusion * ClipToWorld[1].w) * sourceFade;
 }
+
+sampler2D LampDepth : register(s14);
+
+// Each lamp occupies a channel of the same 3x2 atlas. Faces are +X, -X, +Y, -Y, +Z, -Z.
+float4 LampVisibility(float2 pixel : VPOS) : COLOR0
+{
+    float z = ClipW((pixel + 0.5) * FrameDepth.xy);
+    if (z <= 0) return 1;
+    float3 offset = ClipPosition(pixel, z) - Light.xyz;
+    float3 ray = float3(dot(ClipToWorld[0].xyz, offset), dot(ClipToWorld[1].xyz, offset), dot(ClipToWorld[2].xyz, offset));
+    float distance = length(ray);
+    if (distance <= 44) return 1;
+    float3 axis = abs(ray);
+    float face;
+    float2 uv;
+    if (axis.x >= max(axis.y, axis.z)) {
+        face = ray.x > 0 ? 0 : 1;
+        uv = float2(ray.x > 0 ? -ray.z : ray.z, -ray.y) / axis.x;
+    } else if (axis.y >= axis.z) {
+        face = ray.y > 0 ? 2 : 3;
+        uv = float2(ray.x, ray.y > 0 ? ray.z : -ray.z) / axis.y;
+    } else {
+        face = ray.z > 0 ? 4 : 5;
+        uv = float2(ray.z > 0 ? ray.x : -ray.x, -ray.y) / axis.z;
+    }
+
+    // Contact contains inverse radius, channel, face size and shadow strength for this patch.
+    float side = Contact.z;
+    float2 tile = float2(fmod(face, 3), floor(face / 3)) * side;
+    float2 texel = (uv * 0.5 + 0.5) * side - 0.5;
+    float2 corner = floor(texel), weight = frac(texel);
+    float4 channel = 1 - step(0.5, abs(Contact.y - float4(0, 1, 2, 3)));
+    float receiver = (distance - max(4.0, 0.008 * distance)) * Contact.x;
+    float visible = 0;
+    [unroll]
+    for (int i = 0; i < 4; ++i) {
+        float2 tap = float2(i % 2, i / 2);
+        float2 at = tile + clamp(corner + tap, 0, side - 1) + 0.5;
+        float4 depths = tex2Dlod(LampDepth, float4(at / (side * float2(3, 2)), 0, 0));
+        float2 w = lerp(1 - weight, weight, tap);
+        visible += w.x * w.y * step(receiver, dot(depths, channel));
+    }
+    return 1 - (1 - visible) * Contact.w * saturate((distance - 44.0) / 12.0);
+}

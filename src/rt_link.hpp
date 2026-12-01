@@ -14,11 +14,25 @@
 namespace rt_link {
 
 constexpr std::uint32_t Magic = 0x31545246; // FRT1, little endian
-constexpr std::uint32_t Version = 2;
+constexpr std::uint32_t Version = 3;
 
 constexpr std::size_t HeaderBytes = 4096;
 constexpr std::size_t MaxInstances = 16384;
 constexpr std::size_t GeometryBytes = 16u << 20;
+constexpr unsigned MaxLights = 12;
+constexpr unsigned ShadowLights = 4;
+constexpr unsigned ShadowFaceSize = 128;
+constexpr unsigned ShadowWidth = 3 * ShadowFaceSize;
+constexpr unsigned ShadowHeight = 2 * ShadowFaceSize;
+constexpr std::uint32_t ProjectedLight = 1;
+
+struct Light {
+    float position[3];
+    float inverseRadius;
+    float color[3];             // linear, before the light's distance attenuation
+    std::uint32_t flags;
+};
+static_assert(sizeof(Light) == 32);
 
 struct InstanceRecord {
     std::uint64_t geometry;     // GeometryRecord::key, sent in this payload or one before in the same epoch
@@ -79,7 +93,8 @@ struct Header {
     std::uint32_t geometryCount;
     std::uint32_t geometryBytes;
     std::uint32_t instanceCount;
-    std::uint32_t padding;
+    std::uint32_t lightCount;
+    Light lights[MaxLights];    // the first ShadowLights also get shadow maps
 
     // The helper's, for the game's log
     State state;

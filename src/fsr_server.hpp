@@ -413,11 +413,14 @@ private:
         sharedTextures_[fsr_link::Color] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::PackedDepth] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::ObjectMotion] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
+        sharedTextures_[fsr_link::ReflectionNormals] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::Output] = Texture2D(outputWidth, outputHeight, rgba, true, true, D3D12_RESOURCE_STATE_COMMON);
-        sharedTextures_[fsr_link::Occlusion] = Texture2D((width + 1) / 2, (height + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, true,
-            true, D3D12_RESOURCE_STATE_COMMON);
-        sharedTextures_[fsr_link::Bounce] = Texture2D((width + 1) / 2, (height + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, true,
-            true, D3D12_RESOURCE_STATE_COMMON);
+        for (auto texture : {fsr_link::Occlusion, fsr_link::Bounce, fsr_link::Reflection, fsr_link::LampShadows}) {
+            const bool shadows = texture == fsr_link::LampShadows;
+            sharedTextures_[texture] = Texture2D(shadows ? rt_link::ShadowWidth : (width + 1) / 2,
+                shadows ? rt_link::ShadowHeight : (height + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, true, true,
+                D3D12_RESOURCE_STATE_COMMON);
+        }
         constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         color_ = Texture2D(width, height, rgba, true, false, write);
         depth_ = Texture2D(width, height, DXGI_FORMAT_R32_FLOAT, true, false, write);
@@ -620,11 +623,13 @@ private:
         list->ResourceBarrier(6, barriers);
 
         // Ray-traced occlusion and bounce from the decoded depth and the scene, while the game wants them or a view of them
-        const std::uint32_t rtView = std::min<std::uint32_t>(shared_->rtView & fsr_link::RtViewMask, 4);
+        const std::uint32_t rtView = std::min<std::uint32_t>(shared_->rtView & fsr_link::RtViewMask, 5);
         const bool rtForGame = (shared_->rtView & fsr_link::RtOcclusionForGame) != 0;
         const bool bounceForGame = (shared_->rtView & fsr_link::RtBounceForGame) != 0;
+        const bool reflectionForGame = (shared_->rtView & fsr_link::RtReflectionForGame) != 0;
+        const bool lampShadows = (shared_->rtView & fsr_link::RtLampShadowsForGame) != 0;
         bool traced = false;
-        if ((rtView || rtForGame || bounceForGame) && sceneView_ && scene_.Ready()) {
+        if ((rtView || rtForGame || bounceForGame || reflectionForGame || lampShadows) && sceneView_ && scene_.Ready()) {
             try {
                 const fsr_live::Matrix clipToWorld = fsr_live::Inverse(camera.viewProjection);
                 float matrix[4][4];
@@ -633,6 +638,15 @@ private:
                 rt_server::Scene::TraceSettings settings;
                 settings.view = rtView;
                 settings.bounce = bounceForGame || rtView == 4;
+                settings.occlusion = rtForGame || rtView == 1 || rtView == 2;
+                settings.reflection = reflectionForGame || rtView == 5;
+                settings.reflectionNormalsSrgb = (shared_->rtView & fsr_link::RtReflectionNormalsSrgb) != 0;
+                settings.lampLight = (shared_->rtView & fsr_link::RtLampLight) != 0;
+                if (lampShadows || settings.lampLight) {
+                    const auto& header = *reinterpret_cast<const rt_link::Header*>(sceneView_);
+                    settings.lightCount = std::min(header.lightCount, rt_link::MaxLights);
+                    std::copy_n(header.lights, settings.lightCount, settings.lights);
+                }
                 settings.jitterX = jitterX;
                 settings.jitterY = jitterY;
                 // The last frame's camera, for the occlusion's history
@@ -650,18 +664,25 @@ private:
                 // The game's copies, in the common state between frames like the other shared textures
                 ID3D12Resource* gameOcclusion = rtForGame && rtView != 3 ? sharedTextures_[fsr_link::Occlusion].Get() : nullptr;
                 ID3D12Resource* gameBounce = bounceForGame && rtView != 3 ? sharedTextures_[fsr_link::Bounce].Get() : nullptr;
+                ID3D12Resource* gameReflection = reflectionForGame && rtView != 3 ? sharedTextures_[fsr_link::Reflection].Get() : nullptr;
+                ID3D12Resource* gameShadows = lampShadows ? sharedTextures_[fsr_link::LampShadows].Get() : nullptr;
+                ID3D12Resource* reflectionNormals = settings.reflection && (shared_->rtView & fsr_link::RtReflectionNormals)
+                    ? sharedTextures_[fsr_link::ReflectionNormals].Get() : nullptr;
                 for (unsigned row = 0; row < 4; ++row)
                     for (unsigned col = 0; col < 4; ++col)
                         settings.worldToClip[row][col] = static_cast<float>(camera.viewProjection[row][col]);
-                D3D12_RESOURCE_BARRIER handOver[2];
+                D3D12_RESOURCE_BARRIER handOver[fsr_link::LightingTextures + 1];
                 unsigned handed = 0;
-                for (ID3D12Resource* copy : {gameOcclusion, gameBounce})
+                for (ID3D12Resource* copy : {gameOcclusion, gameBounce, gameReflection, gameShadows})
                     if (copy) Transition(handOver[handed++], copy, common, write);
+                if (reflectionNormals) Transition(handOver[handed++], reflectionNormals, common, read);
                 if (handed) list->ResourceBarrier(handed, handOver);
-                traced = scene_.Trace(list, depth_.Get(), color_.Get(), matrix, width_, height_, settings, gameOcclusion, gameBounce);
+                traced = scene_.Trace(list, depth_.Get(), color_.Get(), matrix, width_, height_, settings,
+                    gameOcclusion, gameBounce, gameReflection, gameShadows, reflectionNormals);
                 handed = 0;
-                for (ID3D12Resource* copy : {gameOcclusion, gameBounce})
+                for (ID3D12Resource* copy : {gameOcclusion, gameBounce, gameReflection, gameShadows})
                     if (copy) Transition(handOver[handed++], copy, write, common);
+                if (reflectionNormals) Transition(handOver[handed++], reflectionNormals, read, common);
                 if (handed) list->ResourceBarrier(handed, handOver);
             } catch (const std::runtime_error&) {
             }

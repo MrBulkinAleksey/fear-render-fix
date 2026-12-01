@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "fsr_link.hpp"
+#include "rt_link.hpp"
 
 namespace dxvk_bridge {
 
@@ -224,10 +225,11 @@ public:
         ReleaseImports();
         bool ok = true;
         for (unsigned i = 0; i < fsr_link::TextureCount && ok; ++i) {
-            const bool output = i == fsr_link::Output, occlusion = i == fsr_link::Occlusion || i == fsr_link::Bounce;
+            const bool output = i == fsr_link::Output, lighting = i >= fsr_link::Occlusion, shadows = i == fsr_link::LampShadows;
             ok = ImportImage(images_[i], reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.textureHandles[i])),
-                output ? outputWidth : occlusion ? (width + 1) / 2 : width, output ? outputHeight : occlusion ? (height + 1) / 2 : height,
-                occlusion ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM);
+                shadows ? rt_link::ShadowWidth : output ? outputWidth : lighting ? (width + 1) / 2 : width,
+                shadows ? rt_link::ShadowHeight : output ? outputHeight : lighting ? (height + 1) / 2 : height,
+                lighting ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM);
         }
         ok = ok && ImportFence(inputSemaphore_, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.inputFenceHandle))) &&
             ImportFence(outputSemaphore_, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.outputFenceHandle)));
@@ -258,29 +260,34 @@ public:
     // copy of the helper's output into target behind the output fence at the same value. Flush first; no D3D9 call may come
     // in between.
     // objectMotion may be null: the helper then uses the camera's motion everywhere.
-    // occlusion, if given (A16B16G16R16F at half the render size), gets the helper's ray-traced occlusion of this frame
-    // with the output.
-    // bounce likewise gets its bounced light.
+    // The optional lighting targets get the helper's FP16 outputs with the FSR image.
     template <typename Surface, typename Texture>
     bool SubmitFrame(Surface* scene, Texture* packedDepth, Texture* objectMotion, Surface* target, uint64_t value,
-        Texture* occlusion = nullptr, Texture* bounce = nullptr)
+        const std::array<Texture*, fsr_link::LightingTextures>& lighting = {}, Texture* reflectionNormals = nullptr)
     {
-        GameImage color, depth, moving, destination, occluded, bounced;
+        GameImage color, depth, moving, destination, normals;
+        std::array<GameImage, fsr_link::LightingTextures> lightingImages{};
         if (!GetGameImage(scene, color) || !GetGameImage(packedDepth, depth) || !GetGameImage(target, destination) ||
-            (objectMotion && !GetGameImage(objectMotion, moving)) || (occlusion && !GetGameImage(occlusion, occluded)) ||
-            (bounce && !GetGameImage(bounce, bounced))) {
+            (objectMotion && !GetGameImage(objectMotion, moving)) ||
+            (reflectionNormals && !GetGameImage(reflectionNormals, normals))) {
             return Fail("game-image-lookup");
         }
-        const auto halfSize = [&](const GameImage& image) {
-            return image.info.format == VK_FORMAT_R16G16B16A16_SFLOAT && image.info.extent.width == (width_ + 1) / 2 &&
-                image.info.extent.height == (height_ + 1) / 2;
-        };
-        if ((occlusion && !halfSize(occluded)) || (bounce && !halfSize(bounced))) {
-            result = static_cast<int>(occlusion && !halfSize(occluded) ? occluded.info.format : bounced.info.format);
-            return Fail("game-occlusion-format");
+        for (unsigned i = 0; i < lighting.size(); ++i) {
+            if (!lighting[i]) continue;
+            auto& image = lightingImages[i];
+            if (!GetGameImage(lighting[i], image)) return Fail("game-lighting-image");
+            const bool shadows = fsr_link::Occlusion + i == fsr_link::LampShadows;
+            const uint32_t width = shadows ? rt_link::ShadowWidth : (width_ + 1) / 2;
+            const uint32_t height = shadows ? rt_link::ShadowHeight : (height_ + 1) / 2;
+            if (image.info.format != VK_FORMAT_R16G16B16A16_SFLOAT || image.info.extent.width != width ||
+                image.info.extent.height != height) {
+                result = static_cast<int>(image.info.format);
+                return Fail("game-lighting-format");
+            }
         }
         if (!Matches(color, width_, height_) || !Matches(depth, width_, height_) ||
-            (objectMotion && !Matches(moving, width_, height_)) || !Matches(destination, outputWidth_, outputHeight_)) {
+            (objectMotion && !Matches(moving, width_, height_)) ||
+            (reflectionNormals && !Matches(normals, width_, height_)) || !Matches(destination, outputWidth_, outputHeight_)) {
             result = static_cast<int>(color.info.format) * 1000 + static_cast<int>(depth.info.format);
             return Fail("game-image-format");
         }
@@ -288,7 +295,7 @@ public:
         auto& slot = NextSlot();
         VkCommandBuffer inputs = slot.inputs;
         Begin(inputs);
-        VkImageMemoryBarrier before[6], after[6];
+        VkImageMemoryBarrier before[8], after[8];
         unsigned count = 0;
         const auto shareInput = [&](const GameImage& source, unsigned index) {
             before[count] = ImageBarrier(source.image, source.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -304,6 +311,7 @@ public:
         shareInput(color, fsr_link::Color);
         shareInput(depth, fsr_link::PackedDepth);
         if (objectMotion) shareInput(moving, fsr_link::ObjectMotion);
+        if (reflectionNormals) shareInput(normals, fsr_link::ReflectionNormals);
         vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
             0, nullptr, count, before);
         const VkImageCopy inputCopy = FullCopy(width_, height_);
@@ -315,6 +323,10 @@ public:
             vk_.vkCmdCopyImage(inputs, moving.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images_[fsr_link::ObjectMotion].image,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inputCopy);
         }
+        if (reflectionNormals) {
+            vk_.vkCmdCopyImage(inputs, normals.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                images_[fsr_link::ReflectionNormals].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inputCopy);
+        }
         vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
             0, nullptr, count, after);
         vk_.vkEndCommandBuffer(inputs);
@@ -322,15 +334,13 @@ public:
         VkCommandBuffer output = slot.output;
         Begin(output);
         const VkImage shared = images_[fsr_link::Output].image;
-        const VkImage sharedOcclusion = images_[fsr_link::Occlusion].image;
-        const VkImage sharedBounce = images_[fsr_link::Bounce].image;
-        VkImageMemoryBarrier take[6] = {
+        VkImageMemoryBarrier take[2 + 2 * fsr_link::LightingTextures] = {
             ImageBarrier(shared, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
                 VK_QUEUE_FAMILY_EXTERNAL, queueFamily_),
             ImageBarrier(destination.image, destination.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT),
         };
-        VkImageMemoryBarrier give[6] = {
+        VkImageMemoryBarrier give[2 + 2 * fsr_link::LightingTextures] = {
             ImageBarrier(shared, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, 0,
                 queueFamily_, VK_QUEUE_FAMILY_EXTERNAL),
             ImageBarrier(destination.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, destination.layout,
@@ -347,21 +357,19 @@ public:
             give[barriers++] = ImageBarrier(game.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, game.layout,
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         };
-        if (occlusion) addCopy(sharedOcclusion, occluded);
-        if (bounce) addCopy(sharedBounce, bounced);
+        for (unsigned i = 0; i < lighting.size(); ++i)
+            if (lighting[i]) addCopy(images_[fsr_link::Occlusion + i].image, lightingImages[i]);
         vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
             0, nullptr, barriers, take);
         const VkImageCopy outputCopy = FullCopy(outputWidth_, outputHeight_);
         vk_.vkCmdCopyImage(output, shared, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination.image,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &outputCopy);
-        const VkImageCopy halfCopy = FullCopy((width_ + 1) / 2, (height_ + 1) / 2);
-        if (occlusion) {
-            vk_.vkCmdCopyImage(output, sharedOcclusion, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, occluded.image,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &halfCopy);
-        }
-        if (bounce) {
-            vk_.vkCmdCopyImage(output, sharedBounce, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, bounced.image,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &halfCopy);
+        for (unsigned i = 0; i < lighting.size(); ++i) {
+            if (!lighting[i]) continue;
+            const auto& image = lightingImages[i];
+            const VkImageCopy copy = FullCopy(image.info.extent.width, image.info.extent.height);
+            vk_.vkCmdCopyImage(output, images_[fsr_link::Occlusion + i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         }
         vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
             0, nullptr, barriers, give);

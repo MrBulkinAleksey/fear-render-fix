@@ -5,14 +5,17 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
 #include "contact_shadow_bytecode.hpp"
+#include "lamp_shadow_bytecode.hpp"
 
 namespace contact_shadows {
 
 constexpr DWORD DepthSlot = 15;
+constexpr DWORD LampSlot = 14;
 constexpr UINT FirstConstant = 210;
 using Constants = std::array<std::array<float, 4>, 6>;
 
@@ -24,7 +27,7 @@ constexpr DWORD RegisterType(DWORD token)
 static_assert(std::size(Declarations) == 6 && RegisterType(Declarations[2]) == D3DSPR_MISCTYPE &&
     RegisterType(Declarations[5]) == D3DSPR_SAMPLER);
 
-inline std::vector<DWORD> Link(const std::vector<DWORD>& source)
+inline std::vector<DWORD> Link(const std::vector<DWORD>& source, bool lamp = false)
 {
     constexpr DWORD Version = 0xffff0300, End = 0xffff;
     if (source.empty() || source.front() != Version) return {};
@@ -53,9 +56,9 @@ inline std::vector<DWORD> Link(const std::vector<DWORD>& source)
         for (std::size_t p = declaration ? 2 : 1; p < (literal ? std::min<std::size_t>(length, 2) : length); ++p) {
             const DWORD operand = source[i + p];
             const DWORD type = RegisterType(operand), reg = operand & 0x7ff;
-            // The appended pass reserves r30/r31, s15, i15 and c200-c223. Relative indexing would alias them.
+            // The appended pass reserves r30/r31, s15, i15 and c200-c223, and uses s14 for a lamp atlas.
             if (!(operand & 0x80000000) || (operand & 0x2000) ||
-                (type == D3DSPR_TEMP && reg >= 30) || (type == D3DSPR_SAMPLER && reg == DepthSlot) ||
+                (type == D3DSPR_TEMP && reg >= 30) || (type == D3DSPR_SAMPLER && (reg == DepthSlot || (lamp && reg == LampSlot))) ||
                 (type == D3DSPR_CONSTINT && reg == 15) || (type == D3DSPR_CONST && reg >= 200) ||
                 type == D3DSPR_DEPTHOUT) return {};
             if (type == D3DSPR_MISCTYPE && reg == 0 && declaration) {
@@ -81,12 +84,17 @@ inline std::vector<DWORD> Link(const std::vector<DWORD>& source)
     }
     if (!atEnd || colorMask != 0xf0000) return {};
 
-    result.insert(result.end(), std::begin(Literals), std::end(Literals));
+    const std::span<const std::uint32_t> literals = lamp ? std::span<const std::uint32_t>(lamp_shadow_code::Literals) : Literals;
+    const std::span<const std::uint32_t> declarationsToAdd =
+        lamp ? std::span<const std::uint32_t>(lamp_shadow_code::Declarations) : Declarations;
+    const std::span<const std::uint32_t> code = lamp ? std::span<const std::uint32_t>(lamp_shadow_code::VisibilityCode) : VisibilityCode;
+    result.insert(result.end(), literals.begin(), literals.end());
     constexpr DWORD Cutoff[] = {0x05000051, 0xa00f00d0, 0x3b808081, 0, 0, 0}; // def c208, 1/255, 0, 0, 0
     result.insert(result.end(), std::begin(Cutoff), std::end(Cutoff));
     result.insert(result.end(), declarations.begin(), declarations.end());
-    // ContactVisibility declares vPos and then s15. An existing vPos declaration can be shared.
-    result.insert(result.end(), std::begin(Declarations) + (hasPosition ? 3 : 0), std::end(Declarations));
+    for (std::size_t i = 0; i < declarationsToAdd.size(); i += 3)
+        if (!hasPosition || RegisterType(declarationsToAdd[i + 2]) != D3DSPR_MISCTYPE)
+            result.insert(result.end(), declarationsToAdd.begin() + i, declarationsToAdd.begin() + i + 3);
     result.insert(result.end(), body.begin(), body.end());
     constexpr DWORD SkipDarkLight[] = {
         0x0300000b, 0x8001001e, 0x8000001f, 0x8055001f, // max r30.x, r31.x, r31.y
@@ -94,7 +102,7 @@ inline std::vector<DWORD> Link(const std::vector<DWORD>& source)
         0x02010029, 0x8000001e, 0xa00000d0,             // if_gt r30.x, c208.x
     };
     result.insert(result.end(), std::begin(SkipDarkLight), std::end(SkipDarkLight));
-    result.insert(result.end(), std::begin(VisibilityCode), std::end(VisibilityCode));
+    result.insert(result.end(), code.begin(), code.end());
     constexpr DWORD Output[] = {
         0x03000005, 0x8007001f, 0x80e4001f, 0x8000001e, // mul r31.xyz, r31, r30.x
         0x0000002b,                                     // endif
@@ -107,6 +115,7 @@ inline std::vector<DWORD> Link(const std::vector<DWORD>& source)
 
 class Shaders {
 public:
+    explicit Shaders(bool lamp = false) : lamp_(lamp) {}
     void Reset()
     {
         for (const auto& [hash, shader] : patches_)
@@ -135,12 +144,13 @@ public:
         std::vector<DWORD> original(size / sizeof(DWORD));
         result = IDirect3DPixelShader9_GetFunction(source, original.data(), &size);
         if (FAILED(result)) return nullptr;
-        const auto patched = Link(original);
+        const auto patched = Link(original, lamp_);
         result = patched.empty() ? D3DERR_INVALIDCALL : IDirect3DDevice9_CreatePixelShader(device, patched.data(), &entry->second);
         return SUCCEEDED(result) ? entry->second : nullptr;
     }
 
 private:
+    bool lamp_;
     std::unordered_map<std::uint64_t, IDirect3DPixelShader9*> patches_;
     IDirect3DDevice9* device_ = nullptr;
 };
@@ -153,20 +163,26 @@ public:
     Binding& operator=(const Binding&) = delete;
 
     bool Apply(IDirect3DDevice9* device, IDirect3DPixelShader9* source, IDirect3DPixelShader9* patch,
-        IDirect3DTexture9* depth, const Constants& constants)
+        IDirect3DTexture9* depth, const Constants& constants, IDirect3DTexture9* atlas = nullptr)
     {
-        for (std::size_t i = 0; i < SamplerStates.size(); ++i) {
-            if (FAILED(IDirect3DDevice9_GetSamplerState(device, DepthSlot, SamplerStates[i], &sampler_[i]))) return false;
+        const std::array<IDirect3DTexture9*, 2> textures{depth, atlas};
+        count_ = atlas ? 2 : 1;
+        for (unsigned slot = 0; slot < count_; ++slot) {
+            for (std::size_t i = 0; i < SamplerStates.size(); ++i)
+                if (FAILED(IDirect3DDevice9_GetSamplerState(device, Slots[slot], SamplerStates[i], &sampler_[slot][i]))) return false;
+            if (FAILED(IDirect3DDevice9_GetTexture(device, Slots[slot], &textures_[slot]))) return false;
         }
-        if (FAILED(IDirect3DDevice9_GetPixelShaderConstantF(device, FirstConstant, constants_[0].data(), constants_.size())) ||
-            FAILED(IDirect3DDevice9_GetTexture(device, DepthSlot, &texture_))) return false;
+        if (FAILED(IDirect3DDevice9_GetPixelShaderConstantF(device, FirstConstant, constants_[0].data(), constants_.size()))) return false;
 
         device_ = device;
         source_ = source;
         IDirect3DPixelShader9_AddRef(source);
-        HRESULT result = methods_.SetTexture(device, DepthSlot, reinterpret_cast<IDirect3DBaseTexture9*>(depth));
-        for (std::size_t i = 0; SUCCEEDED(result) && i < SamplerStates.size(); ++i)
-            result = IDirect3DDevice9_SetSamplerState(device, DepthSlot, SamplerStates[i], Values[i]);
+        HRESULT result = S_OK;
+        for (unsigned slot = 0; SUCCEEDED(result) && slot < count_; ++slot) {
+            result = methods_.SetTexture(device, Slots[slot], reinterpret_cast<IDirect3DBaseTexture9*>(textures[slot]));
+            for (std::size_t i = 0; SUCCEEDED(result) && i < SamplerStates.size(); ++i)
+                result = IDirect3DDevice9_SetSamplerState(device, Slots[slot], SamplerStates[i], Values[i]);
+        }
         if (SUCCEEDED(result))
             result = IDirect3DDevice9_SetPixelShaderConstantF(device, FirstConstant, constants[0].data(), constants.size());
         if (SUCCEEDED(result)) result = IDirect3DDevice9_SetPixelShader(device, patch);
@@ -176,14 +192,16 @@ public:
     }
 
 private:
+    static constexpr DWORD Slots[] = {DepthSlot, LampSlot};
     static constexpr std::array SamplerStates = {D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER,
         D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_SRGBTEXTURE};
     static constexpr DWORD Values[] = {D3DTEXF_POINT, D3DTEXF_POINT, D3DTEXF_NONE, D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, FALSE};
     const IDirect3DDevice9Vtbl& methods_;
     IDirect3DDevice9* device_ = nullptr;
     IDirect3DPixelShader9* source_ = nullptr;
-    IDirect3DBaseTexture9* texture_ = nullptr;
-    std::array<DWORD, SamplerStates.size()> sampler_{};
+    std::array<IDirect3DBaseTexture9*, 2> textures_{};
+    std::array<std::array<DWORD, SamplerStates.size()>, 2> sampler_{};
+    unsigned count_ = 0;
     Constants constants_{};
 
     void Restore()
@@ -191,14 +209,18 @@ private:
         if (device_) {
             IDirect3DDevice9_SetPixelShader(device_, source_);
             IDirect3DDevice9_SetPixelShaderConstantF(device_, FirstConstant, constants_[0].data(), constants_.size());
-            for (std::size_t i = 0; i < SamplerStates.size(); ++i)
-                IDirect3DDevice9_SetSamplerState(device_, DepthSlot, SamplerStates[i], sampler_[i]);
-            methods_.SetTexture(device_, DepthSlot, texture_);
+            for (unsigned slot = 0; slot < count_; ++slot) {
+                for (std::size_t i = 0; i < SamplerStates.size(); ++i)
+                    IDirect3DDevice9_SetSamplerState(device_, Slots[slot], SamplerStates[i], sampler_[slot][i]);
+                methods_.SetTexture(device_, Slots[slot], textures_[slot]);
+            }
             IDirect3DPixelShader9_Release(source_);
             device_ = nullptr;
         }
-        if (texture_) IDirect3DBaseTexture9_Release(texture_);
-        texture_ = nullptr;
+        for (auto*& texture : textures_) {
+            if (texture) IDirect3DBaseTexture9_Release(texture);
+            texture = nullptr;
+        }
     }
 };
 

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -85,6 +86,10 @@ public:
         std::uint32_t rays = 8;
         std::uint32_t view = 1;   // 3: the alignment check instead of occlusion, 4: the bounce shown
         bool bounce = false;
+        bool occlusion = true;
+        bool reflection = false;
+        bool reflectionNormalsSrgb = false;
+        bool lampLight = false;
         float bounceReach = 400.0f;
         std::uint32_t bounceRays = 4;
         float jitterX = 0, jitterY = 0; // the frame's shift in render pixels, x right and y down
@@ -92,13 +97,16 @@ public:
         float worldToClip[4][4]{};
         float previousWorldToClip[4][4]{};
         float previousEye[3]{};
+        std::uint32_t lightCount = 0;
+        rt_link::Light lights[rt_link::MaxLights]{};
     };
 
     // gameOcclusion and gameBounce, if given, also get the results with their view depth (fsr_link::Occlusion and
     // Bounce), in the unordered-access state
     bool Trace(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, ID3D12Resource* color, const float clipToWorld[4][4],
         std::uint32_t width, std::uint32_t height, const TraceSettings& settings, ID3D12Resource* gameOcclusion = nullptr,
-        ID3D12Resource* gameBounce = nullptr)
+        ID3D12Resource* gameBounce = nullptr, ID3D12Resource* gameReflection = nullptr, ID3D12Resource* gameShadows = nullptr,
+        ID3D12Resource* reflectionNormals = nullptr)
     {
         if (!built_ || !depth || !color || !width || !height) return false;
         const std::uint32_t traceWidth = (width + 1) / 2, traceHeight = (height + 1) / 2;
@@ -112,6 +120,7 @@ public:
             bounceRaw_ = Texture(traceWidth, traceHeight, half4);
             bounce_[0] = Texture(traceWidth, traceHeight, half4);
             bounce_[1] = Texture(traceWidth, traceHeight, half4);
+            reflectionRaw_ = Texture(traceWidth, traceHeight, half4);
             WriteView(occlusion_.Get(), DXGI_FORMAT_R16_FLOAT, OcclusionWrite);
             WriteView(raw_.Get(), DXGI_FORMAT_R16_FLOAT, RawWrite);
             WriteView(history_[0].Get(), half4, HistoryA);
@@ -119,6 +128,7 @@ public:
             WriteView(bounceRaw_.Get(), half4, BounceRaw);
             WriteView(bounce_[0].Get(), half4, BounceA);
             WriteView(bounce_[1].Get(), half4, BounceB);
+            WriteView(reflectionRaw_.Get(), half4, ReflectionRaw);
             traceWidth_ = traceWidth;
             traceHeight_ = traceHeight;
             fresh = true;
@@ -130,6 +140,18 @@ public:
         if (gameBounce != gameBounceView_) {
             WriteView(gameBounce, DXGI_FORMAT_R16G16B16A16_FLOAT, GameBounce);
             gameBounceView_ = gameBounce;
+        }
+        if (gameReflection && gameReflection != gameReflectionView_) {
+            WriteView(gameReflection, DXGI_FORMAT_R16G16B16A16_FLOAT, GameReflection);
+            gameReflectionView_ = gameReflection;
+        }
+        if (gameShadows && gameShadows != gameShadowsView_) {
+            WriteView(gameShadows, DXGI_FORMAT_R16G16B16A16_FLOAT, GameShadows);
+            gameShadowsView_ = gameShadows;
+        }
+        if (reflectionNormals && reflectionNormals != reflectionNormalsView_) {
+            ReadView(reflectionNormals, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionNormalRead);
+            reflectionNormalsView_ = reflectionNormals;
         }
         if (depth != depthView_) {
             ReadView(depth, DXGI_FORMAT_R32_FLOAT, DepthRead);
@@ -155,19 +177,35 @@ public:
         constants.view = settings.view;
         constants.reach = settings.reach;
         constants.bias = settings.bias;
-        constants.rays = settings.rays;
+        constants.rays = settings.occlusion ? settings.rays : 0;
         // A view 3 frame writes no history: the next occlusion frame starts over
         constants.historyValid = settings.historyValid && !fresh && !bounceFresh && historyFrames_ > 0 && settings.view != 3;
         constants.jitter[0] = settings.jitterX;
         constants.jitter[1] = settings.jitterY;
         constants.parity = parity_;
-        constants.writeGame = (gameOcclusion ? 1u : 0u) | (gameBounce && settings.bounce ? 2u : 0u);
+        constants.writeGame = (gameOcclusion ? 1u : 0u) | (gameBounce && settings.bounce ? 2u : 0u) |
+            (gameReflection && settings.reflection ? 4u : 0u);
         std::memcpy(constants.previousEye, settings.previousEye, sizeof(constants.previousEye));
         constants.wantBounce = settings.bounce ? 1u : 0u;
         constants.bounceReach = settings.bounceReach;
         constants.bounceRays = settings.bounceRays;
+        constants.lightCount = settings.lightCount;
+        constants.shadowFaceSize = rt_link::ShadowFaceSize;
+        constants.wantReflection = settings.reflection;
+        constants.wantOcclusion = settings.occlusion;
+        constants.wantLampLight = settings.lampLight;
+        constants.reflectionNormalMode = reflectionNormals ? (settings.reflectionNormalsSrgb ? 2 : 1) : 0;
+        std::memcpy(constants.lights, settings.lights, sizeof(constants.lights));
         Bind(list, constants);
+        if (gameShadows) {
+            list->SetPipelineState(shadowMaps_.Get());
+            list->Dispatch((rt_link::ShadowWidth + 7) / 8, (rt_link::ShadowHeight + 7) / 8, 1);
+        }
         const UINT groupsX = (traceWidth + 7) / 8, groupsY = (traceHeight + 7) / 8;
+        if (!settings.view && !settings.occlusion && !settings.bounce && !settings.reflection) {
+            historyFrames_ = 0;
+            return true;
+        }
         list->SetPipelineState(trace_.Get());
         list->Dispatch(groupsX, groupsY, 1);
         if (settings.view == 3) {
@@ -175,6 +213,10 @@ public:
             return true;
         }
         Barrier(list);
+        if (!settings.occlusion && !settings.bounce) {
+            historyFrames_ = 0;
+            return true;
+        }
         list->SetPipelineState(temporal_.Get());
         list->Dispatch(groupsX, groupsY, 1);
         Barrier(list);
@@ -233,6 +275,8 @@ public:
             retired_.clear();
             alphaInfos_ = alphaUvs_ = alphaWords_ = 0;
             alphaStaging_.clear();
+            normalWritten_ = 0;
+            normalStaging_.clear();
             blasBytes_ = 0;
             triangles_ = 0;
             built_ = false;
@@ -301,6 +345,7 @@ public:
         }
         built += rebuilt;
         UploadAlpha();
+        UploadNormals();
         if (built) {
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -325,6 +370,7 @@ public:
             std::memcpy(desc.Transform, records[i].objectToWorld, sizeof(desc.Transform));
             // The alpha table's entry (one up), 0 for a solid geometry
             desc.InstanceID = found->second.alphaIndex;
+            desc.InstanceContributionToHitGroupIndex = found->second.normalBase;
             desc.InstanceMask = 0xff;
             desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
             desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
@@ -379,7 +425,7 @@ public:
 private:
     static constexpr unsigned Slots = 3;
 
-    // rt_trace.hlsl's cbuffer, register for register; in an upload ring, one 512-byte entry a Bind
+    // rt_trace.hlsl's cbuffer, register for register, in a 256-byte-aligned upload ring
     struct TraceConstants {
         float clipToWorld[4][4];
         float worldToClip[4][4];
@@ -400,17 +446,25 @@ private:
         std::uint32_t wantBounce;
         float bounceReach;
         std::uint32_t bounceRays;
-        float padding[2];
+        std::uint32_t lightCount;
+        std::uint32_t shadowFaceSize;
+        std::uint32_t wantReflection;
+        std::uint32_t wantOcclusion;
+        std::uint32_t wantLampLight;
+        std::uint32_t reflectionNormalMode;
+        rt_link::Light lights[rt_link::MaxLights];
     };
-    static_assert(sizeof(TraceConstants) == 18 * 16 && sizeof(TraceConstants) <= 512);
+    static_assert(offsetof(TraceConstants, lights) == 19 * 16);
+    static_assert(rt_link::MaxLights == 12 && rt_link::ShadowLights == 4); // rt_trace.hlsl's cbuffer and atlas channels
+    static constexpr unsigned ConstantStride = (sizeof(TraceConstants) + 255) & ~255u;
     static constexpr unsigned ConstantEntries = 64;
 
     // The table rt_trace.hlsl reads: t1 depth, t2 scene, then u0 occlusion, u1 output, u2 raw, u3 and u4 the
     // histories, u5 the game's occlusion, u6 raw bounce, u7 and u8 its histories, u9 the game's bounce
-    // t3-t5 the alpha table, texture coordinates and masks (raw buffers)
-    enum Descriptor : unsigned { DepthRead, ColorRead, AlphaInfoRead, AlphaUvRead, AlphaTexelsRead, OcclusionWrite, OutputWrite,
-        RawWrite, HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce, DescriptorCount };
-    static constexpr unsigned ReadDescriptors = 5;
+    enum Descriptor : unsigned { DepthRead, ColorRead, AlphaInfoRead, AlphaUvRead, AlphaTexelsRead, NormalRead, ReflectionNormalRead,
+        OcclusionWrite, OutputWrite, RawWrite, HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce,
+        ReflectionRaw, GameReflection, GameShadows, DescriptorCount };
+    static constexpr unsigned ReadDescriptors = ReflectionNormalRead + 1;
 
     void CreateTracing()
     {
@@ -450,6 +504,8 @@ private:
         Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(spatial_.GetAddressOf())), "Create the spatial pipeline");
         pipeline.CS = {RtShowShader, sizeof(RtShowShader)};
         Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(show_.GetAddressOf())), "Create the show pipeline");
+        pipeline.CS = {RtShadowMapsShader, sizeof(RtShadowMapsShader)};
+        Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(shadowMaps_.GetAddressOf())), "Create the lamp shadow pipeline");
 
         D3D12_DESCRIPTOR_HEAP_DESC heap{};
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -460,10 +516,12 @@ private:
         // Null views until the real ones are known: the table is bound whole
         ReadView(nullptr, DXGI_FORMAT_R32_FLOAT, DepthRead);
         ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ColorRead);
+        ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionNormalRead);
         WriteView(nullptr, DXGI_FORMAT_R16_FLOAT, OcclusionWrite);
         WriteView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, OutputWrite);
         WriteView(nullptr, DXGI_FORMAT_R16_FLOAT, RawWrite);
-        for (auto index : {HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce})
+        for (auto index : {HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce,
+                ReflectionRaw, GameReflection, GameShadows})
             WriteView(nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, index);
 
         // The alpha buffers and their raw views
@@ -473,9 +531,11 @@ private:
         RawView(alphaInfo_.Get(), AlphaInfoBytes, AlphaInfoRead);
         RawView(alphaUv_.Get(), AlphaUvBytes, AlphaUvRead);
         RawView(alphaTexels_.Get(), AlphaTexelBytes, AlphaTexelsRead);
+        surfaceNormals_ = Buffer(D3D12_HEAP_TYPE_DEFAULT, NormalBytes, D3D12_RESOURCE_STATE_COMMON, false);
+        RawView(surfaceNormals_.Get(), NormalBytes, NormalRead);
 
         // The constants' ring, mapped for good
-        constants_ = Buffer(D3D12_HEAP_TYPE_UPLOAD, ConstantEntries * 512, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+        constants_ = Buffer(D3D12_HEAP_TYPE_UPLOAD, ConstantEntries * ConstantStride, D3D12_RESOURCE_STATE_GENERIC_READ, false);
         const D3D12_RANGE none{0, 0};
         Check(constants_->Map(0, &none, reinterpret_cast<void**>(&constantsMap_)), "Map the ray tracing constants");
 
@@ -534,11 +594,11 @@ private:
     void Bind(ID3D12GraphicsCommandList* list, const TraceConstants& constants)
     {
         const unsigned entry = constantEntry_++ % ConstantEntries;
-        std::memcpy(constantsMap_ + entry * 512, &constants, sizeof(constants));
+        std::memcpy(constantsMap_ + entry * ConstantStride, &constants, sizeof(constants));
         ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRootSignature(root_.Get());
-        list->SetComputeRootConstantBufferView(0, constants_->GetGPUVirtualAddress() + entry * 512);
+        list->SetComputeRootConstantBufferView(0, constants_->GetGPUVirtualAddress() + entry * ConstantStride);
         list->SetComputeRootShaderResourceView(1, tlas_->GetGPUVirtualAddress());
         list->SetComputeRootDescriptorTable(2, heap_->GetGPUDescriptorHandleForHeapStart());
     }
@@ -563,10 +623,10 @@ private:
     }
 
     ComPtr<ID3D12RootSignature> root_;
-    ComPtr<ID3D12PipelineState> trace_, temporal_, spatial_, show_;
+    ComPtr<ID3D12PipelineState> trace_, temporal_, spatial_, show_, shadowMaps_;
     ComPtr<ID3D12DescriptorHeap> heap_;
     UINT descriptorSize_ = 0;
-    ComPtr<ID3D12Resource> occlusion_, raw_, history_[2], bounceRaw_, bounce_[2];
+    ComPtr<ID3D12Resource> occlusion_, raw_, history_[2], bounceRaw_, bounce_[2], reflectionRaw_;
     ComPtr<ID3D12Resource> constants_;
     std::uint8_t* constantsMap_ = nullptr;
     unsigned constantEntry_ = 0;
@@ -577,13 +637,77 @@ private:
     ID3D12Resource* outputView_ = nullptr;
     ID3D12Resource* gameView_ = nullptr;
     ID3D12Resource* gameBounceView_ = nullptr;
+    ID3D12Resource* gameReflectionView_ = nullptr;
+    ID3D12Resource* gameShadowsView_ = nullptr;
+    ID3D12Resource* reflectionNormalsView_ = nullptr;
     ID3D12Resource* colorView_ = nullptr;
 
     struct Bottom {
         ComPtr<ID3D12Resource> result;
         bool dynamic = false;   // a character's pose, rebuilt each payload
         std::uint32_t alphaIndex = 0; // its alpha table entry plus one, 0 solid
+        std::uint32_t normalBase = 0; // first packed triangle normal plus one
     };
+
+    static constexpr std::size_t NormalBytes = 8u << 20;
+    ComPtr<ID3D12Resource> surfaceNormals_;
+    std::vector<std::uint32_t> normalStaging_;
+    std::size_t normalWritten_ = 0;
+    D3D12_RESOURCE_STATES normalState_ = D3D12_RESOURCE_STATE_COMMON;
+
+    std::uint32_t AddNormals(const rt_link::GeometryRecord& record, const std::uint8_t* data)
+    {
+        const auto start = normalWritten_ + normalStaging_.size();
+        if (start + record.triangleCount > NormalBytes / sizeof(std::uint32_t)) return 0;
+        const auto* indices = data + std::size_t(record.vertexCount) * 12;
+        for (std::uint32_t triangle = 0; triangle < record.triangleCount; ++triangle) {
+            std::uint32_t index[3];
+            std::memcpy(index, indices + std::size_t(triangle) * 12, sizeof(index));
+            std::uint32_t packed = 0;
+            if (std::max({index[0], index[1], index[2]}) < record.vertexCount) {
+                float v[3][3];
+                for (unsigned i = 0; i < 3; ++i) std::memcpy(v[i], data + std::size_t(index[i]) * 12, sizeof(v[i]));
+                float a[3], b[3];
+                for (unsigned i = 0; i < 3; ++i) {
+                    a[i] = v[1][i] - v[0][i];
+                    b[i] = v[2][i] - v[0][i];
+                }
+                const float n[3]{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+                const float length = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                if (std::isfinite(length) && length > 0) {
+                    for (unsigned i = 0; i < 3; ++i)
+                        packed |= std::uint32_t(std::lround(127 * n[i] / length) + 128) << (8 * i);
+                }
+            }
+            normalStaging_.push_back(packed);
+        }
+        return static_cast<std::uint32_t>(start + 1);
+    }
+
+    void UploadNormals()
+    {
+        if (normalStaging_.empty()) return;
+        const auto bytes = normalStaging_.size() * sizeof(std::uint32_t);
+        auto upload = Buffer(D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+        void* mapped = nullptr;
+        const D3D12_RANGE none{0, 0};
+        Check(upload->Map(0, &none, &mapped), "Map triangle normals");
+        std::memcpy(mapped, normalStaging_.data(), bytes);
+        upload->Unmap(0, nullptr);
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {surfaceNormals_.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            normalState_, D3D12_RESOURCE_STATE_COPY_DEST};
+        list_->ResourceBarrier(1, &barrier);
+        list_->CopyBufferRegion(surfaceNormals_.Get(), normalWritten_ * sizeof(std::uint32_t), upload.Get(), 0, bytes);
+        normalState_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.StateAfter = normalState_;
+        list_->ResourceBarrier(1, &barrier);
+        normalWritten_ += normalStaging_.size();
+        normalStaging_.clear();
+        pending_.push_back({std::move(upload), 0});
+    }
 
     // The alpha tested geometries' texture coordinates and alpha texels. The uint4 table holds the first
     // texture coordinate, first texel word, texture width, and height packed with AlphaRef in the upper 16 bits.
@@ -722,6 +846,7 @@ private:
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
         device_->GetRaytracingAccelerationStructurePrebuildInfo(&build.Inputs, &prebuild);
         Bottom bottom;
+        if (!dynamic) bottom.normalBase = AddNormals(record, data);
         bottom.result = Buffer(D3D12_HEAP_TYPE_DEFAULT, prebuild.ResultDataMaxSizeInBytes,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true);
         auto scratch = Buffer(D3D12_HEAP_TYPE_DEFAULT, prebuild.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);

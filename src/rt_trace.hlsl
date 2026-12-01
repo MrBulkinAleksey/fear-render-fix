@@ -15,6 +15,14 @@
 // with the view depth (.a, 0 where there is no surface), which the game's indirect light upsamples.
 // Show: the occlusion (views 1, 2) or the bounce (view 4) over the left half (or all) of FSR's output.
 
+struct PointLight
+{
+    float3 position;
+    float inverseRadius;
+    float3 color;
+    uint flags;
+};
+
 cbuffer Constants : register(b0)
 {
     row_major float4x4 clipToWorld;
@@ -36,7 +44,13 @@ cbuffer Constants : register(b0)
     uint wantBounce;
     float bounceReach;  // game units, the bounce's rays
     uint bounceRays;
-    float2 padding;
+    uint lightCount;
+    uint shadowFaceSize;
+    uint wantReflection;
+    uint wantOcclusion;
+    uint wantLampLight;
+    uint reflectionNormalMode;
+    PointLight lights[12];
 };
 
 RaytracingAccelerationStructure scene : register(t0);
@@ -47,6 +61,8 @@ Texture2D<float4> sceneColor : register(t2);       // the scene before FSR, RGBA
 ByteAddressBuffer alphaInfo : register(t3);
 ByteAddressBuffer alphaUv : register(t4);
 ByteAddressBuffer alphaTexels : register(t5);
+ByteAddressBuffer surfaceNormals : register(t6);
+Texture2D<float4> reflectionNormals : register(t7);    // bytes from the D3D9 G-buffer, BGR
 RWTexture2D<float> occlusion : register(u0);       // the denoised occlusion
 RWTexture2D<unorm float4> outputBgra : register(u1);
 RWTexture2D<float> raw : register(u2);             // this frame's occlusion rays
@@ -57,6 +73,9 @@ RWTexture2D<float4> bounceRaw : register(u6);      // this frame's bounce rays
 RWTexture2D<float4> bounceA : register(u7);        // rgb bounce; the frames and distance are the occlusion history's
 RWTexture2D<float4> bounceB : register(u8);
 RWTexture2D<float4> gameBounce : register(u9);     // the bounce with its view depth, as the game's bounce history
+RWTexture2D<float4> reflectionRaw : register(u10);
+RWTexture2D<float4> gameReflection : register(u11);
+RWTexture2D<float4> gameLampShadows : register(u12);
 
 float3 WorldAt(int2 pixel, out bool valid)
 {
@@ -137,7 +156,7 @@ bool Solid(uint instance, uint primitive, float2 barycentrics)
 static const uint AlphaTestsPerRay = 24;
 
 // The nearest hit's distance, or -1
-float TraceNearest(RayDesc ray)
+float TraceNearest(RayDesc ray, bool readNormal, out float3 normal)
 {
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
@@ -148,7 +167,26 @@ float TraceNearest(RayDesc ray)
                 query.CandidateTriangleBarycentrics())))
             query.CommitNonOpaqueTriangleHit();
     }
-    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : -1;
+    normal = 0;
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return -1;
+    if (readNormal) {
+        const uint base = query.CommittedInstanceContributionToHitGroupIndex();
+        if (base > 0) {
+            const uint packed = surfaceNormals.Load((base - 1 + query.CommittedPrimitiveIndex()) * 4);
+            if (packed != 0) {
+                const float3 objectNormal = float3(packed & 255, (packed >> 8) & 255, (packed >> 16) & 255) - 128;
+                normal = normalize(mul(objectNormal, (float3x3)query.CommittedWorldToObject3x4()));
+                if (dot(normal, ray.Direction) > 0) normal = -normal;
+            }
+        }
+    }
+    return query.CommittedRayT();
+}
+
+float TraceNearest(RayDesc ray)
+{
+    float3 unused;
+    return TraceNearest(ray, false, unused);
 }
 
 // Any hit's distance (not the nearest), or -1
@@ -186,6 +224,83 @@ bool LightAt(float3 world, float3 eye, out float3 light)
     return true;
 }
 
+// Estimate the radiance of an unseen surface from the two point lamps with the strongest potential contribution.
+// The measured lamp colors are linear. The neutral reflectance is used where the scene color is unavailable.
+float3 LampRadiance(float3 world, float3 normal)
+{
+    if (dot(normal, normal) < 0.5) return 0;
+    uint2 best = 0;
+    float2 rank = 0;
+    float2 weight = 0;
+    [loop]
+    for (uint i = 0; i < lightCount; ++i) {
+        const PointLight light = lights[i];
+        if (light.flags & 1) continue; // projector masks are evaluated by their native draw
+        const float3 direction = light.position - world;
+        const float distance = length(direction);
+        const float normalized = distance * light.inverseRadius;
+        if (normalized >= 1 || distance <= 24) continue;
+        const float cosine = saturate(dot(normal, direction) / distance);
+        const float falloff = 1 - normalized * normalized * normalized * normalized;
+        const float meters = distance * 0.01;
+        const float attenuated = cosine * falloff * falloff / ((meters * meters + 2) * light.inverseRadius * 100);
+        const float score = attenuated * max(light.color.r, max(light.color.g, light.color.b));
+        if (score > rank.x) {
+            best.y = best.x;
+            rank.y = rank.x;
+            weight.y = weight.x;
+            best.x = i;
+            rank.x = score;
+            weight.x = attenuated;
+        } else if (score > rank.y) {
+            best.y = i;
+            rank.y = score;
+            weight.y = attenuated;
+        }
+    }
+    float3 result = 0;
+    [loop]
+    for (uint selected = 0; selected < 2; ++selected) {
+        if (rank[selected] <= 0.0001) break;
+        const PointLight light = lights[best[selected]];
+        RayDesc shadow;
+        shadow.Origin = world + normal * 1.5;
+        const float3 toLight = light.position - shadow.Origin;
+        const float distance = length(toLight);
+        shadow.Direction = toLight / distance;
+        shadow.TMin = 0;
+        shadow.TMax = max(0, distance - 20);
+        if (TraceAny(shadow) < 0) result += light.color * weight[selected];
+    }
+    return min(result * (0.18 / 3.14159265), 1);
+}
+
+float3 HitRadiance(RayDesc ray, float3 eye, float distance)
+{
+    float3 normal;
+    const float hit = TraceNearest(ray, wantLampLight != 0, normal);
+    if (hit < 0) return 0;
+    const float3 world = ray.Origin + ray.Direction * hit;
+    float3 light;
+    if (!LightAt(world, eye, light) && wantLampLight != 0)
+        light = LampRadiance(world, normal);
+    return light * (1 - smoothstep(distance * 0.8, distance, hit));
+}
+
+float3 ReflectionNormal(int2 pixel, float3 geometric)
+{
+    if (reflectionNormalMode == 0) return geometric;
+    const float4 encoded = reflectionNormals[pixel];
+    if (encoded.a <= 0.5) return 0;
+    float3 value = encoded.bgr;
+    if (reflectionNormalMode == 2) {
+        const float3 decoded = pow((value + 0.055) / 1.055, 2.4);
+        value = lerp(decoded, value / 12.92, step(value, 0.04045));
+    }
+    const float3 shading = normalize(value * 2 - 1);
+    return dot(shading, geometric) > 0.15 ? shading : geometric;
+}
+
 [numthreads(8, 8, 1)]
 void Trace(uint3 id : SV_DispatchThreadID)
 {
@@ -196,6 +311,10 @@ void Trace(uint3 id : SV_DispatchThreadID)
     if (!valid) {
         raw[id.xy] = view == 3 ? 1000 : 1;
         bounceRaw[id.xy] = 0;
+        if (wantReflection != 0) {
+            reflectionRaw[id.xy] = 0;
+            if (writeGame & 4) gameReflection[id.xy] = 0;
+        }
         return;
     }
     // The normal from the nearer neighbour on each axis, so edges take the surface the pixel is on
@@ -238,6 +357,22 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 bitangent = cross(normal, tangent);
     const float3 origin = surface + normal * (onScene ? bias : bias + 0.01 * distance);
 
+    if (wantReflection != 0) {
+        const float3 shading = ReflectionNormal(pixel, normal);
+        const float viewDepth = dot(worldToClip[3], float4(position, 1));
+        float3 reflection = 0;
+        RayDesc ray;
+        ray.Origin = origin;
+        ray.Direction = reflect(forward, shading);
+        ray.TMin = 2;
+        ray.TMax = 1200;
+        if (dot(shading, shading) > 0.5 && dot(ray.Direction, normal) > 0)
+            reflection = HitRadiance(ray, eye, ray.TMax);
+        const float4 value = float4(reflection, viewDepth);
+        reflectionRaw[id.xy] = value;
+        if (writeGame & 4) gameReflection[id.xy] = value;
+    }
+    if (wantOcclusion == 0 && wantBounce == 0) return;
     uint state = Hash(id.x * 1973 + id.y * 9277 + frame * 26699);
     float occluded = 0;
     for (uint i = 0; i < rays; ++i) {
@@ -259,14 +394,44 @@ void Trace(uint3 id : SV_DispatchThreadID)
             ray.Direction = Hemisphere(normal, tangent, bitangent, state);
             ray.TMin = 0;
             ray.TMax = bounceReach;
-            const float t = TraceNearest(ray);
-            if (t < 0) continue;
-            float3 light;
-            if (LightAt(ray.Origin + ray.Direction * t, eye, light)) bounce += light;
+            bounce += HitRadiance(ray, eye, ray.TMax);
         }
         bounce /= max(bounceRays, 1u);
     }
     bounceRaw[id.xy] = float4(bounce, 0);
+}
+
+float3 CubeDirection(uint face, float2 uv)
+{
+    if (face == 0) return float3(1, -uv.y, -uv.x);
+    if (face == 1) return float3(-1, -uv.y, uv.x);
+    if (face == 2) return float3(uv.x, 1, uv.y);
+    if (face == 3) return float3(uv.x, -1, -uv.y);
+    if (face == 4) return float3(uv.x, -uv.y, 1);
+    return float3(-uv.x, -uv.y, -1);
+}
+
+[numthreads(8, 8, 1)]
+void ShadowMaps(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= uint2(3, 2) * shadowFaceSize)) return;
+    const uint2 tile = id.xy / shadowFaceSize;
+    const float2 uv = (float2(id.xy % shadowFaceSize) + 0.5) * (2.0 / shadowFaceSize) - 1;
+    const float3 direction = normalize(CubeDirection(tile.x + 3 * tile.y, uv));
+    float4 radialDepth = 1;
+    [loop]
+    for (uint i = 0; i < min(lightCount, 4); ++i) {
+        const PointLight light = lights[i];
+        RayDesc ray;
+        ray.Origin = light.position;
+        ray.Direction = direction;
+        ray.TMin = 20;
+        ray.TMax = rcp(light.inverseRadius);
+        if (ray.TMax <= ray.TMin) continue;
+        const float t = TraceNearest(ray);
+        if (t >= 0) radialDepth[i] = saturate(t * light.inverseRadius);
+    }
+    gameLampShadows[id.xy] = radialDepth;
 }
 
 float4 ReadHistory(int2 texel)
@@ -411,11 +576,11 @@ void Show(uint3 id : SV_DispatchThreadID)
         clamp(base + int2(0, 1), int2(0, 0), last), clamp(base + int2(1, 1), int2(0, 0), last)};
     // A thin dark line at the split
     const float edge = view == 1 && id.x + 2 >= outputSize.x / 2 ? 0.0 : 1.0;
-    if (view == 4) {
+    if (view == 4 || view == 5) {
         // The bounce, brightened and back to the display's gamma
-        const float3 bounce = lerp(lerp(bounceRaw[taps[0]].rgb, bounceRaw[taps[1]].rgb, f.x),
-            lerp(bounceRaw[taps[2]].rgb, bounceRaw[taps[3]].rgb, f.x), f.y);
-        const float3 rgb = sqrt(saturate(bounce * 4));
+        const float3 rgb = view == 5 ? sqrt(saturate(reflectionRaw[clamp(int2(round(texel)), int2(0, 0), last)].rgb)) :
+            sqrt(saturate(lerp(lerp(bounceRaw[taps[0]].rgb, bounceRaw[taps[1]].rgb, f.x),
+                lerp(bounceRaw[taps[2]].rgb, bounceRaw[taps[3]].rgb, f.x), f.y) * 4));
         outputBgra[id.xy] = float4(rgb.b, rgb.g, rgb.r, 1);
         return;
     }

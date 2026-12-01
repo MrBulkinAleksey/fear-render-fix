@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <span>
 
 namespace shader_bytecode {
@@ -32,6 +33,9 @@ struct Metadata {
     int objectToWorld = -1;
     int objectSpaceLight = -1;
     int inverseLightRadius = -1;
+    int lightColor = -1;
+    bool lightColorLinear = false;
+    bool projectedLight = false;
     int reflectionSceneSampler = -1;
     std::uint16_t materialSamplers = 0;
     std::uint16_t textureSamplers = 0; // every material texture, the mip bias's slots
@@ -84,6 +88,8 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
             if (!std::strcmp(name, "sDiffuseMapSampler")) result.diffuseSampler = slot;
             if (!std::strcmp(name, "sNormalMapSampler")) result.normalSampler = slot;
             if (!std::strcmp(name, "sSpecularMapSampler")) result.specularSampler = slot;
+            if (!std::strcmp(name, "sSpotProjector_LightMapSampler") ||
+                !std::strcmp(name, "sCubeProjector_LightMapSampler")) result.projectedLight = true;
             if (!std::strcmp(name, "sLastFrameMapSampler") || !std::strcmp(name, "sScreenLastFrameMapSampler"))
                 lastFrameSampler = slot;
             if (!std::strcmp(name, "sEnvironmentMapMaskSampler")) environmentMask = true;
@@ -117,6 +123,7 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
             if (!std::strcmp(name, "fScene_NearZ")) result.nearPlane = slot;
             if (!std::strcmp(name, "fScene_FarZ")) result.farPlane = slot;
             if (!std::strcmp(name, "fInvLightRadius")) result.inverseLightRadius = slot;
+            if (!std::strcmp(name, "vObjectLightColor")) result.lightColor = slot;
         } else if (registerSet == 2 && slot + registerCount <= 256) {
             if (registerCount == 4 && !std::strcmp(name, "mObjectToClip")) result.objectToClip = slot;
             if (registerCount == 3 && !std::strcmp(name, "mObjectToWorld")) result.objectToWorld = slot;
@@ -132,6 +139,35 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
             result.objectSpaceLight = slot;
     }
     if (environmentMask && result.depthSampler >= 0) result.reflectionSceneSampler = lastFrameSampler;
+}
+
+// Sikkmod's compiled light shaders convert vObjectLightColor in a D3DX preshader. The pixel shader reads
+// the resulting register directly. Match the RGB multiply at the end of that conversion in the FXLC block.
+inline int PreshaderLightColor(std::span<const std::uint32_t> comment)
+{
+    constexpr std::uint32_t Pres = 0x53455250, Ctab = 0x42415443, Fxlc = 0x434c5846;
+    if (comment.size() < 3 || comment[0] != Pres) return -1;
+    Metadata inputs;
+    int output = -1;
+    for (std::size_t offset = 2; offset < comment.size();) {
+        const auto token = comment[offset++];
+        const std::size_t length = (token >> 16) & 0x7fff;
+        if ((token & 0xffff) != 0xfffe || !length || length > comment.size() - offset) break;
+        const auto block = comment.subspan(offset, length);
+        offset += length;
+        if (block[0] == Ctab) ReadConstants(block, inputs);
+        if (block[0] != Fxlc) continue;
+
+        // mul cN.xyz, r1.x, r3.xyz, with no array addressing on those operands
+        constexpr std::uint32_t prefix[] = {0xa0500003, 2, 0, 7, 4, 0, 7, 12, 0, 4};
+        for (std::size_t i = 2; i + std::size(prefix) < block.size(); ++i) {
+            if (std::memcmp(block.data() + i, prefix, sizeof(prefix)) != 0) continue;
+            const auto component = block[i + std::size(prefix)];
+            if (output >= 0 || component % 4 || component / 4 >= 224) return -1;
+            output = static_cast<int>(component / 4);
+        }
+    }
+    return inputs.lightColor >= 0 ? output : -1;
 }
 
 // Tokens of the instruction or comment at shader[offset], its own token included, or 0 past the end. Shader model 1
@@ -157,6 +193,7 @@ inline Metadata Inspect(std::span<const std::uint32_t> shader)
     if ((type != 0xfffe && type != 0xffff) || major < 1 || major > 3) return {};
 
     Metadata result;
+    int preshaderColor = -1;
     std::uint64_t hash = 14695981039346656037ull;
     const auto hashWord = [&hash](std::uint32_t word) {
         for (unsigned shift = 0; shift < 32; shift += 8) {
@@ -172,12 +209,21 @@ inline Metadata Inspect(std::span<const std::uint32_t> shader)
             hashWord(token);
             result.hash = hash;
             if (hash == SikkmodShadowBlur && result.depthSampler < 0) result.depthSampler = 0;
+            if (result.inverseLightRadius >= 0 && result.lightColor < 0 && preshaderColor >= 0) {
+                result.lightColor = preshaderColor;
+                result.lightColorLinear = true;
+            }
             return result;
         }
         const auto length = TokenLength(shader, offset);
         if (!length) return {};
         if ((token & 0xffff) == 0xfffe) {
-            ReadConstants(shader.subspan(offset + 1, length - 1), result);
+            const auto comment = shader.subspan(offset + 1, length - 1);
+            ReadConstants(comment, result);
+            if (type == 0xffff) {
+                const int color = PreshaderLightColor(comment);
+                if (color >= 0) preshaderColor = color;
+            }
         } else {
             for (auto word : shader.subspan(offset, length)) hashWord(word);
         }

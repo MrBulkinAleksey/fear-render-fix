@@ -161,18 +161,29 @@ bool fsrKeyWasDown = false;
 bool anisotropyKeyWasDown = false;
 bool contactKeyWasDown = false;
 bool cloudsKeyWasDown = false;
-// The ray-traced views over FSR's output: 0 off, 1 occlusion left half, 2 whole frame, 3 the alignment check, 4 the
-// bounce; Ctrl+Shift+F5 steps
+// The ray-traced views over FSR's output: 0 off, 1 occlusion left half, 2 whole frame, 3 alignment, 4 bounce,
+// 5 reflections. Ctrl+Shift+F5 cycles them.
 std::uint32_t rtView = 0;
 bool rtViewKeyWasDown = false;
 bool rtEnabled = false; // [RayTracing] Enabled, as buffer_census::copyBuffers further down
 bool rtAmbientOcclusion = false; // [RayTracing] AmbientOcclusion: the traced occlusion takes the screen-space one's place
 bool rtBounce = false; // [RayTracing] Bounce: the traced bounce takes the screen-space one's place
+bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
+std::vector<rt_link::Light> rtFrameLights;
+std::array<rt_link::Light, rt_link::ShadowLights> rtShadowLights{};
+unsigned rtShadowLightCount = 0;
+fsr_live::Matrix rtReflectionPreviousCamera{};
+std::array<float, 2> rtReflectionPreviousJitter{};
 IDirect3DTexture9* RtOcclusionForFrame(IDirect3DDevice9* device);
 IDirect3DTexture9* RtBounceForFrame(IDirect3DDevice9* device);
+IDirect3DTexture9* RtReflectionForFrame(IDirect3DDevice9* device);
+IDirect3DTexture9* RtShadowsForFrame(IDirect3DDevice9* device);
 IDirect3DTexture9* RtOcclusionToApply(UINT width, UINT height);
 IDirect3DTexture9* RtBounceToApply(UINT width, UINT height);
-void RtCopied(bool occlusion, bool bounce);
+IDirect3DTexture9* RtReflectionToApply(UINT width, UINT height);
+IDirect3DTexture9* RtShadowsToApply();
+void RtCopied(bool occlusion, bool bounce, bool reflection, bool shadows);
+void ReleaseRtOutputs();
 bool requestSeen = false;
 ReplayCapture replayCapture;
 std::array<MaterialSample, 32> materialSamples;
@@ -189,7 +200,7 @@ unsigned contactShadowDraws = 0;
 std::uint64_t contactTarget = live_server::AllContactLights;
 std::array<std::array<float, 3>, 256> contactSources{};
 unsigned contactSourceCount = 0;
-contact_shadows::Shaders contactShaders;
+contact_shadows::Shaders contactShaders, lampShadowShaders{true};
 volumetric_clouds::Resources cloudResources;
 bool cloudsEnabled = false;
 float cloudCoverage = 0.4f;
@@ -551,6 +562,8 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
     ReleaseLiveDepth();
     ReleaseEffectsDepth();
     contactShaders.Reset();
+    lampShadowShaders.Reset();
+    ReleaseRtOutputs();
     cloudResources.Reset();
     vertexJitterShaders.Reset();
     noiseShaders.Reset();
@@ -829,16 +842,17 @@ void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source,
     bind(7, gbufferTargets.textures[1], D3DTEXF_POINT, gbufferTargets.specularSrgb);
     bind(8, gbufferTargets.textures[2], D3DTEXF_POINT, gbufferTargets.specularSrgb);
     const float gbuffer[4] = {1, 0, 0, 0};
-    const float settings[4] = {screenReflectionStrength, 850, 0, 0};
+    auto* traced = RtReflectionToApply((desc.Width + 1) / 2, (desc.Height + 1) / 2);
+    const float settings[4] = {screenReflectionStrength, 850, traced ? 1.0f : 0.0f, 0};
     IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 13);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbuffer, 1);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 15, settings, 1);
-    result = DrawScenePass(device, cas.reflections[0], cas.reflectionSurface, (desc.Width + 1) / 2, (desc.Height + 1) / 2);
+    if (!traced) result = DrawScenePass(device, cas.reflections[0], cas.reflectionSurface, (desc.Width + 1) / 2, (desc.Height + 1) / 2);
     if (SUCCEEDED(result)) result = original.SetRenderTarget(device, 0, source);
     if (SUCCEEDED(result)) {
         IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
         IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-        result = original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(cas.reflectionTrace));
+        result = original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(traced ? traced : cas.reflectionTrace));
         if (SUCCEEDED(result)) result = DrawScenePass(device, cas.reflections[1], source, desc.Width, desc.Height);
     }
 
@@ -847,6 +861,13 @@ void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source,
     IDirect3DStateBlock9_Apply(cas.state);
     IDirect3DDevice9_SetViewport(device, &previous);
     cas.reflectionHealthy = SUCCEEDED(result);
+    if (traced && cas.reflectionHealthy) {
+        static bool reported = false;
+        if (!reported) {
+            Log("status stage=rt-reflections-active strength=%.2f size=%ux%u", screenReflectionStrength, desc.Width, desc.Height);
+            reported = true;
+        }
+    }
     if (!cas.reflectionReported) {
         if (SUCCEEDED(result)) Log("status stage=screen-reflections-active strength=%.2f size=%ux%u",
             screenReflectionStrength, desc.Width, desc.Height);
@@ -2577,7 +2598,8 @@ void LiveProbe(IDirect3DDevice9* device)
     }
     const bool wantsInputs = LiveActive() || indirectLightEnabled || occlusionEnabled || contactEnabled || screenReflectionsEnabled;
     const bool wantsCamera = wantsInputs && !live.cameraSeen;
-    const bool wantsFallback = (contactEnabled || screenReflectionsEnabled) && !live.packedDepth && !contactDepthFallback;
+    const bool wantsFallback = (contactEnabled || screenReflectionsEnabled || rtReflections || rtLampShadows) &&
+        !live.packedDepth && !contactDepthFallback;
     const bool wantsDepth = wantsInputs && !live.packedDepth;
     if (live.evaluated || (!wantsCamera && !wantsDepth) || !LiveBackBuffer(device)) return;
     IDirect3DPixelShader9* pixelShader = nullptr;
@@ -2787,7 +2809,8 @@ GBufferDraw::GBufferDraw(IDirect3DDevice9* device, bool motionApplied)
 bool GBufferDraw::Apply(IDirect3DDevice9* device)
 {
     auto& g = gbufferTargets;
-    if (g.failed || (!indirectLightEnabled && !occlusionEnabled && !screenReflectionsEnabled) ||
+    const bool wantsReflections = screenReflectionsEnabled || (rtReflections && LiveActive());
+    if (g.failed || (!indirectLightEnabled && !occlusionEnabled && !wantsReflections) ||
         live.evaluated || !LiveBackBuffer(device)) return false;
     IDirect3DPixelShader9* shader = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return false;
@@ -2827,7 +2850,7 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
         g.width = live.width;
         g.height = live.height;
     }
-    if (screenReflectionsEnabled && !g.surfaces[2] && !g.specularUnavailable) {
+    if (wantsReflections && !g.surfaces[2] && !g.specularUnavailable) {
         D3DCAPS9 caps{};
         HRESULT result = IDirect3DDevice9_GetDeviceCaps(device, &caps);
         if (SUCCEEDED(result) && caps.NumSimultaneousRTs < 4) result = D3DERR_NOTAVAILABLE;
@@ -2840,7 +2863,8 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
         }
     }
     // All draws sharing the specular target must agree on its sRGB encoding.
-    const bool reflections = screenReflectionsEnabled && g.surfaces[2] && (!g.specularWritten || g.specularSrgb == (srgb != 0));
+    const bool reflections = wantsReflections && g.surfaces[2] &&
+        (!g.specularWritten || g.specularSrgb == (srgb != 0));
     if (!reflections && !indirectLightEnabled && !occlusionEnabled) return false;
     // Let the native reflection run until the replacement resources and this frame's inputs are available.
     const bool replaceNative = reflections && cas.device == device && cas.reflectionHealthy &&
@@ -3018,7 +3042,7 @@ bool indirectAppliedThisFrame = false;
 void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source)
 {
     const bool indirectLighting = (indirectLightEnabled || occlusionEnabled) && live.packedDepth;
-    const bool reflections = screenReflectionsEnabled && gbufferTargets.specularWritten;
+    const bool reflections = (screenReflectionsEnabled || (rtReflections && LiveActive())) && gbufferTargets.specularWritten;
     if (!live.cameraSeen || (!indirectLighting && !reflections)) return;
     auto* depth = live.packedDepth ? SceneDepth() : contactDepthFallback;
     const float depthScale = live.packedDepth ? live.clipDepthScale : contactDepthFallbackScale;
@@ -3071,8 +3095,20 @@ void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source)
             indirectPreviousValid = true;
             indirectAppliedThisFrame = true;
         }
-        if (reflections && !(indirectLighting && skinScatterMask && gbufferTargets.skinnedDraws))
+        if (reflections && !(indirectLighting && skinScatterMask && gbufferTargets.skinnedDraws)) {
+            if (RtReflectionToApply(halfWidth, halfHeight)) {
+                // Reproject the current receiver into the frame that produced the DXR texture.
+                const auto previous = fsr_live::Multiply(rtReflectionPreviousCamera, fsr_live::Inverse(camera.viewProjection));
+                for (unsigned row = 0; row < 4; ++row)
+                    for (unsigned col = 0; col < 4; ++col)
+                        constants[4 + row][col] = static_cast<float>(previous[row][col]);
+                constants[8][0] = rtReflectionPreviousJitter[0];
+                constants[8][1] = rtReflectionPreviousJitter[1];
+                constants[8][2] = live.jitterPixels[0];
+                constants[8][3] = live.jitterPixels[1];
+            }
             ApplyScreenReflections(device, source, depth, constants);
+        }
     } catch (const std::runtime_error&) {
         return;
     }
@@ -3479,10 +3515,42 @@ bool SameLightPosition(const std::array<float, 3>& a, const std::array<float, 3>
     return std::abs(a[0] - b[0]) <= 1.0f && std::abs(a[1] - b[1]) <= 1.0f && std::abs(a[2] - b[2]) <= 1.0f;
 }
 
+bool SameRayTracedLight(const rt_link::Light& a, const std::array<float, 3>& position, float inverseRadius)
+{
+    return SameLightPosition({a.position[0], a.position[1], a.position[2]}, position) &&
+        std::abs(a.inverseRadius - inverseRadius) <= inverseRadius * 0.01f;
+}
+
+void GatherRayTracedLight(IDirect3DDevice9* device, const shader_bytecode::Metadata& shader,
+    const std::array<float, 3>& position, float inverseRadius)
+{
+    if (inverseRadius < 0.0001f) return;
+    float source[4]{};
+    rt_link::Light light{{position[0], position[1], position[2]}, inverseRadius, {},
+        shader.projectedLight ? rt_link::ProjectedLight : 0u};
+    if (ReadShaderConstant(device, shader.lightColor, source) &&
+        std::isfinite(source[0]) && std::isfinite(source[1]) && std::isfinite(source[2])) {
+        const float scale = std::max({1.0f, source[0], source[1], source[2]});
+        for (unsigned i = 0; i < 3; ++i) {
+            const float value = std::max(source[i], 0.0f) / scale;
+            light.color[i] = shader.lightColorLinear ? std::max(source[i], 0.0f) :
+                scale * (value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f));
+        }
+    }
+    for (auto& previous : rtFrameLights) {
+        if (!SameRayTracedLight(previous, position, inverseRadius)) continue;
+        previous.flags &= light.flags;
+        for (unsigned i = 0; i < 3; ++i) previous.color[i] = std::max(previous.color[i], light.color[i]);
+        return;
+    }
+    if (rtFrameLights.size() < 128) rtFrameLights.push_back(light);
+}
+
 ContactDraw::ContactDraw(IDirect3DDevice9* device)
 {
     auto* depth = live.packedDepth ? live.packedDepth : contactDepthFallback;
-    if (!contactEnabled || !depth || live.evaluated || live.sceneCopied) return;
+    const bool wantsLamps = rtEnabled && LiveActive() && (rtLampShadows || rtLampLight);
+    if ((!wantsLamps && (!contactEnabled || !depth || live.sceneCopied)) || live.evaluated) return;
     IDirect3DPixelShader9* pixel = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return;
     // LookupShader takes the returned reference. The device keeps this shader alive until the draw override.
@@ -3506,7 +3574,15 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
         !std::isfinite(inverseRadius[0]) || inverseRadius[0] <= 0.0f) return;
     LocalLightTransforms light;
     if (!ReadLocalLightTransforms(device, light)) return;
-    if (contactTarget != live_server::AllContactLights) {
+    if (wantsLamps) GatherRayTracedLight(device, metadata, light.world, inverseRadius[0]);
+    auto* atlas = RtShadowsToApply();
+    unsigned channel = 0;
+    if (atlas) {
+        for (; channel < rtShadowLightCount && !SameRayTracedLight(rtShadowLights[channel], light.world, inverseRadius[0]); ++channel) {}
+        if (channel == rtShadowLightCount) atlas = nullptr;
+    }
+    if (!depth || (!atlas && (!contactEnabled || live.sceneCopied))) return;
+    if (!atlas && contactTarget != live_server::AllContactLights) {
         const auto position = live_server::UnpackLightPosition(contactTarget);
         if (!SameLightPosition(light.world, {float(position[0]), float(position[1]), float(position[2])})) return;
     }
@@ -3533,6 +3609,23 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
     }
 
     HRESULT result = S_OK;
+    if (atlas) {
+        if (auto* patched = lampShadowShaders.Get(device, pixel, metadata.hash, result)) {
+            auto constants = contactConstants;
+            constants[0][2] *= 255.0f / 256.0f;
+            constants[5] = {inverseRadius[0], float(channel), float(rt_link::ShadowFaceSize), 1.0f};
+            if (binding_.Apply(device, pixel, patched, depth, constants, atlas)) {
+                static bool reported = false;
+                if (!reported) {
+                    Log("status stage=rt-lamp-shadow-active channel=%u shader=0x%016llX", channel,
+                        static_cast<unsigned long long>(metadata.hash));
+                    reported = true;
+                }
+            }
+            return;
+        }
+        if (!contactEnabled || live.sceneCopied || contactTarget != live_server::AllContactLights) return;
+    }
     auto* patched = contactShaders.Get(device, pixel, metadata.hash, result);
     if (!patched) {
         if (FAILED(result)) Log("status stage=contact-shadow-shader-skipped shader=0x%016llX hresult=0x%08X",
@@ -3993,9 +4086,13 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
         motion.height == live.height ? motion.texture : nullptr;
     IDirect3DTexture9* rtOcclusion = RtOcclusionForFrame(device);
     IDirect3DTexture9* rtBounced = RtBounceForFrame(device);
+    IDirect3DTexture9* rtReflection = RtReflectionForFrame(device);
+    IDirect3DTexture9* rtShadows = RtShadowsForFrame(device);
+    auto* reflectionNormals = (rtReflection || rtView == 5) && gbufferTargets.specularWritten ? gbufferTargets.textures[0] : nullptr;
     live.bridge->Flush();
-    const bool submitted = live.bridge->SubmitFrame(source, SceneDepth(), objectMotion, target, value, rtOcclusion, rtBounced);
-    RtCopied(submitted && rtOcclusion, submitted && rtBounced);
+    const bool submitted = live.bridge->SubmitFrame(source, SceneDepth(), objectMotion, target, value,
+        {rtOcclusion, rtBounced, rtReflection, rtShadows}, reflectionNormals);
+    RtCopied(submitted && rtOcclusion, submitted && rtBounced, submitted && rtReflection, submitted && rtShadows);
     if (scaled) IDirect3DSurface9_Release(target);
     if (!submitted) {
         static unsigned reported = 0;
@@ -4020,7 +4117,10 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
     shared.jitterY = live.jitterPixels[1];
     shared.objectMotion = objectMotion != nullptr;
     shared.rtView = (rtEnabled ? rtView : 0) | (rtOcclusion ? fsr_link::RtOcclusionForGame : 0) |
-        (rtBounced ? fsr_link::RtBounceForGame : 0);
+        (rtBounced ? fsr_link::RtBounceForGame : 0) | (rtReflection ? fsr_link::RtReflectionForGame : 0) |
+        (rtShadows ? fsr_link::RtLampShadowsForGame : 0) | (rtLampLight ? fsr_link::RtLampLight : 0) |
+        (reflectionNormals ? fsr_link::RtReflectionNormals : 0) |
+        (reflectionNormals && gbufferTargets.specularSrgb ? fsr_link::RtReflectionNormalsSrgb : 0);
     if (!live.helper.Post(fsr_link::Command::Evaluate)) {
         LiveFail("evaluate", live.helper.failure, static_cast<long>(live.helper.error));
         return;
@@ -4086,6 +4186,8 @@ void LiveEndFrame(bool togglePressed)
     gbufferTargets.cleared = gbufferTargets.written = false;
     gbufferTargets.specularWritten = false;
     gbufferTargets.skinnedDraws = 0;
+    if (!live.wroteOutput) RtCopied(false, false, false, false);
+    rtFrameLights.clear();
     live.evaluated = false;
     live.sceneCopied = false;
     live.sceneDepthFresh = false;
@@ -4345,7 +4447,7 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
         rtView = std::uint32_t(rtViewRequested);
         Log("status stage=rt-view view=%u source=live", rtView);
     } else if (rtViewKeyDown && !rtViewKeyWasDown && foreground == GetCurrentProcessId() && rtEnabled) {
-        rtView = (rtView + 1) % 5;
+        rtView = (rtView + 1) % 6;
         Log("status stage=rt-view view=%u", rtView);
     }
     rtViewKeyWasDown = rtViewKeyDown;
@@ -4362,6 +4464,16 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
         Log("status stage=rt-bounce enabled=%d source=live", rtBounce);
     }
     live_server::rtBounceStatus.store(rtEnabled ? int(rtBounce) : -1, std::memory_order_relaxed);
+    const auto setRayTracing = [&](auto& request, auto& status, bool& value, const char* name) {
+        if (const int on = request.exchange(-1, std::memory_order_relaxed); on >= 0 && rtEnabled && bool(on) != value) {
+            value = on != 0;
+            Log("status stage=%s enabled=%d source=live", name, value);
+        }
+        status.store(rtEnabled ? int(value) : -1, std::memory_order_relaxed);
+    };
+    setRayTracing(live_server::rtReflectionsRequest, live_server::rtReflectionsStatus, rtReflections, "rt-reflections");
+    setRayTracing(live_server::rtLampShadowsRequest, live_server::rtLampShadowsStatus, rtLampShadows, "rt-lamp-shadows");
+    setRayTracing(live_server::rtLampLightRequest, live_server::rtLampLightStatus, rtLampLight, "rt-lamp-light");
     const bool keyPressed = keyDown && !keyWasDown;
     const bool replayKeyPressed = replayKeyDown && !replayKeyWasDown;
     keyWasDown = keyDown;
@@ -4918,6 +5030,30 @@ void RtWritePayload()
     header.geometryCount = geometries;
     header.geometryBytes = std::uint32_t(rtLink.geometry.size());
     header.instanceCount = std::uint32_t(rtLink.instances.size());
+    header.lightCount = static_cast<std::uint32_t>(std::min<std::size_t>(rtFrameLights.size(), rt_link::MaxLights));
+    if (header.lightCount) try {
+        const auto inverse = fsr_live::Inverse(fsr_live::RecoverCamera(live.camera).viewProjection);
+        const double eye[3] = {inverse[0][2] / inverse[3][2], inverse[1][2] / inverse[3][2], inverse[2][2] / inverse[3][2]};
+        const auto priority = [&](const rt_link::Light& light) {
+            double distance = 0;
+            for (unsigned i = 0; i < 3; ++i) {
+                const double offset = (light.position[i] - eye[i]) * light.inverseRadius;
+                distance += offset * offset;
+            }
+            return std::max({0.01f, light.color[0], light.color[1], light.color[2]}) / (1 + distance);
+        };
+        const auto first = rtFrameLights.begin(), last = rtFrameLights.end();
+        const auto shadowEnd = first + (rtLampShadows ? std::min(header.lightCount, rt_link::ShadowLights) : 0);
+        if (shadowEnd != first)
+            std::partial_sort(first, shadowEnd, last, [&](const auto& a, const auto& b) { return priority(a) > priority(b); });
+        std::partial_sort(shadowEnd, first + header.lightCount, last, [&](const auto& a, const auto& b) {
+            if (a.flags != b.flags) return a.flags < b.flags;
+            return priority(a) > priority(b);
+        });
+        std::copy_n(rtFrameLights.begin(), header.lightCount, header.lights);
+    } catch (const std::runtime_error&) {
+        header.lightCount = 0;
+    }
     MemoryBarrier();
     header.serial = ++rtLink.serial;
     ++rtLink.payloads;
@@ -4937,7 +5073,7 @@ struct RtCopy {
     unsigned copies = 0;     // frames copied in a row; 0 while none is fit to read
     bool failed = false;
 };
-RtCopy rtOcclusion{"occlusion"}, rtBounceCopy{"bounce"};
+RtCopy rtOcclusion{"occlusion"}, rtBounceCopy{"bounce"}, rtReflectionCopy{"reflection"}, rtShadowCopy{"lamp-shadows"};
 
 void ReleaseRtCopy(RtCopy& copy)
 {
@@ -4946,19 +5082,27 @@ void ReleaseRtCopy(RtCopy& copy)
     copy.copies = 0;
 }
 
+void ReleaseRtOutputs()
+{
+    for (auto* copy : {&rtOcclusion, &rtBounceCopy, &rtReflectionCopy, &rtShadowCopy}) {
+        ReleaseRtCopy(*copy);
+        copy->failed = false;
+    }
+    rtShadowLightCount = 0;
+}
+
 // The texture this frame's copy goes into, or nullptr: not wanted, the helper without a scene yet, or no texture
-IDirect3DTexture9* RtCopyForFrame(RtCopy& copy, IDirect3DDevice9* device, bool wanted)
+IDirect3DTexture9* RtCopyForFrame(RtCopy& copy, IDirect3DDevice9* device, bool wanted, UINT width, UINT height)
 {
     bool ready = wanted && rtLink.view && !copy.failed;
     if (ready) {
         const auto& header = *reinterpret_cast<const rt_link::Header*>(rtLink.view);
-        ready = header.state == rt_link::State::Ready && header.instancesBuilt > 0;
+        ready = header.state == rt_link::State::Ready && header.instancesBuilt > 0 && !rtLink.instances.empty();
     }
     if (!ready) {
         copy.copies = 0;
         return nullptr;
     }
-    const UINT width = (live.width + 1) / 2, height = (live.height + 1) / 2;
     if (copy.device != device || copy.width != width || copy.height != height) ReleaseRtCopy(copy);
     if (!copy.texture) {
         const HRESULT created = IDirect3DDevice9_CreateTexture(device, width, height, 1, D3DUSAGE_RENDERTARGET,
@@ -4979,18 +5123,45 @@ IDirect3DTexture9* RtCopyForFrame(RtCopy& copy, IDirect3DDevice9* device, bool w
 
 IDirect3DTexture9* RtOcclusionForFrame(IDirect3DDevice9* device)
 {
-    return RtCopyForFrame(rtOcclusion, device, rtAmbientOcclusion);
+    return RtCopyForFrame(rtOcclusion, device, rtAmbientOcclusion && rtView != 3, (live.width + 1) / 2, (live.height + 1) / 2);
 }
 
 IDirect3DTexture9* RtBounceForFrame(IDirect3DDevice9* device)
 {
-    return RtCopyForFrame(rtBounceCopy, device, rtBounce);
+    return RtCopyForFrame(rtBounceCopy, device, rtBounce && rtView != 3, (live.width + 1) / 2, (live.height + 1) / 2);
 }
 
-void RtCopied(bool occlusion, bool bounce)
+IDirect3DTexture9* RtReflectionForFrame(IDirect3DDevice9* device)
+{
+    return RtCopyForFrame(rtReflectionCopy, device, rtReflections && rtView != 3 && gbufferTargets.specularWritten,
+        (live.width + 1) / 2, (live.height + 1) / 2);
+}
+
+IDirect3DTexture9* RtShadowsForFrame(IDirect3DDevice9* device)
+{
+    return RtCopyForFrame(rtShadowCopy, device, rtLampShadows && !rtFrameLights.empty(), rt_link::ShadowWidth, rt_link::ShadowHeight);
+}
+
+void RtCopied(bool occlusion, bool bounce, bool reflection, bool shadows)
 {
     rtOcclusion.copies = occlusion ? rtOcclusion.copies + 1 : 0;
     rtBounceCopy.copies = bounce ? rtBounceCopy.copies + 1 : 0;
+    rtReflectionCopy.copies = reflection ? rtReflectionCopy.copies + 1 : 0;
+    if (reflection) {
+        try {
+            rtReflectionPreviousCamera = fsr_live::RecoverCamera(live.camera).viewProjection;
+            rtReflectionPreviousJitter = {live.jitterPixels[0], live.jitterPixels[1]};
+        } catch (const std::runtime_error&) {
+            rtReflectionCopy.copies = 0;
+        }
+    }
+    rtShadowCopy.copies = shadows ? rtShadowCopy.copies + 1 : 0;
+    rtShadowLightCount = 0;
+    if (shadows) {
+        const auto& header = *reinterpret_cast<const rt_link::Header*>(rtLink.view);
+        rtShadowLightCount = std::min(header.lightCount, rt_link::ShadowLights);
+        std::copy_n(header.lights, rtShadowLightCount, rtShadowLights.begin());
+    }
 }
 
 // The last frame's copy for the indirect light at this half size, once one has landed
@@ -5009,6 +5180,16 @@ IDirect3DTexture9* RtOcclusionToApply(UINT width, UINT height)
 IDirect3DTexture9* RtBounceToApply(UINT width, UINT height)
 {
     return RtCopyToApply(rtBounceCopy, rtBounce, width, height);
+}
+
+IDirect3DTexture9* RtReflectionToApply(UINT width, UINT height)
+{
+    return RtCopyToApply(rtReflectionCopy, LiveActive() && rtReflections, width, height);
+}
+
+IDirect3DTexture9* RtShadowsToApply()
+{
+    return RtCopyToApply(rtShadowCopy, LiveActive() && rtLampShadows, rt_link::ShadowWidth, rt_link::ShadowHeight);
 }
 
 // A draw without indices, only for the sampled frame
@@ -5252,11 +5433,12 @@ void RtSceneEndFrame()
         static const char* states[] = {"starting", "unsupported", "ready", "failed"};
         Log("status stage=rt-link payloads=%u epoch=%u epochs=%u level_parts=%zu sent_geometries=%zu last_skinned=%u last_geometries=%u "
             "last_kb=%zu last_instances=%u deferred=%u helper=%s seen=%u bottom_levels=%u bottom_mb=%.1f helper_triangles=%llu "
-            "top_instances=%u helper_ms=%.3f alpha_sent=%u alpha_unreadable=%u message=\"%s\"", rtLink.payloads, rtLink.epoch, rtLink.epochs, rtLink.level.size(),
+            "top_instances=%u helper_ms=%.3f alpha_sent=%u alpha_unreadable=%u lamps=%u shadow_lamps=%u message=\"%s\"",
+            rtLink.payloads, rtLink.epoch, rtLink.epochs, rtLink.level.size(),
             rtLink.sent.size(), rtLink.lastSkinned, rtLink.lastGeometries, rtLink.lastBytes / 1024, rtLink.lastInstances, rtLink.deferred,
             unsigned(header.state) < 4 ? states[unsigned(header.state)] : "?", header.seenSerial, header.blasCount,
             double(header.blasBytes) / 1048576.0, (unsigned long long)header.triangles, header.instancesBuilt, header.buildMs, rtLink.alphaSent,
-            rtLink.alphaUnreadable, message);
+            rtLink.alphaUnreadable, header.lightCount, rtShadowLightCount, message);
     } else if (rtLink.failed) {
         Log("status stage=rt-link failed=1");
     }
@@ -5433,10 +5615,14 @@ DWORD WINAPI Initialize(void* self)
         buffer_census::copyBuffers = GetPrivateProfileIntW(L"RayTracing", L"Enabled", 0, path) != 0;
         rtEnabled = buffer_census::copyBuffers;
         rtAmbientOcclusion = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"AmbientOcclusion", 0, path) != 0;
-        rtView = std::min<UINT>(GetPrivateProfileIntW(L"RayTracing", L"DebugView", 0, path), 4);
+        rtView = std::min<UINT>(GetPrivateProfileIntW(L"RayTracing", L"DebugView", 0, path), 5);
         rtBounce = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Bounce", 0, path) != 0;
-        Log("status stage=rt-settings enabled=%d ambient_occlusion=%d bounce=%d debug_view=%u toggle=Ctrl+Shift+F5",
-            buffer_census::copyBuffers, rtAmbientOcclusion, rtBounce, rtView);
+        rtReflections = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Reflections", 0, path) != 0;
+        rtLampShadows = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampShadows", 0, path) != 0;
+        rtLampLight = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampLight", 0, path) != 0;
+        Log("status stage=rt-settings enabled=%d ambient_occlusion=%d bounce=%d reflections=%d lamp_shadows=%d lamp_light=%d "
+            "debug_view=%u toggle=Ctrl+Shift+F5",
+            rtEnabled, rtAmbientOcclusion, rtBounce, rtReflections, rtLampShadows, rtLampLight, rtView);
         GetPrivateProfileStringW(L"Lighting", L"IndirectLight", L"8", sharpness, 32, path);
         const float indirect = std::wcstof(sharpness, nullptr);
         indirectLightEnabled = std::isfinite(indirect) && indirect > 0.0f;

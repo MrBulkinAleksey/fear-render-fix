@@ -288,9 +288,9 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
     def live_set_rt_view(view: int) -> dict[str, Any]:
         """Show a ray-traced debug view over FSR's output: 0 off, 1 occlusion on the left half, 2 on the whole frame,
         3 the alignment check (green where the traced scene lies on the depth, red nearer, yellow further, blue no hit),
-        4 the traced bounce. Needs [RayTracing] Enabled and FSR on."""
-        if not 0 <= view <= 4:
-            raise ToolError("Use a view from 0 to 4")
+        4 the traced bounce, 5 reflections. Needs [RayTracing] Enabled and FSR on."""
+        if not 0 <= view <= 5:
+            raise ToolError("Use a view from 0 to 5")
         status = live_state(live_port)
         if "rt_view" not in status:
             raise ToolError("The running F.E.A.R. plugin needs an update to switch the ray-traced view")
@@ -319,6 +319,14 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
         if status["rt_ao"] < 0:
             raise ToolError("Ray tracing is off in the game: [RayTracing] Enabled = 1 and a restart")
         return live_state(live_port, f"rt-ao {'on' if enabled else 'off'}")
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
+    def live_set_rt_lighting(effect: Literal["reflections", "lamp_shadows", "lamp_light"], enabled: bool) -> dict[str, Any]:
+        """Toggle DXR reflections, shadows on native lamps, or off-screen point-lamp lighting of ray hits."""
+        status = live_state(live_port).get(f"rt_{effect}")
+        if status not in (0, 1):
+            raise ToolError("Enable ray tracing in a game package that supports this effect")
+        return live_state(live_port, f"rt-{effect.replace('_', '-')} {'on' if enabled else 'off'}")
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
     def live_set_indirect_rays(
