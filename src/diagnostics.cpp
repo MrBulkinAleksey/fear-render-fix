@@ -4338,9 +4338,12 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     ReleaseSRWLockExclusive(&captureLock);
 }
 
+void BufferCensusTick();
+
 HRESULT WINAPI ObservePresent(IDirect3DDevice9* device, const RECT* source, const RECT* destination,
     HWND window, const RGNDATA* dirtyRegion)
 {
+    BufferCensusTick();
     UnbindMotion(device);
     LiveBeforePresent(device);
     ScalePresent(device);
@@ -4373,6 +4376,178 @@ bool InstallHook(Method& slot, Method expected, Method hook)
     DWORD ignored;
     VirtualProtect(&slot, sizeof(slot), protection, &ignored);
     return previous == reinterpret_cast<void*>(expected);
+}
+
+// Buffer census: which pool and usage the game's vertex and index buffers are made with, and how often each kind is
+// locked and with which flags. Answers whether level geometry can be read on the CPU (managed or system memory, or
+// written once into a static default buffer that a copy at Unlock could keep) for a scene sent to a ray tracer.
+// Logged every 10 s when something changed, as "status stage=buffer-census".
+namespace buffer_census {
+
+// Kind of buffer: pool (default, managed, system memory, other) x dynamic usage
+constexpr unsigned Kinds = 8;
+unsigned KindOf(D3DPOOL pool, DWORD usage)
+{
+    const unsigned poolIndex = pool == D3DPOOL_DEFAULT ? 0u : pool == D3DPOOL_MANAGED ? 1u : pool == D3DPOOL_SYSTEMMEM ? 2u : 3u;
+    return poolIndex * 2 + ((usage & D3DUSAGE_DYNAMIC) ? 1u : 0u);
+}
+const char* KindName(unsigned kind)
+{
+    static const char* names[Kinds] = {"default", "default-dynamic", "managed", "managed-dynamic", "sysmem",
+        "sysmem-dynamic", "other", "other-dynamic"};
+    return names[kind];
+}
+
+struct Counters {
+    std::atomic<unsigned> created[Kinds]{};
+    std::atomic<unsigned long long> bytes[Kinds]{};
+    std::atomic<unsigned> largest[Kinds]{};
+    std::atomic<unsigned> writeOnly[Kinds]{};
+    std::atomic<unsigned> locks[Kinds]{};
+    std::atomic<unsigned> readOnlyLocks[Kinds]{};
+    std::atomic<unsigned> discardLocks[Kinds]{};
+    std::atomic<unsigned> noOverwriteLocks[Kinds]{};
+};
+Counters vertex;
+Counters index;
+std::atomic<unsigned> changes{0};
+std::atomic<unsigned> fvfBuffers{0};
+unsigned loggedChanges = 0;
+ULONGLONG lastLog = 0;
+
+IDirect3DVertexBuffer9Vtbl* vertexTable = nullptr;
+IDirect3DIndexBuffer9Vtbl* indexTable = nullptr;
+IDirect3DVertexBuffer9Vtbl originalVertex;
+IDirect3DIndexBuffer9Vtbl originalIndex;
+
+void Created(Counters& counters, D3DPOOL pool, DWORD usage, UINT length)
+{
+    const unsigned kind = KindOf(pool, usage);
+    counters.created[kind].fetch_add(1, std::memory_order_relaxed);
+    counters.bytes[kind].fetch_add(length, std::memory_order_relaxed);
+    unsigned largest = counters.largest[kind].load(std::memory_order_relaxed);
+    while (length > largest && !counters.largest[kind].compare_exchange_weak(largest, length, std::memory_order_relaxed)) {}
+    if (usage & D3DUSAGE_WRITEONLY) counters.writeOnly[kind].fetch_add(1, std::memory_order_relaxed);
+    changes.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Locked(Counters& counters, D3DPOOL pool, DWORD usage, DWORD flags)
+{
+    const unsigned kind = KindOf(pool, usage);
+    counters.locks[kind].fetch_add(1, std::memory_order_relaxed);
+    if (flags & D3DLOCK_READONLY) counters.readOnlyLocks[kind].fetch_add(1, std::memory_order_relaxed);
+    if (flags & D3DLOCK_DISCARD) counters.discardLocks[kind].fetch_add(1, std::memory_order_relaxed);
+    if (flags & D3DLOCK_NOOVERWRITE) counters.noOverwriteLocks[kind].fetch_add(1, std::memory_order_relaxed);
+    // Dynamic buffers are locked every frame: counting them as a change would log every 10 s forever
+    if (!(usage & D3DUSAGE_DYNAMIC)) changes.fetch_add(1, std::memory_order_relaxed);
+}
+
+HRESULT WINAPI LockVertex(IDirect3DVertexBuffer9* buffer, UINT offset, UINT size, void** data, DWORD flags)
+{
+    D3DVERTEXBUFFER_DESC desc;
+    if (SUCCEEDED(originalVertex.GetDesc(buffer, &desc))) Locked(vertex, desc.Pool, desc.Usage, flags);
+    return originalVertex.Lock(buffer, offset, size, data, flags);
+}
+
+HRESULT WINAPI LockIndex(IDirect3DIndexBuffer9* buffer, UINT offset, UINT size, void** data, DWORD flags)
+{
+    D3DINDEXBUFFER_DESC desc;
+    if (SUCCEEDED(originalIndex.GetDesc(buffer, &desc))) Locked(index, desc.Pool, desc.Usage, flags);
+    return originalIndex.Lock(buffer, offset, size, data, flags);
+}
+
+template <typename Method>
+bool Patch(Method& slot, Method hook)
+{
+    DWORD protection;
+    if (!VirtualProtect(&slot, sizeof(slot), PAGE_READWRITE, &protection)) return false;
+    slot = hook;
+    DWORD ignored;
+    VirtualProtect(&slot, sizeof(slot), protection, &ignored);
+    return true;
+}
+
+// DXVK shares one method table among all buffers of a class: hooked from the first buffer made.
+// Locks before the first creation seen here are not counted.
+void HookVertexTable(IDirect3DVertexBuffer9* buffer)
+{
+    if (vertexTable || !buffer) return;
+    AcquireSRWLockExclusive(&captureLock);
+    if (!vertexTable) {
+        vertexTable = buffer->lpVtbl;
+        originalVertex = *vertexTable;
+        const bool hooked = Patch(vertexTable->Lock, LockVertex);
+        Log("status stage=buffer-census-hook kind=vertex lock=%d", hooked);
+    }
+    ReleaseSRWLockExclusive(&captureLock);
+}
+
+void HookIndexTable(IDirect3DIndexBuffer9* buffer)
+{
+    if (indexTable || !buffer) return;
+    AcquireSRWLockExclusive(&captureLock);
+    if (!indexTable) {
+        indexTable = buffer->lpVtbl;
+        originalIndex = *indexTable;
+        const bool hooked = Patch(indexTable->Lock, LockIndex);
+        Log("status stage=buffer-census-hook kind=index lock=%d", hooked);
+    }
+    ReleaseSRWLockExclusive(&captureLock);
+}
+
+void LogCounters(const char* name, Counters& counters)
+{
+    for (unsigned kind = 0; kind < Kinds; ++kind) {
+        const unsigned created = counters.created[kind].load(std::memory_order_relaxed);
+        const unsigned locks = counters.locks[kind].load(std::memory_order_relaxed);
+        if (!created && !locks) continue;
+        Log("status stage=buffer-census buffer=%s kind=%s created=%u mb=%.1f largest_kb=%u write_only=%u locks=%u "
+            "read_only=%u discard=%u no_overwrite=%u",
+            name, KindName(kind), created, double(counters.bytes[kind].load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
+            counters.largest[kind].load(std::memory_order_relaxed) / 1024, counters.writeOnly[kind].load(std::memory_order_relaxed),
+            locks, counters.readOnlyLocks[kind].load(std::memory_order_relaxed),
+            counters.discardLocks[kind].load(std::memory_order_relaxed),
+            counters.noOverwriteLocks[kind].load(std::memory_order_relaxed));
+    }
+}
+
+} // namespace buffer_census
+
+HRESULT WINAPI ObserveCreateVertexBuffer(IDirect3DDevice9* device, UINT length, DWORD usage, DWORD fvf, D3DPOOL pool,
+    IDirect3DVertexBuffer9** buffer, HANDLE* shared)
+{
+    const HRESULT result = original.CreateVertexBuffer(device, length, usage, fvf, pool, buffer, shared);
+    if (SUCCEEDED(result) && buffer && *buffer) {
+        buffer_census::Created(buffer_census::vertex, pool, usage, length);
+        if (fvf) buffer_census::fvfBuffers.fetch_add(1, std::memory_order_relaxed);
+        buffer_census::HookVertexTable(*buffer);
+    }
+    return result;
+}
+
+HRESULT WINAPI ObserveCreateIndexBuffer(IDirect3DDevice9* device, UINT length, DWORD usage, D3DFORMAT format, D3DPOOL pool,
+    IDirect3DIndexBuffer9** buffer, HANDLE* shared)
+{
+    const HRESULT result = original.CreateIndexBuffer(device, length, usage, format, pool, buffer, shared);
+    if (SUCCEEDED(result) && buffer && *buffer) {
+        buffer_census::Created(buffer_census::index, pool, usage, length);
+        buffer_census::HookIndexTable(*buffer);
+    }
+    return result;
+}
+
+void BufferCensusTick()
+{
+    using namespace buffer_census;
+    const ULONGLONG now = GetTickCount64();
+    if (now - lastLog < 10000) return;
+    lastLog = now;
+    const unsigned current = changes.load(std::memory_order_relaxed);
+    if (current == loggedChanges) return;
+    loggedChanges = current;
+    LogCounters("vertex", vertex);
+    LogCounters("index", index);
+    Log("status stage=buffer-census fvf_vertex_buffers=%u", fvfBuffers.load(std::memory_order_relaxed));
 }
 
 IDirect3DDevice9Vtbl* GetDeviceTable(HMODULE d3d9, IDirect3D9Vtbl*& d3dTable)
@@ -4590,6 +4765,9 @@ DWORD WINAPI Initialize(void* self)
     const bool end = InstallHook(table->EndScene, original.EndScene, ObserveEndScene);
     const bool clear = InstallHook(table->Clear, original.Clear, ObserveClear);
     Log("status stage=clear-hook installed=%d", clear);
+    const bool vertexBuffers = InstallHook(table->CreateVertexBuffer, original.CreateVertexBuffer, ObserveCreateVertexBuffer);
+    const bool indexBuffers = InstallHook(table->CreateIndexBuffer, original.CreateIndexBuffer, ObserveCreateIndexBuffer);
+    Log("status stage=buffer-census-hooks vertex=%d index=%d", vertexBuffers, indexBuffers);
     const bool present = InstallHook(table->Present, original.Present, ObservePresent);
     Log("status stage=hooks render_target=%d depth=%d texture=%d copy=%d present=%d endscene=%d",
         rt, depth, texture, copy, present, end);
