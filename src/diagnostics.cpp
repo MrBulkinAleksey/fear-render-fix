@@ -1796,9 +1796,9 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
 {
     LiveBeforeDraw(device);
     ProbeDraw(device);
-    const MotionDraw motionDraw(device, (std::uint64_t(type) << 56) ^ (std::uint64_t(std::uint32_t(base)) << 40) ^ (std::uint64_t(minIndex) << 28) ^ (std::uint64_t(vertices) << 16) ^ (std::uint64_t(start) * 0x10001) ^ (std::uint64_t(count) << 4) ^ 1);
-    // Before JitterDraw shifts mObjectToClip
+    // Before MotionDraw puts its own copy of the depth pass's pixel shader in, and before JitterDraw shifts mObjectToClip
     RtSceneDraw(device, type, base, minIndex, vertices, start, count);
+    const MotionDraw motionDraw(device, (std::uint64_t(type) << 56) ^ (std::uint64_t(std::uint32_t(base)) << 40) ^ (std::uint64_t(minIndex) << 28) ^ (std::uint64_t(vertices) << 16) ^ (std::uint64_t(start) * 0x10001) ^ (std::uint64_t(count) << 4) ^ 1);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device),
@@ -4632,12 +4632,14 @@ struct RtGather {
     ULONGLONG lastLog = 0;
     unsigned frames = 0, noCamera = 0;
     unsigned noPosition = 0;     // draws whose declaration has no float3/float4 position in stream 0
+    // Depth-pass draws seen since the last log line and why some were not taken
+    unsigned depthDraws = 0, notTriangleList = 0, noBuffers = 0, noMatrix = 0;
 } rtGather;
 
 void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start,
     UINT count)
 {
-    if (!buffer_census::copyBuffers || type != D3DPT_TRIANGLELIST || !count || !LiveBackBuffer(device)) return;
+    if (!buffer_census::copyBuffers || !count || !LiveBackBuffer(device)) return;
     IDirect3DPixelShader9* pixel = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return;
     UseShaderTable(device);
@@ -4659,6 +4661,11 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend);
     if (FAILED(described) || target == live.backBuffer || desc.Width != live.width || desc.Height != live.height ||
         desc.Format != D3DFMT_A8R8G8B8 || blend) return;
+    ++rtGather.depthDraws;
+    if (type != D3DPT_TRIANGLELIST) {
+        ++rtGather.notTriangleList;
+        return;
+    }
 
     rt_scene::Instance instance;
     IDirect3DVertexBuffer9* buffer = nullptr;
@@ -4670,7 +4677,10 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     instance.indexBuffer = indices;
     if (buffer) IDirect3DVertexBuffer9_Release(buffer);
     if (indices) IDirect3DIndexBuffer9_Release(indices);
-    if (!buffer || !indices) return;
+    if (!buffer || !indices) {
+        ++rtGather.noBuffers;
+        return;
+    }
     instance.streamOffset = offset;
     instance.stride = stride;
     instance.baseVertex = base;
@@ -4698,8 +4708,10 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     }
     if (!instance.position.valid) ++rtGather.noPosition;
 
-    if (FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertexMetadata.objectToClip, &instance.objectToClip[0][0], 4)))
+    if (FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertexMetadata.objectToClip, &instance.objectToClip[0][0], 4))) {
+        ++rtGather.noMatrix;
         return;
+    }
     if (vertexMetadata.objectToWorld >= 0)
         instance.hasWorld = SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertexMetadata.objectToWorld,
             &instance.objectToWorld[0][0], 3));
@@ -4730,8 +4742,11 @@ void RtSceneEndFrame()
     ++rtGather.frames;
 
     const ULONGLONG now = GetTickCount64();
-    if (now - rtGather.lastLog < 10000 || !rtGather.last.instances) return;
+    if (now - rtGather.lastLog < 10000 || !rtGather.depthDraws) return;
     rtGather.lastLog = now;
+    Log("status stage=rt-scene-draws depth_pass=%u not_triangle_list=%u no_buffers=%u no_matrix=%u", rtGather.depthDraws,
+        rtGather.notTriangleList, rtGather.noBuffers, rtGather.noMatrix);
+    rtGather.depthDraws = rtGather.notTriangleList = rtGather.noBuffers = rtGather.noMatrix = 0;
     const auto& stats = rtGather.last;
     Log("status stage=rt-scene frames=%u no_camera=%u instances=%u skinned=%u world_shader=%u world_camera=%u "
         "world_missing=%u geometries=%u usable=%u triangles=%llu usable_triangles=%llu unique_triangles=%llu "
