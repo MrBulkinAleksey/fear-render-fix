@@ -14,25 +14,51 @@
 namespace rt_link {
 
 constexpr std::uint32_t Magic = 0x31545246; // FRT1, little endian
-constexpr std::uint32_t Version = 3;
+constexpr std::uint32_t Version = 4;
 
 constexpr std::size_t HeaderBytes = 4096;
 constexpr std::size_t MaxInstances = 16384;
 constexpr std::size_t GeometryBytes = 16u << 20;
+constexpr std::size_t TextureBytes = 4u << 20;
+constexpr std::size_t MaterialBytes = 4u << 20;
+constexpr unsigned MaxTextureSide = 256;
+constexpr unsigned MaxCubeSide = 128;
 constexpr unsigned MaxLights = 12;
 constexpr unsigned ShadowLights = 4;
-constexpr unsigned ShadowFaceSize = 128;
+constexpr unsigned ShadowFaceSize = 256;
 constexpr unsigned ShadowWidth = 3 * ShadowFaceSize;
 constexpr unsigned ShadowHeight = 2 * ShadowFaceSize;
-constexpr std::uint32_t ProjectedLight = 1;
+enum LightType : std::uint32_t { Point, Spot, Cube };
+constexpr std::uint32_t TextureSrgb = 0x80000000u;
 
 struct Light {
     float position[3];
     float inverseRadius;
     float color[3];             // linear, before the light's distance attenuation
-    std::uint32_t flags;
+    std::uint32_t type;
+    float projection[4][4];     // world to the native projector's texture coordinates
+    float nearPlane[4];         // the signed world-space clip distance for a spot
+    std::uint32_t texture;     // zero until a projector's image is available
+    std::uint32_t padding[3];
 };
-static_assert(sizeof(Light) == 32);
+static_assert(sizeof(Light) == 128);
+
+struct TextureRecord {
+    std::uint32_t id;
+    std::uint32_t width;
+    std::uint32_t height;
+    std::uint32_t faces;         // 1 for 2D, 6 in D3D cube face order, with TextureSrgb as applicable
+    // Followed by width * height * faces RGBA8 texels.
+};
+static_assert(sizeof(TextureRecord) == 16);
+
+struct MaterialRecord {
+    std::uint64_t geometry;
+    std::uint32_t texture;
+    std::uint32_t triangles;
+    // Followed by three float2 UVs per triangle, in BLAS primitive order.
+};
+static_assert(sizeof(MaterialRecord) == 16);
 
 struct InstanceRecord {
     std::uint64_t geometry;     // GeometryRecord::key, sent in this payload or one before in the same epoch
@@ -63,7 +89,7 @@ static_assert(sizeof(AlphaRecord) == 12);
 
 constexpr std::uint32_t DynamicGeometry = 0x80000000u;
 constexpr std::uint32_t AlphaGeometry = 0x80000000u;
-constexpr std::uint32_t MaxAlphaSide = 256;
+constexpr std::uint32_t MaxAlphaSide = 512;
 
 constexpr std::size_t AlphaWords(std::uint32_t width, std::uint32_t height)
 {
@@ -94,6 +120,8 @@ struct Header {
     std::uint32_t geometryBytes;
     std::uint32_t instanceCount;
     std::uint32_t lightCount;
+    std::uint32_t textureBytes;
+    std::uint32_t materialBytes;
     Light lights[MaxLights];    // the first ShadowLights also get shadow maps
 
     // The helper's, for the game's log
@@ -111,6 +139,8 @@ static_assert(sizeof(Header) <= HeaderBytes);
 
 constexpr std::size_t InstancesOffset = HeaderBytes;
 constexpr std::size_t GeometryOffset = InstancesOffset + MaxInstances * sizeof(InstanceRecord);
-constexpr std::size_t Size = GeometryOffset + GeometryBytes;
+constexpr std::size_t TexturesOffset = GeometryOffset + GeometryBytes;
+constexpr std::size_t MaterialsOffset = TexturesOffset + TextureBytes;
+constexpr std::size_t Size = MaterialsOffset + MaterialBytes;
 
 } // namespace rt_link

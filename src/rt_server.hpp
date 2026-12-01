@@ -196,6 +196,11 @@ public:
         constants.wantLampLight = settings.lampLight;
         constants.reflectionNormalMode = reflectionNormals ? (settings.reflectionNormalsSrgb ? 2 : 1) : 0;
         std::memcpy(constants.lights, settings.lights, sizeof(constants.lights));
+        for (unsigned i = 0; i < constants.lightCount; ++i) {
+            auto& light = constants.lights[i];
+            const auto found = textureSlots_.find(light.texture);
+            light.texture = found == textureSlots_.end() ? 0 : found->second;
+        }
         Bind(list, constants);
         if (gameShadows) {
             list->SetPipelineState(shadowMaps_.Get());
@@ -277,6 +282,11 @@ public:
             alphaStaging_.clear();
             normalWritten_ = 0;
             normalStaging_.clear();
+            surfaceCount_ = 0;
+            textureSlots_.clear();
+            materialCopies_.clear();
+            materialUpload_.clear();
+            textureWritten_ = texcoordsWritten_ = 0;
             blasBytes_ = 0;
             triangles_ = 0;
             built_ = false;
@@ -346,6 +356,7 @@ public:
         built += rebuilt;
         UploadAlpha();
         UploadNormals();
+        UpdateMaterials(header, base);
         if (built) {
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -370,7 +381,7 @@ public:
             std::memcpy(desc.Transform, records[i].objectToWorld, sizeof(desc.Transform));
             // The alpha table's entry (one up), 0 for a solid geometry
             desc.InstanceID = found->second.alphaIndex;
-            desc.InstanceContributionToHitGroupIndex = found->second.normalBase;
+            desc.InstanceContributionToHitGroupIndex = found->second.surface;
             desc.InstanceMask = 0xff;
             desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
             desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
@@ -462,9 +473,10 @@ private:
     // The table rt_trace.hlsl reads: t1 depth, t2 scene, then u0 occlusion, u1 output, u2 raw, u3 and u4 the
     // histories, u5 the game's occlusion, u6 raw bounce, u7 and u8 its histories, u9 the game's bounce
     enum Descriptor : unsigned { DepthRead, ColorRead, AlphaInfoRead, AlphaUvRead, AlphaTexelsRead, NormalRead, ReflectionNormalRead,
+        MaterialRead,
         OcclusionWrite, OutputWrite, RawWrite, HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce,
         ReflectionRaw, GameReflection, GameShadows, DescriptorCount };
-    static constexpr unsigned ReadDescriptors = ReflectionNormalRead + 1;
+    static constexpr unsigned ReadDescriptors = MaterialRead + 1;
 
     void CreateTracing()
     {
@@ -533,6 +545,8 @@ private:
         RawView(alphaTexels_.Get(), AlphaTexelBytes, AlphaTexelsRead);
         surfaceNormals_ = Buffer(D3D12_HEAP_TYPE_DEFAULT, NormalBytes, D3D12_RESOURCE_STATE_COMMON, false);
         RawView(surfaceNormals_.Get(), NormalBytes, NormalRead);
+        materialData_ = Buffer(D3D12_HEAP_TYPE_DEFAULT, MaterialDataBytes, D3D12_RESOURCE_STATE_COMMON, false);
+        RawView(materialData_.Get(), MaterialDataBytes, MaterialRead);
 
         // The constants' ring, mapped for good
         constants_ = Buffer(D3D12_HEAP_TYPE_UPLOAD, ConstantEntries * ConstantStride, D3D12_RESOURCE_STATE_GENERIC_READ, false);
@@ -647,6 +661,9 @@ private:
         bool dynamic = false;   // a character's pose, rebuilt each payload
         std::uint32_t alphaIndex = 0; // its alpha table entry plus one, 0 solid
         std::uint32_t normalBase = 0; // first packed triangle normal plus one
+        std::uint32_t surface = 0;
+        std::uint32_t triangles = 0;
+        std::uint32_t texcoords = 0;
     };
 
     static constexpr std::size_t NormalBytes = 8u << 20;
@@ -654,6 +671,104 @@ private:
     std::vector<std::uint32_t> normalStaging_;
     std::size_t normalWritten_ = 0;
     D3D12_RESOURCE_STATES normalState_ = D3D12_RESOURCE_STATE_COMMON;
+
+    // rt_trace.hlsl indexes the first two tables by one-based surface and texture slots.
+    static constexpr unsigned MaxSurfaces = 65536, MaxTextures = 16384;
+    static constexpr std::size_t TextureTable = MaxSurfaces * 16;
+    static constexpr std::size_t TexcoordData = TextureTable + MaxTextures * 16;
+    static constexpr std::size_t TexcoordCapacity = 24u << 20;
+    static constexpr std::size_t TextureData = TexcoordData + TexcoordCapacity;
+    static constexpr std::size_t TextureCapacity = 64u << 20;
+    static constexpr std::size_t MaterialDataBytes = TextureData + TextureCapacity;
+    ComPtr<ID3D12Resource> materialData_;
+    D3D12_RESOURCE_STATES materialState_ = D3D12_RESOURCE_STATE_COMMON;
+    unsigned surfaceCount_ = 0;
+    std::unordered_map<std::uint32_t, std::uint32_t> textureSlots_;
+    std::size_t textureWritten_ = 0, texcoordsWritten_ = 0;
+    struct MaterialCopy { std::size_t destination, offset, bytes; };
+    std::vector<MaterialCopy> materialCopies_;
+    std::vector<std::uint8_t> materialUpload_;
+
+    void StageMaterial(std::size_t destination, const void* input, std::size_t bytes)
+    {
+        const auto offset = materialUpload_.size();
+        materialUpload_.resize(offset + bytes);
+        std::memcpy(materialUpload_.data() + offset, input, bytes);
+        materialCopies_.push_back({destination, offset, bytes});
+    }
+
+    void UpdateMaterials(const rt_link::Header& header, const std::uint8_t* base)
+    {
+        const auto textureBytes = std::min<std::size_t>(header.textureBytes, rt_link::TextureBytes);
+        for (std::size_t offset = 0; offset + sizeof(rt_link::TextureRecord) <= textureBytes;) {
+            rt_link::TextureRecord record;
+            std::memcpy(&record, base + rt_link::TexturesOffset + offset, sizeof(record));
+            offset += sizeof(record);
+            const auto faces = record.faces & ~rt_link::TextureSrgb;
+            if (!record.id || !record.width || !record.height || record.width > rt_link::MaxTextureSide ||
+                record.height > rt_link::MaxTextureSide || (faces != 1 && faces != 6)) break;
+            const auto bytes = std::size_t(record.width) * record.height * faces * 4;
+            if (offset + bytes > textureBytes) break;
+            if (!textureSlots_.contains(record.id) && textureSlots_.size() < MaxTextures && textureWritten_ + bytes <= TextureCapacity) {
+                const auto slot = static_cast<std::uint32_t>(textureSlots_.size() + 1);
+                textureSlots_.emplace(record.id, slot);
+                const auto destination = TextureData + textureWritten_;
+                const std::uint32_t info[]{static_cast<std::uint32_t>(destination), record.width, record.height, record.faces};
+                StageMaterial(TextureTable + (slot - 1) * 16, info, sizeof(info));
+                StageMaterial(destination, base + rt_link::TexturesOffset + offset, bytes);
+                textureWritten_ += bytes;
+            }
+            offset += bytes;
+        }
+
+        const auto materialBytes = std::min<std::size_t>(header.materialBytes, rt_link::MaterialBytes);
+        for (std::size_t offset = 0; offset + sizeof(rt_link::MaterialRecord) <= materialBytes;) {
+            rt_link::MaterialRecord record;
+            std::memcpy(&record, base + rt_link::MaterialsOffset + offset, sizeof(record));
+            offset += sizeof(record);
+            const auto bytes = std::size_t(record.triangles) * 24;
+            if (!bytes || offset + bytes > materialBytes) break;
+            const auto geometry = blas_.find(record.geometry);
+            const auto texture = textureSlots_.find(record.texture);
+            if (geometry != blas_.end() && texture != textureSlots_.end()) {
+                auto& bottom = geometry->second;
+                if (bottom.surface && bottom.triangles == record.triangles) {
+                    if (!bottom.texcoords && texcoordsWritten_ + bytes <= TexcoordCapacity) {
+                        bottom.texcoords = static_cast<std::uint32_t>(TexcoordData + texcoordsWritten_);
+                        StageMaterial(bottom.texcoords, base + rt_link::MaterialsOffset + offset, bytes);
+                        texcoordsWritten_ += bytes;
+                    }
+                    if (bottom.texcoords) {
+                        const std::uint32_t surface[]{bottom.normalBase, bottom.texcoords, texture->second, 0};
+                        StageMaterial((bottom.surface - 1) * 16, surface, sizeof(surface));
+                    }
+                }
+            }
+            offset += bytes;
+        }
+        if (materialCopies_.empty()) return;
+
+        auto upload = Buffer(D3D12_HEAP_TYPE_UPLOAD, materialUpload_.size(), D3D12_RESOURCE_STATE_GENERIC_READ, false);
+        void* mapped = nullptr;
+        const D3D12_RANGE none{0, 0};
+        Check(upload->Map(0, &none, &mapped), "Map DXR materials");
+        std::memcpy(mapped, materialUpload_.data(), materialUpload_.size());
+        upload->Unmap(0, nullptr);
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {materialData_.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            materialState_, D3D12_RESOURCE_STATE_COPY_DEST};
+        list_->ResourceBarrier(1, &barrier);
+        for (const auto& copy : materialCopies_)
+            list_->CopyBufferRegion(materialData_.Get(), copy.destination, upload.Get(), copy.offset, copy.bytes);
+        materialState_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.StateAfter = materialState_;
+        list_->ResourceBarrier(1, &barrier);
+        materialCopies_.clear();
+        materialUpload_.clear();
+        pending_.push_back({std::move(upload), 0});
+    }
 
     std::uint32_t AddNormals(const rt_link::GeometryRecord& record, const std::uint8_t* data)
     {
@@ -846,7 +961,13 @@ private:
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
         device_->GetRaytracingAccelerationStructurePrebuildInfo(&build.Inputs, &prebuild);
         Bottom bottom;
-        if (!dynamic) bottom.normalBase = AddNormals(record, data);
+        if (!dynamic && surfaceCount_ < MaxSurfaces) {
+            bottom.normalBase = AddNormals(record, data);
+            bottom.triangles = record.triangleCount;
+            bottom.surface = ++surfaceCount_;
+            const std::uint32_t surface[]{bottom.normalBase, 0, 0, 0};
+            StageMaterial((bottom.surface - 1) * 16, surface, sizeof(surface));
+        }
         bottom.result = Buffer(D3D12_HEAP_TYPE_DEFAULT, prebuild.ResultDataMaxSizeInBytes,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true);
         auto scratch = Buffer(D3D12_HEAP_TYPE_DEFAULT, prebuild.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);

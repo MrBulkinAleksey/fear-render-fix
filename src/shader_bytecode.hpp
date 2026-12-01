@@ -35,7 +35,11 @@ struct Metadata {
     int inverseLightRadius = -1;
     int lightColor = -1;
     bool lightColorLinear = false;
-    bool projectedLight = false;
+    int spotSampler = -1;
+    int cubeSampler = -1;
+    int spotProjection = -1;
+    int cubeProjection = -1;
+    int spotNear = -1;
     int reflectionSceneSampler = -1;
     std::uint16_t materialSamplers = 0;
     std::uint16_t textureSamplers = 0; // every material texture, the mip bias's slots
@@ -88,8 +92,8 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
             if (!std::strcmp(name, "sDiffuseMapSampler")) result.diffuseSampler = slot;
             if (!std::strcmp(name, "sNormalMapSampler")) result.normalSampler = slot;
             if (!std::strcmp(name, "sSpecularMapSampler")) result.specularSampler = slot;
-            if (!std::strcmp(name, "sSpotProjector_LightMapSampler") ||
-                !std::strcmp(name, "sCubeProjector_LightMapSampler")) result.projectedLight = true;
+            if (!std::strcmp(name, "sSpotProjector_LightMapSampler")) result.spotSampler = slot;
+            if (!std::strcmp(name, "sCubeProjector_LightMapSampler")) result.cubeSampler = slot;
             if (!std::strcmp(name, "sLastFrameMapSampler") || !std::strcmp(name, "sScreenLastFrameMapSampler"))
                 lastFrameSampler = slot;
             if (!std::strcmp(name, "sEnvironmentMapMaskSampler")) environmentMask = true;
@@ -137,6 +141,11 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
         }
         if (registerSet == 2 && slot < 256 && registerCount == 1 && !std::strcmp(name, "vObjectSpaceLightPos"))
             result.objectSpaceLight = slot;
+        if (registerSet == 2 && slot + registerCount <= 256) {
+            if (registerCount == 4 && !std::strcmp(name, "mSpotProjector_LightTransform")) result.spotProjection = slot;
+            if (registerCount == 3 && !std::strcmp(name, "mCubeProjector_LightTransform")) result.cubeProjection = slot;
+            if (registerCount == 1 && !std::strcmp(name, "vSpotProjector_ClipNear")) result.spotNear = slot;
+        }
     }
     if (environmentMask && result.depthSampler >= 0) result.reflectionSceneSampler = lastFrameSampler;
 }

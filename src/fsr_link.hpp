@@ -16,7 +16,7 @@
 namespace fsr_link {
 
 constexpr std::uint32_t Magic = 0x314b4c46; // FLK1, little endian
-constexpr std::uint32_t Version = 8;
+constexpr std::uint32_t Version = 9;
 
 enum class Command : std::uint32_t { None, Configure, Evaluate, Shutdown };
 enum class Status : std::uint32_t { Pending, Ok, Failed };

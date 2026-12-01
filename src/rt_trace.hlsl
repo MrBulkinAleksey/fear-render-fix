@@ -20,7 +20,11 @@ struct PointLight
     float3 position;
     float inverseRadius;
     float3 color;
-    uint flags;
+    uint type;
+    row_major float4x4 projection;
+    float4 nearPlane;
+    uint texture;
+    uint3 padding;
 };
 
 cbuffer Constants : register(b0)
@@ -63,6 +67,7 @@ ByteAddressBuffer alphaUv : register(t4);
 ByteAddressBuffer alphaTexels : register(t5);
 ByteAddressBuffer surfaceNormals : register(t6);
 Texture2D<float4> reflectionNormals : register(t7);    // bytes from the D3D9 G-buffer, BGR
+ByteAddressBuffer materialData : register(t8);
 RWTexture2D<float> occlusion : register(u0);       // the denoised occlusion
 RWTexture2D<unorm float4> outputBgra : register(u1);
 RWTexture2D<float> raw : register(u2);             // this frame's occlusion rays
@@ -156,7 +161,15 @@ bool Solid(uint instance, uint primitive, float2 barycentrics)
 static const uint AlphaTestsPerRay = 24;
 
 // The nearest hit's distance, or -1
-float TraceNearest(RayDesc ray, bool readNormal, out float3 normal)
+struct HitSurface
+{
+    float3 normal;
+    uint4 material;
+    uint primitive;
+    float2 barycentrics;
+};
+
+float TraceNearest(RayDesc ray, bool readSurface, out HitSurface surface)
 {
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
@@ -167,16 +180,20 @@ float TraceNearest(RayDesc ray, bool readNormal, out float3 normal)
                 query.CandidateTriangleBarycentrics())))
             query.CommitNonOpaqueTriangleHit();
     }
-    normal = 0;
+    surface = (HitSurface)0;
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return -1;
-    if (readNormal) {
-        const uint base = query.CommittedInstanceContributionToHitGroupIndex();
-        if (base > 0) {
-            const uint packed = surfaceNormals.Load((base - 1 + query.CommittedPrimitiveIndex()) * 4);
+    if (readSurface) {
+        const uint slot = query.CommittedInstanceContributionToHitGroupIndex();
+        if (slot > 0) {
+            surface.material = materialData.Load4((slot - 1) * 16);
+            surface.primitive = query.CommittedPrimitiveIndex();
+            surface.barycentrics = query.CommittedTriangleBarycentrics();
+            const uint base = surface.material.x;
+            const uint packed = base ? surfaceNormals.Load((base - 1 + surface.primitive) * 4) : 0;
             if (packed != 0) {
                 const float3 objectNormal = float3(packed & 255, (packed >> 8) & 255, (packed >> 16) & 255) - 128;
-                normal = normalize(mul(objectNormal, (float3x3)query.CommittedWorldToObject3x4()));
-                if (dot(normal, ray.Direction) > 0) normal = -normal;
+                surface.normal = normalize(mul(objectNormal, (float3x3)query.CommittedWorldToObject3x4()));
+                if (dot(surface.normal, ray.Direction) > 0) surface.normal = -surface.normal;
             }
         }
     }
@@ -185,7 +202,7 @@ float TraceNearest(RayDesc ray, bool readNormal, out float3 normal)
 
 float TraceNearest(RayDesc ray)
 {
-    float3 unused;
+    HitSurface unused;
     return TraceNearest(ray, false, unused);
 }
 
@@ -224,38 +241,115 @@ bool LightAt(float3 world, float3 eye, out float3 light)
     return true;
 }
 
-// Estimate the radiance of an unseen surface from the two point lamps with the strongest potential contribution.
-// The measured lamp colors are linear. The neutral reflectance is used where the scene color is unavailable.
-float3 LampRadiance(float3 world, float3 normal)
+float3 DecodeSrgb(float3 value)
 {
+    const float3 decoded = pow((value + 0.055) / 1.055, 2.4);
+    return lerp(decoded, value / 12.92, step(value, 0.04045));
+}
+
+float3 TexturePixel(uint4 info, uint face, uint2 pixel)
+{
+    const uint packed = materialData.Load(info.x + 4 * (pixel.x + info.y * (pixel.y + info.z * face)));
+    const float3 value = float3(packed & 255, (packed >> 8) & 255, (packed >> 16) & 255) / 255.0;
+    return (info.w & 0x80000000u) ? DecodeSrgb(value) : value;
+}
+
+float3 SampleMaterial(uint texture, uint face, float2 uv, bool wrap)
+{
+    // The texture table follows 65536 surface records in the shared GPU buffer.
+    const uint4 info = materialData.Load4((65536 + texture - 1) * 16);
+    if (face >= (info.w & 0x7fffffffu)) return 0;
+    const int2 extent = int2(info.yz);
+    const float2 texel = (wrap ? frac(uv) : saturate(uv)) * extent - 0.5;
+    const int2 corner = int2(floor(texel));
+    const float2 weight = frac(texel);
+    int2 a = clamp(corner, 0, extent - 1), b = clamp(corner + 1, 0, extent - 1);
+    if (wrap) {
+        a = int2(corner.x < 0 ? extent.x - 1 : corner.x, corner.y < 0 ? extent.y - 1 : corner.y);
+        b = int2(a.x + 1 == extent.x ? 0 : a.x + 1, a.y + 1 == extent.y ? 0 : a.y + 1);
+    }
+    return lerp(lerp(TexturePixel(info, face, a), TexturePixel(info, face, int2(b.x, a.y)), weight.x),
+        lerp(TexturePixel(info, face, int2(a.x, b.y)), TexturePixel(info, face, b), weight.x), weight.y);
+}
+
+float3 SurfaceAlbedo(HitSurface surface)
+{
+    if (surface.material.z == 0) return 0.18;
+    const uint offset = surface.material.y + surface.primitive * 24;
+    const float2 a = asfloat(materialData.Load2(offset)), b = asfloat(materialData.Load2(offset + 8)),
+        c = asfloat(materialData.Load2(offset + 16));
+    const float2 t = surface.barycentrics;
+    return SampleMaterial(surface.material.z, 0, a * (1 - t.x - t.y) + b * t.x + c * t.y, true);
+}
+
+void CubeCoordinates(float3 direction, out uint face, out float2 uv)
+{
+    const float3 axis = abs(direction);
+    if (axis.x >= max(axis.y, axis.z)) {
+        face = direction.x > 0 ? 0 : 1;
+        uv = float2(direction.x > 0 ? -direction.z : direction.z, -direction.y) / axis.x;
+    } else if (axis.y >= axis.z) {
+        face = direction.y > 0 ? 2 : 3;
+        uv = float2(direction.x, direction.y > 0 ? direction.z : -direction.z) / axis.y;
+    } else {
+        face = direction.z > 0 ? 4 : 5;
+        uv = float2(direction.z > 0 ? direction.x : -direction.x, -direction.y) / axis.z;
+    }
+    uv = uv * 0.5 + 0.5;
+}
+
+float3 ProjectedColor(PointLight light, float3 world)
+{
+    if (light.type == 0) return light.color;
+    if (light.texture == 0) return 0;
+    const float4 worldPosition = float4(world, 1);
+    const float4 projected = mul(light.projection, worldPosition);
+    if (light.type == 1) {
+        if (projected.w <= 1e-4 || dot(light.nearPlane, worldPosition) < 0) return 0;
+        const float2 uv = projected.xy / projected.w;
+        if (any(uv < 0) || any(uv > 1)) return 0;
+        return light.color * SampleMaterial(light.texture, 0, uv, false);
+    }
+    if (dot(projected.xyz, projected.xyz) <= 1e-8) return 0;
+    uint face;
+    float2 uv;
+    CubeCoordinates(projected.xyz, face, uv);
+    return light.color * SampleMaterial(light.texture, face, uv, false);
+}
+
+// Shade hidden hits with the two strongest candidates after the projector masks and before tracing lamp visibility.
+float3 LampRadiance(float3 world, HitSurface surface)
+{
+    const float3 normal = surface.normal;
     if (dot(normal, normal) < 0.5) return 0;
     uint2 best = 0;
     float2 rank = 0;
-    float2 weight = 0;
+    float3 first = 0, second = 0;
     [loop]
     for (uint i = 0; i < lightCount; ++i) {
         const PointLight light = lights[i];
-        if (light.flags & 1) continue; // projector masks are evaluated by their native draw
         const float3 direction = light.position - world;
         const float distance = length(direction);
         const float normalized = distance * light.inverseRadius;
         if (normalized >= 1 || distance <= 24) continue;
         const float cosine = saturate(dot(normal, direction) / distance);
+        if (cosine <= 0) continue;
         const float falloff = 1 - normalized * normalized * normalized * normalized;
         const float meters = distance * 0.01;
         const float attenuated = cosine * falloff * falloff / ((meters * meters + 2) * light.inverseRadius * 100);
-        const float score = attenuated * max(light.color.r, max(light.color.g, light.color.b));
+        const float3 color = ProjectedColor(light, world) * attenuated;
+        const float score = max(color.r, max(color.g, color.b));
         if (score > rank.x) {
             best.y = best.x;
             rank.y = rank.x;
-            weight.y = weight.x;
+            second = first;
             best.x = i;
             rank.x = score;
-            weight.x = attenuated;
+            first = color;
         } else if (score > rank.y) {
             best.y = i;
             rank.y = score;
-            weight.y = attenuated;
+            second = color;
         }
     }
     float3 result = 0;
@@ -270,20 +364,24 @@ float3 LampRadiance(float3 world, float3 normal)
         shadow.Direction = toLight / distance;
         shadow.TMin = 0;
         shadow.TMax = max(0, distance - 20);
-        if (TraceAny(shadow) < 0) result += light.color * weight[selected];
+        if (TraceAny(shadow) < 0) result += selected == 0 ? first : second;
     }
-    return min(result * (0.18 / 3.14159265), 1);
+    return min(result * (SurfaceAlbedo(surface) / 3.14159265), 1);
 }
 
-float3 HitRadiance(RayDesc ray, float3 eye, float distance)
+float3 HitRadiance(RayDesc ray, float3 eye, float distance, out bool covered)
 {
-    float3 normal;
-    const float hit = TraceNearest(ray, wantLampLight != 0, normal);
+    HitSurface surface;
+    const float hit = TraceNearest(ray, wantLampLight != 0, surface);
+    covered = false;
     if (hit < 0) return 0;
     const float3 world = ray.Origin + ray.Direction * hit;
     float3 light;
-    if (!LightAt(world, eye, light) && wantLampLight != 0)
-        light = LampRadiance(world, normal);
+    covered = LightAt(world, eye, light);
+    if (!covered && wantLampLight != 0) {
+        light = LampRadiance(world, surface);
+        covered = any(light > 1e-5);
+    }
     return light * (1 - smoothstep(distance * 0.8, distance, hit));
 }
 
@@ -293,10 +391,7 @@ float3 ReflectionNormal(int2 pixel, float3 geometric)
     const float4 encoded = reflectionNormals[pixel];
     if (encoded.a <= 0.5) return 0;
     float3 value = encoded.bgr;
-    if (reflectionNormalMode == 2) {
-        const float3 decoded = pow((value + 0.055) / 1.055, 2.4);
-        value = lerp(decoded, value / 12.92, step(value, 0.04045));
-    }
+    if (reflectionNormalMode == 2) value = DecodeSrgb(value);
     const float3 shading = normalize(value * 2 - 1);
     return dot(shading, geometric) > 0.15 ? shading : geometric;
 }
@@ -366,9 +461,10 @@ void Trace(uint3 id : SV_DispatchThreadID)
         ray.Direction = reflect(forward, shading);
         ray.TMin = 2;
         ray.TMax = 1200;
+        bool covered = false;
         if (dot(shading, shading) > 0.5 && dot(ray.Direction, normal) > 0)
-            reflection = HitRadiance(ray, eye, ray.TMax);
-        const float4 value = float4(reflection, viewDepth);
+            reflection = HitRadiance(ray, eye, ray.TMax, covered);
+        const float4 value = float4(reflection, covered ? viewDepth : 0);
         reflectionRaw[id.xy] = value;
         if (writeGame & 4) gameReflection[id.xy] = value;
     }
@@ -394,7 +490,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
             ray.Direction = Hemisphere(normal, tangent, bitangent, state);
             ray.TMin = 0;
             ray.TMax = bounceReach;
-            bounce += HitRadiance(ray, eye, ray.TMax);
+            bool covered;
+            bounce += HitRadiance(ray, eye, ray.TMax, covered);
         }
         bounce /= max(bounceRays, 1u);
     }

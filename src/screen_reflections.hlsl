@@ -5,6 +5,7 @@ sampler2D Reflections : register(s2); // hit radiance times confidence, receiver
 sampler2D GBufferNormal : register(s6);
 sampler2D GBufferAlbedo : register(s7); // alpha is the receiver coverage mask
 sampler2D GBufferSpecular : register(s8); // specular colour (material encoding), gloss in alpha
+sampler2D RayReflections : register(s9);  // reprojected DXR radiance, receiver depth
 float4 Frame : register(c0); // inverse scene size, packed Z scale, Z intercept
 float4 Project : register(c1); // reciprocal projection scale X/Y, projection center X/Y
 float4 Settings : register(c2); // clip Z slope, unused, unused, max view distance
@@ -65,7 +66,7 @@ float4 ReflectionTrace(float2 halfUV : TEXCOORD0) : COLOR0
     float2 uv = ReceiverUV(floor(halfUV / Temporal.zw));
     float z = ViewZ(uv);
     if (z <= 0 || z > Settings.w || tex2Dlod(GBufferAlbedo, float4(uv, 0, 0)).a <= 0.5) return 0;
-    float4 miss = float4(0, 0, 0, z);
+    float4 miss = float4(0, 0, 0, -z);
     float4 spec = tex2Dlod(GBufferSpecular, float4(uv, 0, 0));
     if (max(spec.r, max(spec.g, spec.b)) < 0.02) return miss;
 
@@ -150,45 +151,55 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
     float3 n = SurfaceNormal(uv, p);
     if (dot(n, n) < 0.5) return scene;
     float4 stored = tex2Dlod(GBufferNormal, float4(uv, 0, 0));
-    float2 source = uv;
-    float expected = z;
-    if (Reflection.z > 0) {
-        const float2 ndc = (uv - (0.5 + Jitter.zw) * Frame.xy) * float2(2, -2) + float2(-1, 1);
-        const float4 clip = float4(ndc * z, Settings.x * z + Frame.w, z);
-        const float4 old = float4(dot(PreviousProjection[0], clip), dot(PreviousProjection[1], clip),
-            dot(PreviousProjection[2], clip), dot(PreviousProjection[3], clip));
-        if (old.w <= 0) return scene;
-        source = old.xy / old.w * float2(0.5, -0.5) + 0.5 + (0.5 + Jitter.xy) * Frame.xy;
-        if (any(source <= 0) || any(source >= 1)) return scene;
-        expected = old.w;
-    }
-    float2 q = max(0, (source / Frame.xy - 0.5) * 0.5);
+    float2 q = max(0, (uv / Frame.xy - 0.5) * 0.5);
     float2 base = floor(q), f = frac(q);
     float3 radiance = 0;
-    float total = 0;
+    float total = 0, covered = 0;
     [unroll]
     for (int i = 0; i < 4; ++i) {
         float2 corner = float2(i % 2, i / 2);
         float2 tap = min(base + corner, rcp(Temporal.zw) - 1);
         float4 sample = tex2Dlod(Reflections, float4((tap + 0.5) * Temporal.zw, 0, 0));
-        float weightSurface;
-        if (Reflection.z > 0) {
-            weightSurface = saturate(1 - abs(sample.a - expected) / max(4, expected * 0.025));
-        } else {
-            float2 sampleUV = ReceiverUV(tap);
-            float4 tapNormal = tex2Dlod(GBufferNormal, float4(sampleUV, 0, 0));
-            float4 tapSpec = tex2Dlod(GBufferSpecular, float4(sampleUV, 0, 0));
-            float plane = dot(n, ViewPosition(sampleUV, sample.a) - p);
-            float depthWeight = saturate(1 - abs(plane) / max(2, z * 0.006));
-            float3 difference = tapNormal.xyz - stored.xyz;
-            float normalWeight = saturate(1 - 5 * dot(difference, difference)) * (1 - abs(stored.a - tapNormal.a));
-            float specWeight = saturate(1 - 3 * abs(spec.a - tapSpec.a));
-            weightSurface = depthWeight * normalWeight * specWeight;
-        }
+        float2 sampleUV = ReceiverUV(tap);
+        float4 tapNormal = tex2Dlod(GBufferNormal, float4(sampleUV, 0, 0));
+        float4 tapSpec = tex2Dlod(GBufferSpecular, float4(sampleUV, 0, 0));
+        float plane = dot(n, ViewPosition(sampleUV, abs(sample.a)) - p);
+        float depthWeight = saturate(1 - abs(plane) / max(2, z * 0.006));
+        float3 difference = tapNormal.xyz - stored.xyz;
+        float normalWeight = saturate(1 - 5 * dot(difference, difference)) * (1 - abs(stored.a - tapNormal.a));
+        float specWeight = saturate(1 - 3 * abs(spec.a - tapSpec.a));
         float2 w = lerp(1 - f, f, corner);
-        float weight = sample.a > 0 ? w.x * w.y * weightSurface : 0;
+        float weight = sample.a != 0 ? w.x * w.y * depthWeight * normalWeight * specWeight : 0;
         radiance += sample.rgb * weight;
         total += weight;
+        covered += sample.a > 0 ? weight : 0;
+    }
+    radiance /= max(total, 0.25);
+    float screenCoverage = saturate(covered / max(total, 0.25));
+    if (Reflection.z > 0 && screenCoverage < 0.995) {
+        const float2 ndc = (uv - (0.5 + Jitter.zw) * Frame.xy) * float2(2, -2) + float2(-1, 1);
+        const float4 clip = float4(ndc * z, Settings.x * z + Frame.w, z);
+        const float4 old = float4(dot(PreviousProjection[0], clip), dot(PreviousProjection[1], clip),
+            dot(PreviousProjection[2], clip), dot(PreviousProjection[3], clip));
+        const float2 source = old.xy / max(old.w, 1e-4) * float2(0.5, -0.5) + 0.5 + (0.5 + Jitter.xy) * Frame.xy;
+        if (old.w > 0 && all(source > 0) && all(source < 1)) {
+            const float2 oldQ = max(0, (source / Frame.xy - 0.5) * 0.5);
+            const float2 oldBase = floor(oldQ), oldF = frac(oldQ);
+            float3 raySum = 0;
+            float rayWeight = 0;
+            [unroll]
+            for (int j = 0; j < 4; ++j) {
+                const float2 corner = float2(j % 2, j / 2);
+                const float2 tap = min(oldBase + corner, rcp(Temporal.zw) - 1);
+                const float4 sample = tex2Dlod(RayReflections, float4((tap + 0.5) * Temporal.zw, 0, 0));
+                const float2 w = lerp(1 - oldF, oldF, corner);
+                const float depthWeight = saturate(1 - abs(sample.a - old.w) / max(4, old.w * 0.025));
+                const float weight = sample.a > 0 ? w.x * w.y * depthWeight : 0;
+                raySum += sample.rgb * weight;
+                rayWeight += weight;
+            }
+            radiance += raySum / max(rayWeight, 0.25) * (1 - screenCoverage);
+        }
     }
 
     float roughness = Roughness(spec.a);
@@ -196,6 +207,6 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
     float grazing = 1 - saturate(dot(n, normalize(-p)));
     float3 f90 = saturate(f0 * 4 + 0.04) * (1 - 0.85 * roughness);
     float3 fresnel = lerp(f0, max(f0, f90), pow(grazing, 5));
-    float3 light = radiance / max(total, 0.25) * fresnel * Reflection.x * (1 - 0.72 * roughness);
+    float3 light = radiance * fresnel * Reflection.x * (1 - 0.72 * roughness);
     return float4(sqrt(saturate(scene.rgb * scene.rgb + light)), scene.a);
 }

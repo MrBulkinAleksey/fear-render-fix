@@ -142,6 +142,7 @@ struct Instance {
     // (D3DDECLTYPE_FLOAT2 at this offset in stream 0) and the alpha it must pass (D3DRS_ALPHAREF, greater)
     const void* alphaTexture = nullptr;
     std::uint32_t uvOffset = 0;
+    bool hasUv = false;
     std::uint32_t alphaRef = 96;
 };
 
@@ -155,6 +156,17 @@ inline std::uint64_t GeometryKey(const Instance& instance)
              std::uint64_t(instance.vertexCount), std::uint64_t(instance.startIndex), std::uint64_t(instance.triangleCount),
              std::uint64_t(instance.position.offset), std::uint64_t(reinterpret_cast<std::uintptr_t>(instance.alphaTexture)),
              std::uint64_t(instance.uvOffset), std::uint64_t(instance.alphaRef)})
+        key = (key ^ part) * 0x100000001b3ull;
+    return key;
+}
+
+// A depth draw and an ambient draw can partition the same vertex/index streams differently.
+inline std::uint64_t MaterialRangeKey(const Instance& instance)
+{
+    std::uint64_t key = 0xcbf29ce484222325ull;
+    for (const std::uint64_t part : {std::uint64_t(reinterpret_cast<std::uintptr_t>(instance.vertexBuffer)),
+             std::uint64_t(reinterpret_cast<std::uintptr_t>(instance.indexBuffer)), std::uint64_t(instance.streamOffset),
+             std::uint64_t(instance.stride), std::uint64_t(std::uint32_t(instance.baseVertex))})
         key = (key ^ part) * 0x100000001b3ull;
     return key;
 }
@@ -315,9 +327,9 @@ inline bool ExtractSkinned(const Store& store, const Instance& instance, const f
 inline bool ExtractUvs(const Store& store, const Instance& instance, std::vector<float>& uvs)
 {
     uvs.clear();
-    if (!instance.alphaTexture || instance.uvOffset + 8 > instance.stride) return false;
+    if ((!instance.hasUv && !instance.alphaTexture) || instance.uvOffset + 8 > instance.stride) return false;
     return store.WithBoth(instance.indexBuffer, instance.vertexBuffer, [&](const BufferCopy* indexCopy, const BufferCopy* vertexCopy) {
-        if (!indexCopy || !vertexCopy) return false;
+        if (!indexCopy || !vertexCopy || (indexCopy->indexSize != 2 && indexCopy->indexSize != 4)) return false;
         const std::uint64_t first = std::uint64_t(instance.startIndex) * indexCopy->indexSize;
         const std::uint64_t count = std::uint64_t(instance.triangleCount) * 3;
         if (first + count * indexCopy->indexSize > indexCopy->bytes.size()) return false;

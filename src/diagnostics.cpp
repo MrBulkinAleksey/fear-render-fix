@@ -31,6 +31,7 @@
 #include "object_motion.hpp"
 #include "reflection_filter.hpp"
 #include "rt_link.hpp"
+#include "rt_color.hpp"
 #include "rt_scene.hpp"
 #include "screen_reflections_bytecode.hpp"
 #include "shader_bytecode.hpp"
@@ -843,16 +844,17 @@ void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source,
     bind(8, gbufferTargets.textures[2], D3DTEXF_POINT, gbufferTargets.specularSrgb);
     const float gbuffer[4] = {1, 0, 0, 0};
     auto* traced = RtReflectionToApply((desc.Width + 1) / 2, (desc.Height + 1) / 2);
+    bind(9, traced, D3DTEXF_POINT);
     const float settings[4] = {screenReflectionStrength, 850, traced ? 1.0f : 0.0f, 0};
     IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 13);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbuffer, 1);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 15, settings, 1);
-    if (!traced) result = DrawScenePass(device, cas.reflections[0], cas.reflectionSurface, (desc.Width + 1) / 2, (desc.Height + 1) / 2);
+    result = DrawScenePass(device, cas.reflections[0], cas.reflectionSurface, (desc.Width + 1) / 2, (desc.Height + 1) / 2);
     if (SUCCEEDED(result)) result = original.SetRenderTarget(device, 0, source);
     if (SUCCEEDED(result)) {
         IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
         IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-        result = original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(traced ? traced : cas.reflectionTrace));
+        result = original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(cas.reflectionTrace));
         if (SUCCEEDED(result)) result = DrawScenePass(device, cas.reflections[1], source, desc.Width, desc.Height);
     }
 
@@ -1816,6 +1818,7 @@ void RtSceneEndFrame();
 void RtSceneSampleDraw(IDirect3DDevice9* device, UINT count);
 HANDLE RtSceneMapping();
 void RtWritePayload();
+std::uint32_t ReadRtTexture(IDirect3DDevice9* device, DWORD sampler);
 
 HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
 {
@@ -2291,6 +2294,7 @@ struct LocalLightTransforms {
     std::array<float, 3> world{};
     std::array<float, 4> clip{};
     std::uint64_t vertexShader = 0;
+    int spotProjection = -1, cubeProjection = -1, spotNear = -1;
 };
 
 bool ReadLocalLightTransforms(IDirect3DDevice9* device, LocalLightTransforms& light)
@@ -2319,6 +2323,9 @@ bool ReadLocalLightTransforms(IDirect3DDevice9* device, LocalLightTransforms& li
         if (!std::isfinite(light.clip[i])) return false;
     }
     light.vertexShader = vertex.hash;
+    light.spotProjection = vertex.spotProjection;
+    light.cubeProjection = vertex.cubeProjection;
+    light.spotNear = vertex.spotNear;
     return true;
 }
 
@@ -3522,12 +3529,16 @@ bool SameRayTracedLight(const rt_link::Light& a, const std::array<float, 3>& pos
 }
 
 void GatherRayTracedLight(IDirect3DDevice9* device, const shader_bytecode::Metadata& shader,
-    const std::array<float, 3>& position, float inverseRadius)
+    const LocalLightTransforms& transform, float inverseRadius)
 {
     if (inverseRadius < 0.0001f) return;
+    const auto& position = transform.world;
+    const auto type = shader.spotSampler >= 0 ? rt_link::Spot : shader.cubeSampler >= 0 ? rt_link::Cube : rt_link::Point;
     float source[4]{};
-    rt_link::Light light{{position[0], position[1], position[2]}, inverseRadius, {},
-        shader.projectedLight ? rt_link::ProjectedLight : 0u};
+    rt_link::Light light{};
+    std::copy(position.begin(), position.end(), light.position);
+    light.inverseRadius = inverseRadius;
+    light.type = type;
     if (ReadShaderConstant(device, shader.lightColor, source) &&
         std::isfinite(source[0]) && std::isfinite(source[1]) && std::isfinite(source[2])) {
         const float scale = std::max({1.0f, source[0], source[1], source[2]});
@@ -3537,13 +3548,49 @@ void GatherRayTracedLight(IDirect3DDevice9* device, const shader_bytecode::Metad
                 scale * (value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f));
         }
     }
-    for (auto& previous : rtFrameLights) {
-        if (!SameRayTracedLight(previous, position, inverseRadius)) continue;
-        previous.flags &= light.flags;
-        for (unsigned i = 0; i < 3; ++i) previous.color[i] = std::max(previous.color[i], light.color[i]);
+    const auto existing = std::find_if(rtFrameLights.begin(), rtFrameLights.end(), [&](const auto& candidate) {
+        return candidate.type == type && SameRayTracedLight(candidate, position, inverseRadius);
+    });
+    if (existing != rtFrameLights.end() && (type == rt_link::Point || existing->texture || !rtLampLight)) {
+        for (unsigned i = 0; i < 3; ++i) existing->color[i] = std::max(existing->color[i], light.color[i]);
         return;
     }
-    if (rtFrameLights.size() < 128) rtFrameLights.push_back(light);
+
+    if (rtLampLight && type != rt_link::Point) {
+        const int projector = type == rt_link::Spot ? transform.spotProjection : transform.cubeProjection;
+        const unsigned rows = type == rt_link::Spot ? 4 : 3;
+        if (projector >= 0) try {
+            fsr_live::Matrix objectToWorld{};
+            objectToWorld[3][3] = 1;
+            for (unsigned i = 0; i < 3; ++i)
+                for (unsigned j = 0; j < 4; ++j) objectToWorld[i][j] = transform.matrices.objectToWorld[i][j];
+            const auto worldToObject = fsr_live::Inverse(objectToWorld);
+            float native[4][4]{};
+            if (SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, projector, native[0], rows))) {
+                fsr_live::Matrix projection{};
+                for (unsigned i = 0; i < rows; ++i)
+                    for (unsigned j = 0; j < 4; ++j) projection[i][j] = native[i][j];
+                const auto worldToProjector = fsr_live::Multiply(projection, worldToObject);
+                for (unsigned i = 0; i < rows; ++i)
+                    for (unsigned j = 0; j < 4; ++j) light.projection[i][j] = static_cast<float>(worldToProjector[i][j]);
+                float nearCoefficients[4]{};
+                if (type == rt_link::Spot && transform.spotNear >= 0 &&
+                    SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, transform.spotNear, nearCoefficients, 1))) {
+                    for (unsigned j = 0; j < 4; ++j)
+                        for (unsigned i = 0; i < 4; ++i)
+                            light.nearPlane[j] += nearCoefficients[i] * static_cast<float>(worldToObject[i][j]);
+                }
+                light.texture = ReadRtTexture(device, type == rt_link::Spot ? shader.spotSampler : shader.cubeSampler);
+            }
+        } catch (const std::runtime_error&) {
+        }
+    }
+    if (existing == rtFrameLights.end()) {
+        if (rtFrameLights.size() < 128) rtFrameLights.push_back(light);
+    } else {
+        for (unsigned i = 0; i < 3; ++i) light.color[i] = std::max(existing->color[i], light.color[i]);
+        *existing = light;
+    }
 }
 
 ContactDraw::ContactDraw(IDirect3DDevice9* device)
@@ -3574,7 +3621,7 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
         !std::isfinite(inverseRadius[0]) || inverseRadius[0] <= 0.0f) return;
     LocalLightTransforms light;
     if (!ReadLocalLightTransforms(device, light)) return;
-    if (wantsLamps) GatherRayTracedLight(device, metadata, light.world, inverseRadius[0]);
+    if (wantsLamps) GatherRayTracedLight(device, metadata, light, inverseRadius[0]);
     auto* atlas = RtShadowsToApply();
     unsigned channel = 0;
     if (atlas) {
@@ -4880,10 +4927,159 @@ struct RtLink {
         rt_scene::AlphaImage image;
     };
     std::unordered_map<const void*, AlphaTexture> alphaTextures;
+    struct ColorTexture {
+        rt_link::TextureRecord record{};
+        std::vector<std::uint32_t> pixels;
+    };
+    struct MaterialRange {
+        UINT start, triangles;
+        std::uint32_t texture;
+    };
+    std::unordered_map<std::uint32_t, ColorTexture> textures;
+    std::unordered_map<std::uint64_t, std::vector<MaterialRange>> materials;
+    std::unordered_set<std::uint32_t> sentTextures;
+    std::unordered_map<std::uint64_t, std::uint32_t> boundMaterials;
+    std::vector<std::uint8_t> texturePayload, materialPayload;
+    std::uint32_t nextTexture = 0;
+    std::size_t textureCacheBytes = 0;
     unsigned payloads = 0, epochs = 0, lastGeometries = 0, lastInstances = 0, deferred = 0, lastSkinned = 0;
     unsigned alphaSent = 0, alphaUnreadable = 0;
     std::size_t lastBytes = 0;
 } rtLink;
+
+bool ReadRtTextureImage(IDirect3DBaseTexture9* base, D3DRESOURCETYPE type, RtLink::ColorTexture& texture)
+{
+    const bool cube = type == D3DRTYPE_CUBETEXTURE;
+    auto* flat = reinterpret_cast<IDirect3DTexture9*>(base);
+    auto* volume = reinterpret_cast<IDirect3DCubeTexture9*>(base);
+    const UINT levels = IDirect3DBaseTexture9_GetLevelCount(base);
+    const UINT limit = cube ? rt_link::MaxCubeSide : rt_link::MaxTextureSide;
+    const auto describe = [&](UINT level, D3DSURFACE_DESC* desc) {
+        return cube ? IDirect3DCubeTexture9_GetLevelDesc(volume, level, desc) : IDirect3DTexture9_GetLevelDesc(flat, level, desc);
+    };
+    D3DSURFACE_DESC desc{};
+    UINT level = 0;
+    for (; level < levels; ++level) {
+        if (FAILED(describe(level, &desc))) return false;
+        if ((desc.Width <= limit && desc.Height <= limit) || level + 1 == levels) break;
+    }
+    if (!desc.Width || !desc.Height || desc.Width > 2048 || desc.Height > 2048 ||
+        (desc.Pool != D3DPOOL_MANAGED && desc.Pool != D3DPOOL_SYSTEMMEM)) return false;
+    const unsigned faces = cube ? 6 : 1;
+    const unsigned width = std::min(desc.Width, limit), height = std::min(desc.Height, limit);
+    const std::size_t faceSize = std::size_t(width) * height;
+    if (rtLink.textureCacheBytes + faceSize * faces * 4 > (64u << 20)) return false;
+    texture.record.width = width;
+    texture.record.height = height;
+    texture.record.faces |= faces;
+    texture.pixels.resize(faceSize * faces);
+    const bool downsample = width != desc.Width || height != desc.Height;
+    std::vector<std::uint32_t> scratch;
+    if (downsample) scratch.resize(std::size_t(desc.Width) * desc.Height);
+    for (unsigned face = 0; face < faces; ++face) {
+        const auto side = static_cast<D3DCUBEMAP_FACES>(face);
+        D3DLOCKED_RECT locked{};
+        const HRESULT result = cube ? IDirect3DCubeTexture9_LockRect(volume, side, level, &locked, nullptr, D3DLOCK_READONLY) :
+            IDirect3DTexture9_LockRect(flat, level, &locked, nullptr, D3DLOCK_READONLY);
+        if (FAILED(result)) return false;
+        auto* output = texture.pixels.data() + face * faceSize;
+        const bool ok = locked.Pitch > 0 && rt_color::Decode(desc.Format, static_cast<const std::uint8_t*>(locked.pBits),
+            locked.Pitch, desc.Width, desc.Height, downsample ? scratch.data() : output);
+        if (cube) IDirect3DCubeTexture9_UnlockRect(volume, side, level);
+        else IDirect3DTexture9_UnlockRect(flat, level);
+        if (!ok) return false;
+        if (downsample) {
+            for (unsigned y = 0; y < height; ++y)
+                for (unsigned x = 0; x < width; ++x)
+                    output[y * width + x] = scratch[((2 * y + 1) * desc.Height / (2 * height)) * desc.Width +
+                        (2 * x + 1) * desc.Width / (2 * width)];
+        }
+    }
+    rtLink.textureCacheBytes += texture.pixels.size() * sizeof(std::uint32_t);
+    return true;
+}
+
+std::uint32_t ReadRtTexture(IDirect3DDevice9* device, DWORD sampler)
+{
+    static constexpr GUID Tag{0x311a8cd4, 0x7d43, 0x474b, {0xa8, 0x04, 0xf1, 0xcb, 0x2d, 0x2f, 0x39, 0x43}};
+    IDirect3DBaseTexture9* base = nullptr;
+    if (FAILED(IDirect3DDevice9_GetTexture(device, sampler, &base)) || !base) return 0;
+    const auto type = IDirect3DBaseTexture9_GetType(base);
+    DWORD srgb = 0;
+    IDirect3DDevice9_GetSamplerState(device, sampler, D3DSAMP_SRGBTEXTURE, &srgb);
+    std::uint32_t result = 0;
+    if (type == D3DRTYPE_TEXTURE || type == D3DRTYPE_CUBETEXTURE) {
+        std::array<std::uint32_t, 2> tags{};
+        DWORD bytes = sizeof(tags);
+        if (FAILED(IDirect3DBaseTexture9_GetPrivateData(base, Tag, tags.data(), &bytes)) || bytes != sizeof(tags)) tags = {};
+        auto& id = tags[srgb != 0];
+        if (!id) {
+            id = ++rtLink.nextTexture;
+            if (FAILED(IDirect3DBaseTexture9_SetPrivateData(base, Tag, tags.data(), sizeof(tags), 0))) id = 0;
+        }
+        if (id) {
+            auto [entry, first] = rtLink.textures.try_emplace(id);
+            auto& texture = entry->second;
+            if (first) {
+                texture.record.id = id;
+                texture.record.faces = srgb ? rt_link::TextureSrgb : 0;
+                if (!ReadRtTextureImage(base, type, texture)) texture = {};
+            }
+            if (!texture.pixels.empty()) result = id;
+        }
+    }
+    IDirect3DBaseTexture9_Release(base);
+    return result;
+}
+
+bool QueueRtTexture(std::uint32_t id)
+{
+    if (rtLink.sentTextures.contains(id)) return true;
+    const auto found = rtLink.textures.find(id);
+    if (found == rtLink.textures.end() || found->second.pixels.empty()) return false;
+    const auto& texture = found->second;
+    const auto bytes = texture.pixels.size() * sizeof(std::uint32_t);
+    const auto start = rtLink.texturePayload.size();
+    if (start + sizeof(texture.record) + bytes > rt_link::TextureBytes) return false;
+    rtLink.texturePayload.resize(start + sizeof(texture.record) + bytes);
+    auto* output = rtLink.texturePayload.data() + start;
+    std::memcpy(output, &texture.record, sizeof(texture.record));
+    std::memcpy(output + sizeof(texture.record), texture.pixels.data(), bytes);
+    rtLink.sentTextures.insert(id);
+    return true;
+}
+
+void QueueRtMaterial(const rt_scene::Instance& instance, std::uint64_t key, const rt_scene::Store& store)
+{
+    if (!instance.hasUv || (!rtReflections && !rtLampLight)) return;
+    const auto group = rtLink.materials.find(rt_scene::MaterialRangeKey(instance));
+    if (group == rtLink.materials.end()) return;
+    const auto end = std::uint64_t(instance.startIndex) + 3ull * instance.triangleCount;
+    std::uint32_t texture = 0;
+    UINT span = 0;
+    for (const auto& range : group->second) {
+        if (range.start > instance.startIndex || std::uint64_t(range.start) + 3ull * range.triangles < end) continue;
+        if (!span || range.triangles < span) {
+            texture = range.texture;
+            span = range.triangles;
+        } else if (range.triangles == span && texture != range.texture) {
+            texture = 0;
+        }
+    }
+    if (!texture) return;
+    const auto bound = rtLink.boundMaterials.find(key);
+    if (bound != rtLink.boundMaterials.end() && bound->second == texture) return;
+    const auto start = rtLink.materialPayload.size();
+    const auto bytes = std::size_t(instance.triangleCount) * 24;
+    if (start + sizeof(rt_link::MaterialRecord) + bytes > rt_link::MaterialBytes || !QueueRtTexture(texture) ||
+        !rt_scene::ExtractUvs(store, instance, rtLink.uvs)) return;
+    const rt_link::MaterialRecord record{key, texture, instance.triangleCount};
+    rtLink.materialPayload.resize(start + sizeof(record) + bytes);
+    auto* output = rtLink.materialPayload.data() + start;
+    std::memcpy(output, &record, sizeof(record));
+    std::memcpy(output + sizeof(record), rtLink.uvs.data(), bytes);
+    rtLink.boundMaterials[key] = texture;
+}
 
 HANDLE RtSceneMapping()
 {
@@ -4924,11 +5120,19 @@ void RtWritePayload()
         rtLink.sent.clear();
         rtLink.level.clear();
         rtLink.alphaTextures.clear();
+        rtLink.textures.clear();
+        rtLink.materials.clear();
+        rtLink.sentTextures.clear();
+        rtLink.boundMaterials.clear();
+        rtLink.textureCacheBytes = 0;
+        for (auto& light : rtFrameLights) light.texture = 0;
     }
 
     constexpr std::size_t Budget = 4u << 20;
     rtLink.geometry.clear();
     rtLink.instances.clear();
+    rtLink.texturePayload.clear();
+    rtLink.materialPayload.clear();
     unsigned geometries = 0;
     const auto have = [&](const rt_scene::Instance& instance, std::uint64_t key) {
         if (rtLink.sent.contains(key)) return true;
@@ -5015,6 +5219,7 @@ void RtWritePayload()
     rtLink.lastSkinned = skinnedSent;
     for (const auto& [key, instance] : rtLink.level) {
         if (!have(instance, key)) continue;
+        QueueRtMaterial(instance, key, store);
         // Exactly where the game draws it: the derived matrix carries the rounding of two inverted clip transforms
         auto exact = instance;
         std::memset(exact.objectToWorld, 0, sizeof(exact.objectToWorld));
@@ -5022,7 +5227,10 @@ void RtWritePayload()
         place(exact, key);
     }
     for (const auto& [instance, key] : moving)
-        if (have(*instance, key)) place(*instance, key);
+        if (have(*instance, key)) {
+            QueueRtMaterial(*instance, key, store);
+            place(*instance, key);
+        }
 
     std::memcpy(rtLink.view + rt_link::GeometryOffset, rtLink.geometry.data(), rtLink.geometry.size());
     std::memcpy(rtLink.view + rt_link::InstancesOffset, rtLink.instances.data(), rtLink.instances.size() * sizeof(rt_link::InstanceRecord));
@@ -5047,13 +5255,24 @@ void RtWritePayload()
         if (shadowEnd != first)
             std::partial_sort(first, shadowEnd, last, [&](const auto& a, const auto& b) { return priority(a) > priority(b); });
         std::partial_sort(shadowEnd, first + header.lightCount, last, [&](const auto& a, const auto& b) {
-            if (a.flags != b.flags) return a.flags < b.flags;
+            const bool usableA = a.type == rt_link::Point || a.texture, usableB = b.type == rt_link::Point || b.texture;
+            if (usableA != usableB) return usableA;
             return priority(a) > priority(b);
         });
         std::copy_n(rtFrameLights.begin(), header.lightCount, header.lights);
+        for (unsigned i = 0; i < header.lightCount; ++i) {
+            auto& light = header.lights[i];
+            if (light.texture && !QueueRtTexture(light.texture)) light.texture = 0;
+        }
     } catch (const std::runtime_error&) {
         header.lightCount = 0;
     }
+    if (!rtLink.texturePayload.empty())
+        std::memcpy(rtLink.view + rt_link::TexturesOffset, rtLink.texturePayload.data(), rtLink.texturePayload.size());
+    if (!rtLink.materialPayload.empty())
+        std::memcpy(rtLink.view + rt_link::MaterialsOffset, rtLink.materialPayload.data(), rtLink.materialPayload.size());
+    header.textureBytes = static_cast<std::uint32_t>(rtLink.texturePayload.size());
+    header.materialBytes = static_cast<std::uint32_t>(rtLink.materialPayload.size());
     MemoryBarrier();
     header.serial = ++rtLink.serial;
     ++rtLink.payloads;
@@ -5201,6 +5420,23 @@ void RtSceneSampleDraw(IDirect3DDevice9* device, UINT count)
     SampleDraw(device, count, DepthPassDraw(device, metadata, scaleRegister));
 }
 
+int RtAmbientSampler(IDirect3DDevice9* device)
+{
+    if (live.evaluated || !LiveActive() || (!rtReflections && !rtLampLight)) return -1;
+    IDirect3DPixelShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return -1;
+    const auto& metadata = LookupShader(shader);
+    if (metadata.diffuseSampler < 0 || !metadata.hash || metadata.depthEncodeRG ||
+        detail_texture::Glass(metadata.hash) || shader_bytecode::SikkmodSkyMaterial(metadata.hash)) return -1;
+    DWORD blend = TRUE;
+    if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || blend) return -1;
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return -1;
+    const bool mainScene = target == live.backBuffer;
+    IDirect3DSurface9_Release(target);
+    return mainScene ? metadata.diffuseSampler : -1;
+}
+
 void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start,
     UINT count)
 {
@@ -5209,13 +5445,13 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     int scaleRegister = -1;
     const bool depthPass = DepthPassDraw(device, metadata, scaleRegister);
     if (rtGather.sampling) SampleDraw(device, count, depthPass);
-    if (!depthPass) return;
-    const auto& vertexMetadata = *metadata;
-    ++rtGather.depthDraws;
+    if (depthPass) ++rtGather.depthDraws;
     if (type != D3DPT_TRIANGLELIST) {
-        ++rtGather.notTriangleList;
+        if (depthPass) ++rtGather.notTriangleList;
         return;
     }
+    const int materialSampler = depthPass ? -1 : RtAmbientSampler(device);
+    if (!depthPass && materialSampler < 0) return;
 
     rt_scene::Instance instance;
     IDirect3DVertexBuffer9* buffer = nullptr;
@@ -5228,7 +5464,7 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     if (buffer) IDirect3DVertexBuffer9_Release(buffer);
     if (indices) IDirect3DIndexBuffer9_Release(indices);
     if (!buffer || !indices) {
-        ++rtGather.noBuffers;
+        if (depthPass) ++rtGather.noBuffers;
         return;
     }
     instance.streamOffset = offset;
@@ -5238,10 +5474,23 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     instance.vertexCount = vertices;
     instance.startIndex = start;
     instance.triangleCount = count;
+    if (!depthPass) {
+        const auto texture = ReadRtTexture(device, materialSampler);
+        if (!texture) return;
+        auto& ranges = rtLink.materials[rt_scene::MaterialRangeKey(instance)];
+        const auto found = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) {
+            return range.start == start && range.triangles == count;
+        });
+        if (found == ranges.end()) ranges.push_back({start, count, texture});
+        else found->texture = texture;
+        return;
+    }
+
+    const auto& vertexMetadata = *metadata;
     instance.skinned = vertexMetadata.skinned || scaleRegister == 76;
 
     IDirect3DVertexDeclaration9* declaration = nullptr;
-    bool weights = false, indexed = false, hasUv = false;
+    bool weights = false, indexed = false;
     if (SUCCEEDED(IDirect3DDevice9_GetVertexDeclaration(device, &declaration)) && declaration) {
         D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH + 1]{};
         UINT elementCount = MAXD3DDECLLENGTH + 1;
@@ -5256,7 +5505,7 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
                 if (element.Usage == D3DDECLUSAGE_TEXCOORD && element.UsageIndex == 0 && element.Stream == 0 &&
                     element.Type == D3DDECLTYPE_FLOAT2) {
                     instance.uvOffset = element.Offset;
-                    hasUv = true;
+                    instance.hasUv = true;
                 }
                 if (element.Usage == D3DDECLUSAGE_BLENDWEIGHT && element.UsageIndex == 0 && element.Stream == 0 &&
                     (element.Type == D3DDECLTYPE_FLOAT3 || element.Type == D3DDECLTYPE_FLOAT4)) {
@@ -5279,7 +5528,7 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     DWORD alphaTest = FALSE;
     IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHATESTENABLE, &alphaTest);
     IDirect3DPixelShader9* pixelShader = nullptr;
-    const int diffuseSlot = alphaTest && hasUv && SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &pixelShader)) && pixelShader
+    const int diffuseSlot = alphaTest && instance.hasUv && SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &pixelShader)) && pixelShader
         ? LookupShader(pixelShader).diffuseSampler : -1;
     if (diffuseSlot >= 0) {
         IDirect3DBaseTexture9* texture = nullptr;
@@ -5433,12 +5682,15 @@ void RtSceneEndFrame()
         static const char* states[] = {"starting", "unsupported", "ready", "failed"};
         Log("status stage=rt-link payloads=%u epoch=%u epochs=%u level_parts=%zu sent_geometries=%zu last_skinned=%u last_geometries=%u "
             "last_kb=%zu last_instances=%u deferred=%u helper=%s seen=%u bottom_levels=%u bottom_mb=%.1f helper_triangles=%llu "
-            "top_instances=%u helper_ms=%.3f alpha_sent=%u alpha_unreadable=%u lamps=%u shadow_lamps=%u message=\"%s\"",
+            "top_instances=%u helper_ms=%.3f alpha_sent=%u alpha_unreadable=%u lamps=%u shadow_lamps=%u "
+            "materials=%zu textures=%zu projector_masks=%u message=\"%s\"",
             rtLink.payloads, rtLink.epoch, rtLink.epochs, rtLink.level.size(),
             rtLink.sent.size(), rtLink.lastSkinned, rtLink.lastGeometries, rtLink.lastBytes / 1024, rtLink.lastInstances, rtLink.deferred,
             unsigned(header.state) < 4 ? states[unsigned(header.state)] : "?", header.seenSerial, header.blasCount,
             double(header.blasBytes) / 1048576.0, (unsigned long long)header.triangles, header.instancesBuilt, header.buildMs, rtLink.alphaSent,
-            rtLink.alphaUnreadable, header.lightCount, rtShadowLightCount, message);
+            rtLink.alphaUnreadable, header.lightCount, rtShadowLightCount, rtLink.boundMaterials.size(), rtLink.sentTextures.size(),
+            static_cast<unsigned>(std::count_if(header.lights, header.lights + header.lightCount,
+                [](const auto& light) { return light.texture != 0; })), message);
     } else if (rtLink.failed) {
         Log("status stage=rt-link failed=1");
     }
