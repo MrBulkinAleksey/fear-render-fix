@@ -343,43 +343,34 @@ inline bool ExtractUvs(const Store& store, const Instance& instance, std::vector
     });
 }
 
-// Which texels of a diffuse map let rays through: one bit a texel, set where its alpha passes the test (greater than
-// the reference, as Sikkmod's depth pass tests it), rows of width bits packed into 32-bit words
-struct AlphaMask {
+// The diffuse map's alpha, kept before the test so the ray can filter it at the hit's texture coordinates
+struct AlphaImage {
     std::uint32_t width = 0, height = 0;
-    std::vector<std::uint32_t> bits;
-
-    void Set(std::uint32_t x, std::uint32_t y)
-    {
-        const std::uint32_t at = y * width + x;
-        bits[at >> 5] |= 1u << (at & 31);
-    }
+    std::vector<std::uint8_t> texels;
 };
 
-// D3DFORMAT values the masks are read from (the D3D-free side of them)
+// D3DFORMAT values the alpha images are read from (the D3D-free side of them)
 enum class AlphaFormat : std::uint32_t {
     A8R8G8B8 = 21, A1R5G5B5 = 25, A4R4G4B4 = 26, A8 = 28,
     Dxt1 = 0x31545844, Dxt3 = 0x33545844, Dxt5 = 0x35545844,
 };
 
-// The mask of one locked level; false for a format it does not read
-inline bool ReadAlphaMask(std::uint32_t format, const std::uint8_t* data, std::size_t pitch, std::uint32_t width,
-    std::uint32_t height, std::uint32_t reference, AlphaMask& mask)
+// The alpha channel of one locked level; false for a format it does not read
+inline bool ReadAlphaImage(std::uint32_t format, const std::uint8_t* data, std::size_t pitch, std::uint32_t width,
+    std::uint32_t height, AlphaImage& image)
 {
-    mask.width = width;
-    mask.height = height;
-    mask.bits.assign((std::size_t(width) * height + 31) / 32, 0);
-    const auto pass = [&](std::uint32_t alpha) { return alpha > reference; };
+    image.width = width;
+    image.height = height;
+    image.texels.resize(std::size_t(width) * height);
     switch (AlphaFormat(format)) {
     case AlphaFormat::A8R8G8B8:
         for (std::uint32_t y = 0; y < height; ++y)
             for (std::uint32_t x = 0; x < width; ++x)
-                if (pass(data[y * pitch + x * 4 + 3])) mask.Set(x, y);
+                image.texels[y * width + x] = data[y * pitch + x * 4 + 3];
         return true;
     case AlphaFormat::A8:
         for (std::uint32_t y = 0; y < height; ++y)
-            for (std::uint32_t x = 0; x < width; ++x)
-                if (pass(data[y * pitch + x])) mask.Set(x, y);
+            std::memcpy(image.texels.data() + y * width, data + y * pitch, width);
         return true;
     case AlphaFormat::A1R5G5B5:
     case AlphaFormat::A4R4G4B4:
@@ -387,8 +378,8 @@ inline bool ReadAlphaMask(std::uint32_t format, const std::uint8_t* data, std::s
             for (std::uint32_t x = 0; x < width; ++x) {
                 std::uint16_t texel;
                 std::memcpy(&texel, data + y * pitch + x * 2, 2);
-                const std::uint32_t alpha = AlphaFormat(format) == AlphaFormat::A1R5G5B5 ? (texel >> 15) * 255 : (texel >> 12) * 17;
-                if (pass(alpha)) mask.Set(x, y);
+                image.texels[y * width + x] = std::uint8_t(AlphaFormat(format) == AlphaFormat::A1R5G5B5
+                    ? (texel >> 15) * 255 : (texel >> 12) * 17);
             }
         return true;
     case AlphaFormat::Dxt1:
@@ -428,12 +419,13 @@ inline bool ReadAlphaMask(std::uint32_t format, const std::uint8_t* data, std::s
                 }
                 for (unsigned i = 0; i < 16; ++i) {
                     const std::uint32_t x = bx * 4 + (i & 3), y = by * 4 + (i >> 2);
-                    if (x < width && y < height && pass(alpha[i])) mask.Set(x, y);
+                    if (x < width && y < height) image.texels[y * width + x] = std::uint8_t(alpha[i]);
                 }
             }
         return true;
     }
     }
+    image = {};
     return false;
 }
 

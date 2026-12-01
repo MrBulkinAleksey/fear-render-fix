@@ -4760,15 +4760,14 @@ struct RtLink {
     std::vector<float> positions;
     std::vector<std::uint32_t> indices;
     std::vector<float> uvs;
-    // Alpha masks of the diffuse maps that alpha tested draws used, read while the draw had the texture bound
-    struct Mask {
+    // Alpha channels of the diffuse maps, read while the draw had the texture bound
+    struct AlphaTexture {
         UINT width = 0, height = 0;
         D3DFORMAT format = D3DFMT_UNKNOWN;
-        DWORD reference = 0;
         bool readable = false;
-        rt_scene::AlphaMask mask;
+        rt_scene::AlphaImage image;
     };
-    std::unordered_map<const void*, Mask> masks;
+    std::unordered_map<const void*, AlphaTexture> alphaTextures;
     unsigned payloads = 0, epochs = 0, lastGeometries = 0, lastInstances = 0, deferred = 0, lastSkinned = 0;
     unsigned alphaSent = 0, alphaUnreadable = 0;
     std::size_t lastBytes = 0;
@@ -4812,7 +4811,7 @@ void RtWritePayload()
         ++rtLink.epochs;
         rtLink.sent.clear();
         rtLink.level.clear();
-        rtLink.masks.clear();
+        rtLink.alphaTextures.clear();
     }
 
     constexpr std::size_t Budget = 4u << 20;
@@ -4824,15 +4823,15 @@ void RtWritePayload()
         if (!rt_scene::Extract(store, instance, rtLink.positions, rtLink.indices)) return false;
         auto vertexCount = std::uint32_t(rtLink.positions.size() / 3);
         const auto triangleCount = std::uint32_t(rtLink.indices.size() / 3);
-        // Alpha tested: its texture coordinates and its diffuse map's mask go along, or it is sent solid
-        const rt_scene::AlphaMask* mask = nullptr;
+        // Alpha tested: its texture coordinates and its diffuse map's alpha go along, or it is sent solid
+        const rt_scene::AlphaImage* alpha = nullptr;
         if (instance.alphaTexture) {
-            const auto found = rtLink.masks.find(instance.alphaTexture);
-            if (found != rtLink.masks.end() && found->second.readable && rt_scene::ExtractUvs(store, instance, rtLink.uvs))
-                mask = &found->second.mask;
+            const auto found = rtLink.alphaTextures.find(instance.alphaTexture);
+            if (found != rtLink.alphaTextures.end() && found->second.readable && rt_scene::ExtractUvs(store, instance, rtLink.uvs))
+                alpha = &found->second.image;
         }
-        if (mask) vertexCount |= rt_link::AlphaGeometry;
-        const auto bytes = rt_link::RecordBytes(vertexCount, triangleCount, mask ? mask->width : 0, mask ? mask->height : 0);
+        if (alpha) vertexCount |= rt_link::AlphaGeometry;
+        const auto bytes = rt_link::RecordBytes(vertexCount, triangleCount, alpha ? alpha->width : 0, alpha ? alpha->height : 0);
         if (rtLink.geometry.size() + bytes > Budget) {
             ++rtLink.deferred;
             return false;
@@ -4847,13 +4846,13 @@ void RtWritePayload()
         write += rtLink.positions.size() * sizeof(float);
         std::memcpy(write, rtLink.indices.data(), rtLink.indices.size() * sizeof(std::uint32_t));
         write += rtLink.indices.size() * sizeof(std::uint32_t);
-        if (mask) {
+        if (alpha) {
             std::memcpy(write, rtLink.uvs.data(), rtLink.uvs.size() * sizeof(float));
             write += rtLink.uvs.size() * sizeof(float);
-            const std::uint32_t size[2] = {mask->width, mask->height};
-            std::memcpy(write, size, sizeof(size));
-            write += sizeof(size);
-            std::memcpy(write, mask->bits.data(), mask->bits.size() * sizeof(std::uint32_t));
+            const rt_link::AlphaRecord alphaRecord{alpha->width, alpha->height, instance.alphaRef};
+            std::memcpy(write, &alphaRecord, sizeof(alphaRecord));
+            write += sizeof(alphaRecord);
+            std::memcpy(write, alpha->texels.data(), alpha->texels.size());
             ++rtLink.alphaSent;
         }
         rtLink.sent.insert(key);
@@ -5095,7 +5094,7 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     if (!instance.position.valid) ++rtGather.noPosition;
 
     // Alpha tested (Sikkmod's depth pass for alpha tested materials: AlphaTestEnable, the diffuse map's alpha against
-    // AlphaRef): the bound diffuse map's mask, read once a texture while the draw holds it
+    // AlphaRef): the bound diffuse map's alpha, read once a texture while the draw holds it
     DWORD alphaTest = FALSE;
     IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHATESTENABLE, &alphaTest);
     IDirect3DPixelShader9* pixelShader = nullptr;
@@ -5110,34 +5109,33 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
                 auto* map = reinterpret_cast<IDirect3DTexture9*>(texture);
                 D3DSURFACE_DESC top{};
                 IDirect3DTexture9_GetLevelDesc(map, 0, &top);
-                auto& entry = rtLink.masks[texture];
-                if (entry.width != top.Width || entry.height != top.Height || entry.format != top.Format || entry.reference != reference) {
-                    // The level no larger than the mask's side: the holes of fences and leaves survive that far down
+                auto& entry = rtLink.alphaTextures[texture];
+                if (entry.width != top.Width || entry.height != top.Height || entry.format != top.Format) {
+                    // Keep the first mip that fits the alpha image budget
                     entry = {};
                     entry.width = top.Width;
                     entry.height = top.Height;
                     entry.format = top.Format;
-                    entry.reference = reference;
                     const DWORD levels = IDirect3DTexture9_GetLevelCount(map);
                     DWORD level = 0;
                     D3DSURFACE_DESC desc = top;
-                    while (level + 1 < levels && (desc.Width > rt_link::MaxMaskSide || desc.Height > rt_link::MaxMaskSide)) {
+                    while (level + 1 < levels && (desc.Width > rt_link::MaxAlphaSide || desc.Height > rt_link::MaxAlphaSide)) {
                         ++level;
                         IDirect3DTexture9_GetLevelDesc(map, level, &desc);
                     }
                     D3DLOCKED_RECT locked{};
-                    if ((desc.Pool == D3DPOOL_MANAGED || desc.Pool == D3DPOOL_SYSTEMMEM) && desc.Width <= rt_link::MaxMaskSide &&
-                        desc.Height <= rt_link::MaxMaskSide &&
+                    if ((desc.Pool == D3DPOOL_MANAGED || desc.Pool == D3DPOOL_SYSTEMMEM) && desc.Width <= rt_link::MaxAlphaSide &&
+                        desc.Height <= rt_link::MaxAlphaSide &&
                         SUCCEEDED(IDirect3DTexture9_LockRect(map, level, &locked, nullptr, D3DLOCK_READONLY))) {
-                        entry.readable = rt_scene::ReadAlphaMask(std::uint32_t(desc.Format), static_cast<const std::uint8_t*>(locked.pBits),
-                            std::size_t(locked.Pitch), desc.Width, desc.Height, reference, entry.mask);
+                        entry.readable = locked.Pitch > 0 && rt_scene::ReadAlphaImage(std::uint32_t(desc.Format),
+                            static_cast<const std::uint8_t*>(locked.pBits), std::size_t(locked.Pitch), desc.Width, desc.Height, entry.image);
                         IDirect3DTexture9_UnlockRect(map, level);
                     }
                     if (!entry.readable) ++rtLink.alphaUnreadable;
                 }
                 if (entry.readable) {
                     instance.alphaTexture = texture;
-                    instance.alphaRef = reference;
+                    instance.alphaRef = reference & 0xff;
                 }
             }
             IDirect3DBaseTexture9_Release(texture);

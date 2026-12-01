@@ -261,15 +261,17 @@ public:
             const std::uint32_t flaggedVertices = record.vertexCount;
             record.triangleCount &= ~rt_link::DynamicGeometry;
             record.vertexCount &= ~rt_link::AlphaGeometry;
-            // An alpha tested record: its texture coordinates and mask after the indices
-            const std::size_t alphaAt = offset + sizeof(record) + std::size_t(record.vertexCount) * 12 + std::size_t(record.triangleCount) * 12;
-            std::uint32_t maskSize[2]{};
+            // An alpha tested record: its texture coordinates, alpha record and texels after the indices
+            const std::size_t uvAt = offset + sizeof(record) + std::size_t(record.vertexCount) * 12 + std::size_t(record.triangleCount) * 12;
+            rt_link::AlphaRecord alphaRecord{};
             if (alpha) {
-                if (alphaAt + std::size_t(record.triangleCount) * 24 + 8 > geometryBytes) break;
-                std::memcpy(maskSize, geometry + alphaAt + std::size_t(record.triangleCount) * 24, sizeof(maskSize));
-                if (!maskSize[0] || !maskSize[1] || maskSize[0] > rt_link::MaxMaskSide || maskSize[1] > rt_link::MaxMaskSide) break;
+                const std::size_t recordAt = uvAt + std::size_t(record.triangleCount) * 24;
+                if (recordAt + sizeof(alphaRecord) > geometryBytes) break;
+                std::memcpy(&alphaRecord, geometry + recordAt, sizeof(alphaRecord));
+                if (!alphaRecord.width || alphaRecord.width > rt_link::MaxAlphaSide ||
+                    !alphaRecord.height || alphaRecord.height > rt_link::MaxAlphaSide || alphaRecord.reference > 255) break;
             }
-            const std::size_t bytes = rt_link::RecordBytes(flaggedVertices, record.triangleCount, maskSize[0], maskSize[1]);
+            const std::size_t bytes = rt_link::RecordBytes(flaggedVertices, record.triangleCount, alphaRecord.width, alphaRecord.height);
             if (!record.vertexCount || !record.triangleCount || offset + bytes > geometryBytes) break;
             if (dynamic) {
                 // A character's pose of this payload: the last one goes once the GPU is past this payload
@@ -281,7 +283,7 @@ public:
                 dynamicSeen.push_back(record.key);
                 ++rebuilt;
             } else if (!blas_.contains(record.key)) {
-                const std::uint32_t alphaIndex = alpha ? AddAlpha(geometry + alphaAt, record.triangleCount, maskSize[0], maskSize[1]) : 0;
+                const std::uint32_t alphaIndex = alpha ? AddAlpha(geometry + uvAt, record.triangleCount, alphaRecord) : 0;
                 BuildBottom(record, geometry + offset + sizeof(record), false, alphaIndex);
                 ++built;
             }
@@ -406,7 +408,7 @@ private:
     // The table rt_trace.hlsl reads: t1 depth, t2 scene, then u0 occlusion, u1 output, u2 raw, u3 and u4 the
     // histories, u5 the game's occlusion, u6 raw bounce, u7 and u8 its histories, u9 the game's bounce
     // t3-t5 the alpha table, texture coordinates and masks (raw buffers)
-    enum Descriptor : unsigned { DepthRead, ColorRead, AlphaInfoRead, AlphaUvRead, AlphaMaskRead, OcclusionWrite, OutputWrite,
+    enum Descriptor : unsigned { DepthRead, ColorRead, AlphaInfoRead, AlphaUvRead, AlphaTexelsRead, OcclusionWrite, OutputWrite,
         RawWrite, HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce, DescriptorCount };
     static constexpr unsigned ReadDescriptors = 5;
 
@@ -467,10 +469,10 @@ private:
         // The alpha buffers and their raw views
         alphaInfo_ = Buffer(D3D12_HEAP_TYPE_DEFAULT, AlphaInfoBytes, D3D12_RESOURCE_STATE_COMMON, false);
         alphaUv_ = Buffer(D3D12_HEAP_TYPE_DEFAULT, AlphaUvBytes, D3D12_RESOURCE_STATE_COMMON, false);
-        alphaMask_ = Buffer(D3D12_HEAP_TYPE_DEFAULT, AlphaMaskBytes, D3D12_RESOURCE_STATE_COMMON, false);
+        alphaTexels_ = Buffer(D3D12_HEAP_TYPE_DEFAULT, AlphaTexelBytes, D3D12_RESOURCE_STATE_COMMON, false);
         RawView(alphaInfo_.Get(), AlphaInfoBytes, AlphaInfoRead);
         RawView(alphaUv_.Get(), AlphaUvBytes, AlphaUvRead);
-        RawView(alphaMask_.Get(), AlphaMaskBytes, AlphaMaskRead);
+        RawView(alphaTexels_.Get(), AlphaTexelBytes, AlphaTexelsRead);
 
         // The constants' ring, mapped for good
         constants_ = Buffer(D3D12_HEAP_TYPE_UPLOAD, ConstantEntries * 512, D3D12_RESOURCE_STATE_GENERIC_READ, false);
@@ -583,39 +585,41 @@ private:
         std::uint32_t alphaIndex = 0; // its alpha table entry plus one, 0 solid
     };
 
-    // The alpha tested geometries' texture coordinates (six floats a triangle), masks (bits in uint32 words) and
-    // their table (uint4: first texture coordinate, first mask word, mask width, height), appended this payload and
-    // copied into the GPU's buffers before the builds of it; all three start over with an epoch
-    static constexpr std::uint64_t AlphaInfoBytes = 65536ull * 16, AlphaUvBytes = 32ull << 20, AlphaMaskBytes = 8ull << 20;
+    // The alpha tested geometries' texture coordinates and alpha texels. The uint4 table holds the first
+    // texture coordinate, first texel word, texture width, and height packed with AlphaRef in the upper 16 bits.
+    // The buffers are appended as geometry arrives and start over at each epoch.
+    static constexpr std::uint64_t AlphaInfoBytes = 65536ull * 16, AlphaUvBytes = 32ull << 20, AlphaTexelBytes = 32ull << 20;
     struct AlphaStaging {
         std::vector<std::uint32_t> infos, uvs, words;
         std::uint64_t infoStart = 0, uvStart = 0, wordStart = 0;
         void clear() { infos.clear(); uvs.clear(); words.clear(); }
     } alphaStaging_;
     std::uint64_t alphaInfos_ = 0, alphaUvs_ = 0, alphaWords_ = 0;
-    ComPtr<ID3D12Resource> alphaInfo_, alphaUv_, alphaMask_;
+    ComPtr<ID3D12Resource> alphaInfo_, alphaUv_, alphaTexels_;
     D3D12_RESOURCE_STATES alphaState_ = D3D12_RESOURCE_STATE_COMMON;
 
     // The new entry's index plus one, or 0 (solid) once the buffers are full
-    std::uint32_t AddAlpha(const std::uint8_t* data, std::uint32_t triangles, std::uint32_t width, std::uint32_t height)
+    std::uint32_t AddAlpha(const std::uint8_t* data, std::uint32_t triangles, const rt_link::AlphaRecord& alpha)
     {
         if (!alphaInfo_) return 0;
-        const std::uint64_t uvCount = std::uint64_t(triangles) * 6, wordCount = rt_link::MaskWords(width, height);
+        const std::uint64_t uvCount = std::uint64_t(triangles) * 6;
+        const std::uint64_t wordCount = rt_link::AlphaWords(alpha.width, alpha.height);
         if ((alphaInfos_ + 1) * 16 > AlphaInfoBytes || (alphaUvs_ + uvCount) * 4 > AlphaUvBytes ||
-            (alphaWords_ + wordCount) * 4 > AlphaMaskBytes) return 0;
+            (alphaWords_ + wordCount) * 4 > AlphaTexelBytes) return 0;
         if (alphaStaging_.infos.empty()) {
             alphaStaging_.infoStart = alphaInfos_;
             alphaStaging_.uvStart = alphaUvs_;
             alphaStaging_.wordStart = alphaWords_;
         }
-        const std::uint32_t info[4] = {std::uint32_t(alphaUvs_), std::uint32_t(alphaWords_), width, height};
+        const std::uint32_t info[4] = {std::uint32_t(alphaUvs_), std::uint32_t(alphaWords_), alpha.width,
+            alpha.height | (alpha.reference << 16)};
         alphaStaging_.infos.insert(alphaStaging_.infos.end(), info, info + 4);
         const auto oldUvs = alphaStaging_.uvs.size();
         alphaStaging_.uvs.resize(oldUvs + uvCount);
         std::memcpy(alphaStaging_.uvs.data() + oldUvs, data, uvCount * 4);
         const auto oldWords = alphaStaging_.words.size();
         alphaStaging_.words.resize(oldWords + wordCount);
-        std::memcpy(alphaStaging_.words.data() + oldWords, data + uvCount * 4 + 8, wordCount * 4);
+        std::memcpy(alphaStaging_.words.data() + oldWords, data + uvCount * 4 + sizeof(alpha), wordCount * 4);
         alphaUvs_ += uvCount;
         alphaWords_ += wordCount;
         return std::uint32_t(++alphaInfos_);
@@ -636,7 +640,7 @@ private:
         std::memcpy(mapped + infoBytes + uvBytes, alphaStaging_.words.data(), wordBytes);
         upload->Unmap(0, nullptr);
         D3D12_RESOURCE_BARRIER barriers[3]{};
-        ID3D12Resource* targets[3] = {alphaInfo_.Get(), alphaUv_.Get(), alphaMask_.Get()};
+        ID3D12Resource* targets[3] = {alphaInfo_.Get(), alphaUv_.Get(), alphaTexels_.Get()};
         for (unsigned i = 0; i < 3; ++i) {
             barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             barriers[i].Transition = {targets[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, alphaState_, D3D12_RESOURCE_STATE_COPY_DEST};
@@ -644,7 +648,7 @@ private:
         if (alphaState_ != D3D12_RESOURCE_STATE_COPY_DEST) list_->ResourceBarrier(3, barriers);
         list_->CopyBufferRegion(alphaInfo_.Get(), alphaStaging_.infoStart * 16, upload.Get(), 0, infoBytes);
         list_->CopyBufferRegion(alphaUv_.Get(), alphaStaging_.uvStart * 4, upload.Get(), infoBytes, uvBytes);
-        list_->CopyBufferRegion(alphaMask_.Get(), alphaStaging_.wordStart * 4, upload.Get(), infoBytes + uvBytes, wordBytes);
+        list_->CopyBufferRegion(alphaTexels_.Get(), alphaStaging_.wordStart * 4, upload.Get(), infoBytes + uvBytes, wordBytes);
         for (unsigned i = 0; i < 3; ++i)
             barriers[i].Transition = {targets[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};

@@ -14,7 +14,7 @@
 namespace rt_link {
 
 constexpr std::uint32_t Magic = 0x31545246; // FRT1, little endian
-constexpr std::uint32_t Version = 1;
+constexpr std::uint32_t Version = 2;
 
 constexpr std::size_t HeaderBytes = 4096;
 constexpr std::size_t MaxInstances = 16384;
@@ -31,8 +31,8 @@ static_assert(sizeof(InstanceRecord) == 64);
 // Followed by vertexCount float3 positions (object space), then triangleCount * 3 uint32 indices into them; the next
 // record starts at the next multiple of 16 bytes. DynamicGeometry in triangleCount: a skinned character's pose of this
 // payload, rebuilt every time it comes; one that stops coming is dropped. AlphaGeometry in vertexCount: alpha tested,
-// the indices followed by six floats a triangle (its corners' texture coordinates), then the mask's width and height
-// (uint32 each) and its bits, one a texel, rows packed into uint32 words (ceil(width * height / 32) of them).
+// the indices followed by six floats a triangle (its corners' texture coordinates), an AlphaRecord, then one
+// byte of alpha per texel in row order, padded to the next uint32 boundary.
 struct GeometryRecord {
     std::uint64_t key;
     std::uint32_t vertexCount;
@@ -40,23 +40,31 @@ struct GeometryRecord {
 };
 static_assert(sizeof(GeometryRecord) == 16);
 
+struct AlphaRecord {
+    std::uint32_t width;
+    std::uint32_t height;
+    std::uint32_t reference;
+};
+static_assert(sizeof(AlphaRecord) == 12);
+
 constexpr std::uint32_t DynamicGeometry = 0x80000000u;
 constexpr std::uint32_t AlphaGeometry = 0x80000000u;
-constexpr std::uint32_t MaxMaskSide = 256;
+constexpr std::uint32_t MaxAlphaSide = 256;
 
-constexpr std::size_t MaskWords(std::uint32_t width, std::uint32_t height)
+constexpr std::size_t AlphaWords(std::uint32_t width, std::uint32_t height)
 {
-    return (std::size_t(width) * height + 31) / 32;
+    return (std::size_t(width) * height + 3) / 4;
 }
 
-// A record's size; for an alpha tested one, give its mask's size too
-constexpr std::size_t RecordBytes(std::uint32_t vertexCount, std::uint32_t triangleCount, std::uint32_t maskWidth = 0,
-    std::uint32_t maskHeight = 0)
+// A record's size; for an alpha tested one, give its alpha image's size too
+constexpr std::size_t RecordBytes(std::uint32_t vertexCount, std::uint32_t triangleCount, std::uint32_t alphaWidth = 0,
+    std::uint32_t alphaHeight = 0)
 {
     const bool alpha = (vertexCount & AlphaGeometry) != 0;
     vertexCount &= ~AlphaGeometry;
     triangleCount &= ~DynamicGeometry;
-    const std::size_t extra = alpha ? std::size_t(triangleCount) * 24 + 8 + MaskWords(maskWidth, maskHeight) * 4 : 0;
+    const std::size_t extra = alpha
+        ? std::size_t(triangleCount) * 24 + sizeof(AlphaRecord) + AlphaWords(alphaWidth, alphaHeight) * 4 : 0;
     return (sizeof(GeometryRecord) + std::size_t(vertexCount) * 12 + std::size_t(triangleCount) * 12 + extra + 15) & ~std::size_t(15);
 }
 

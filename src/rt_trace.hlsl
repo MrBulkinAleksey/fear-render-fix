@@ -42,11 +42,11 @@ cbuffer Constants : register(b0)
 RaytracingAccelerationStructure scene : register(t0);
 Texture2D<float> depth : register(t1);
 Texture2D<float4> sceneColor : register(t2);       // the scene before FSR, RGBA
-// Alpha tested geometries (InstanceID one up into the table): uint4 a geometry (its first texture coordinate, first
-// mask word, mask width, height), six floats a triangle, mask bits set where the texel is solid
+// Alpha tested geometry, indexed by InstanceID minus one (zero is solid). Each entry gives the first
+// UV, first texel word, width, and height packed with AlphaRef. UVs are six floats per triangle.
 ByteAddressBuffer alphaInfo : register(t3);
 ByteAddressBuffer alphaUv : register(t4);
-ByteAddressBuffer alphaMask : register(t5);
+ByteAddressBuffer alphaTexels : register(t5);
 RWTexture2D<float> occlusion : register(u0);       // the denoised occlusion
 RWTexture2D<unorm float4> outputBgra : register(u1);
 RWTexture2D<float> raw : register(u2);             // this frame's occlusion rays
@@ -106,17 +106,31 @@ float3 Hemisphere(float3 normal, float3 tangent, float3 bitangent, inout uint st
     return tangent * (radius * cos(angle)) + bitangent * (radius * sin(angle)) + normal * sqrt(1 - u);
 }
 
-// Whether a candidate hit on an alpha tested triangle is on its solid part
+float AlphaAt(uint firstWord, uint width, uint x, uint y)
+{
+    const uint texel = y * width + x;
+    return (alphaTexels.Load((firstWord + (texel >> 2)) * 4) >> ((texel & 3) * 8)) & 255;
+}
+
+// Filter before the comparison, as the depth shader does for wrapped diffuse maps.
 bool Solid(uint instance, uint primitive, float2 barycentrics)
 {
     if (instance == 0) return true;
     const uint4 info = alphaInfo.Load4((instance - 1) * 16);
     const uint at = (info.x + primitive * 6) * 4;
     const float2 a = asfloat(alphaUv.Load2(at)), b = asfloat(alphaUv.Load2(at + 8)), c = asfloat(alphaUv.Load2(at + 16));
-    const float2 uv = frac(a * (1 - barycentrics.x - barycentrics.y) + b * barycentrics.x + c * barycentrics.y);
-    const uint x = min(uint(uv.x * info.z), info.z - 1), y = min(uint(uv.y * info.w), info.w - 1);
-    const uint bit = y * info.z + x;
-    return (alphaMask.Load((info.y + (bit >> 5)) * 4) >> (bit & 31)) & 1;
+    const uint width = info.z, height = info.w & 0xffff;
+    const float2 uv = a * (1 - barycentrics.x - barycentrics.y) + b * barycentrics.x + c * barycentrics.y;
+    const float2 texel = frac(uv) * float2(width, height) - 0.5;
+    const int2 corner = int2(floor(texel));
+    const float2 weight = frac(texel);
+    const uint x = corner.x < 0 ? width - 1 : uint(corner.x);
+    const uint y = corner.y < 0 ? height - 1 : uint(corner.y);
+    const uint nextX = x + 1 == width ? 0 : x + 1;
+    const uint nextY = y + 1 == height ? 0 : y + 1;
+    const float top = lerp(AlphaAt(info.y, width, x, y), AlphaAt(info.y, width, nextX, y), weight.x);
+    const float bottom = lerp(AlphaAt(info.y, width, x, nextY), AlphaAt(info.y, width, nextX, nextY), weight.x);
+    return lerp(top, bottom, weight.y) > (info.w >> 16);
 }
 
 // Alpha tests a ray makes before it takes the next candidate as solid: dense foliage stays bounded
