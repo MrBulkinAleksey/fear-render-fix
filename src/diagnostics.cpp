@@ -1770,11 +1770,13 @@ void FinishPick()
 void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start,
     UINT count);
 void RtSceneEndFrame();
+void RtSceneSampleDraw(IDirect3DDevice9* device, UINT count);
 
 HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
 {
     LiveBeforeDraw(device);
     ProbeDraw(device);
+    RtSceneSampleDraw(device, count);
     const MotionDraw motionDraw(device, (std::uint64_t(type) << 56) ^ (std::uint64_t(start) << 24) ^ count);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
@@ -4634,33 +4636,80 @@ struct RtGather {
     unsigned noPosition = 0;     // draws whose declaration has no float3/float4 position in stream 0
     // Depth-pass draws seen since the last log line and why some were not taken
     unsigned depthDraws = 0, notTriangleList = 0, noBuffers = 0, noMatrix = 0;
+    // One frame every log interval: every indexed draw, to see which passes draw the level's big buffers
+    struct DrawSample {
+        const void* vertexBuffer;
+        std::uint64_t vertexShader, pixelShader;
+        std::uint32_t triangles;
+        bool depthPass;
+    };
+    bool sampling = false, sampleNext = false;
+    std::vector<DrawSample> samples;
 } rtGather;
 
-void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start,
-    UINT count)
+// Sikkmod's depth pass: its depth-encoding pixel shader, a known depth vertex shader, into the scene-sized depth
+// target, no blending. Sets the vertex shader's metadata and depth-scale register.
+bool DepthPassDraw(IDirect3DDevice9* device, const shader_bytecode::Metadata*& vertexMetadata, int& scaleRegister)
 {
-    if (!buffer_census::copyBuffers || !count || !LiveBackBuffer(device)) return;
     IDirect3DPixelShader9* pixel = nullptr;
-    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return false;
     UseShaderTable(device);
     // LookupShader takes the references; the device keeps both shaders alive through the draw
     const auto& pixelMetadata = LookupShader(pixel);
-    if (!pixelMetadata.depthEncodeRG || !pixelMetadata.depthEncodeBA) return;
+    if (!pixelMetadata.depthEncodeRG || !pixelMetadata.depthEncodeBA) return false;
     IDirect3DVertexShader9* vertexShader = nullptr;
-    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertexShader)) || !vertexShader) return;
-    const auto& vertexMetadata = LookupShader(vertexShader);
-    const int scaleRegister = object_motion::DepthScaleRegister(vertexMetadata.hash);
-    if (scaleRegister < 0 || vertexMetadata.objectToClip < 0) return;
+    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertexShader)) || !vertexShader) return false;
+    vertexMetadata = &LookupShader(vertexShader);
+    scaleRegister = object_motion::DepthScaleRegister(vertexMetadata->hash);
+    if (scaleRegister < 0 || vertexMetadata->objectToClip < 0) return false;
 
     IDirect3DSurface9* target = nullptr;
-    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return false;
     D3DSURFACE_DESC desc{};
     const HRESULT described = IDirect3DSurface9_GetDesc(target, &desc);
     IDirect3DSurface9_Release(target);
     DWORD blend = 0;
     IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend);
-    if (FAILED(described) || target == live.backBuffer || desc.Width != live.width || desc.Height != live.height ||
-        desc.Format != D3DFMT_A8R8G8B8 || blend) return;
+    return SUCCEEDED(described) && target != live.backBuffer && desc.Width == live.width && desc.Height == live.height &&
+        desc.Format == D3DFMT_A8R8G8B8 && !blend;
+}
+
+void SampleDraw(IDirect3DDevice9* device, UINT count, bool depthPass)
+{
+    if (rtGather.samples.size() >= 65536) return;
+    IDirect3DVertexBuffer9* buffer = nullptr;
+    UINT offset = 0, stride = 0;
+    IDirect3DDevice9_GetStreamSource(device, 0, &buffer, &offset, &stride);
+    if (buffer) IDirect3DVertexBuffer9_Release(buffer);
+    IDirect3DVertexShader9* vertexShader = nullptr;
+    IDirect3DPixelShader9* pixelShader = nullptr;
+    IDirect3DDevice9_GetVertexShader(device, &vertexShader);
+    IDirect3DDevice9_GetPixelShader(device, &pixelShader);
+    UseShaderTable(device);
+    const std::uint64_t vertexHash = vertexShader ? LookupShader(vertexShader).hash : 0;
+    const std::uint64_t pixelHash = pixelShader ? LookupShader(pixelShader).hash : 0;
+    rtGather.samples.push_back({buffer, vertexHash, pixelHash, count, depthPass});
+}
+
+// A draw without indices, only for the sampled frame
+void RtSceneSampleDraw(IDirect3DDevice9* device, UINT count)
+{
+    if (!rtGather.sampling || !count || !LiveBackBuffer(device)) return;
+    const shader_bytecode::Metadata* metadata = nullptr;
+    int scaleRegister = -1;
+    SampleDraw(device, count, DepthPassDraw(device, metadata, scaleRegister));
+}
+
+void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start,
+    UINT count)
+{
+    if (!buffer_census::copyBuffers || !count || !LiveBackBuffer(device)) return;
+    const shader_bytecode::Metadata* metadata = nullptr;
+    int scaleRegister = -1;
+    const bool depthPass = DepthPassDraw(device, metadata, scaleRegister);
+    if (rtGather.sampling) SampleDraw(device, count, depthPass);
+    if (!depthPass) return;
+    const auto& vertexMetadata = *metadata;
     ++rtGather.depthDraws;
     if (type != D3DPT_TRIANGLELIST) {
         ++rtGather.notTriangleList;
@@ -4738,12 +4787,54 @@ void RtSceneEndFrame()
         }
     }
     rtGather.noCamera += !camera;
+    if (rtGather.sampling) {
+        // Where the largest copies are drawn: by the depth pass or not, with which shaders
+        rtGather.sampling = false;
+        std::uint64_t allTriangles = 0, depthTriangles = 0;
+        for (const auto& sample : rtGather.samples) {
+            allTriangles += sample.triangles;
+            if (sample.depthPass) depthTriangles += sample.triangles;
+        }
+        Log("status stage=rt-scene-sample-frame draws=%zu triangles=%llu depth_pass_triangles=%llu",
+            rtGather.samples.size(), (unsigned long long)allTriangles, (unsigned long long)depthTriangles);
+        for (const auto& [buffer, size] : buffer_census::store.Largest(4)) {
+            unsigned draws = 0, depthDraws = 0;
+            std::uint64_t triangles = 0, depthTriangles = 0;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> shaders;
+            for (const auto& sample : rtGather.samples) {
+                if (sample.vertexBuffer != buffer) continue;
+                ++draws;
+                triangles += sample.triangles;
+                if (sample.depthPass) {
+                    ++depthDraws;
+                    depthTriangles += sample.triangles;
+                }
+                const std::pair pair{sample.vertexShader, sample.pixelShader};
+                if (shaders.size() < 6 && std::find(shaders.begin(), shaders.end(), pair) == shaders.end()) shaders.push_back(pair);
+            }
+            std::string names;
+            for (const auto& [vs, ps] : shaders) {
+                char text[48];
+                std::snprintf(text, sizeof(text), " %016llX/%016llX", (unsigned long long)vs, (unsigned long long)ps);
+                names += text;
+            }
+            Log("status stage=rt-scene-buffer kb=%zu draws=%u triangles=%llu depth_pass_draws=%u depth_pass_triangles=%llu "
+                "shaders(vs/ps):%s", size / 1024, draws, (unsigned long long)triangles, depthDraws,
+                (unsigned long long)depthTriangles, names.empty() ? " none" : names.c_str());
+        }
+        rtGather.samples.clear();
+    }
+    if (rtGather.sampleNext) {
+        rtGather.sampleNext = false;
+        rtGather.sampling = true;
+    }
     rtGather.last = rtGather.frame.Finish(buffer_census::store, camera ? &clipToWorld : nullptr);
     ++rtGather.frames;
 
     const ULONGLONG now = GetTickCount64();
     if (now - rtGather.lastLog < 10000 || !rtGather.depthDraws) return;
     rtGather.lastLog = now;
+    rtGather.sampleNext = true;
     Log("status stage=rt-scene-draws depth_pass=%u not_triangle_list=%u no_buffers=%u no_matrix=%u", rtGather.depthDraws,
         rtGather.notTriangleList, rtGather.noBuffers, rtGather.noMatrix);
     rtGather.depthDraws = rtGather.notTriangleList = rtGather.noBuffers = rtGather.noMatrix = 0;

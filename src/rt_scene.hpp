@@ -77,6 +77,19 @@ public:
         return f(a == copies_.end() ? nullptr : &a->second, b == copies_.end() ? nullptr : &b->second);
     }
 
+    // The n largest copies, largest first: buffer and size
+    std::vector<std::pair<const void*, std::size_t>> Largest(std::size_t n) const
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<std::pair<const void*, std::size_t>> all;
+        all.reserve(copies_.size());
+        for (const auto& [buffer, copy] : copies_) all.emplace_back(buffer, copy.bytes.size());
+        const auto count = std::min(n, all.size());
+        std::partial_sort(all.begin(), all.begin() + count, all.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        all.resize(count);
+        return all;
+    }
+
     std::size_t Bytes() const { std::lock_guard lock(mutex_); return bytes_; }
     std::size_t Count() const { std::lock_guard lock(mutex_); return copies_.size(); }
     std::uint64_t Generation() const { std::lock_guard lock(mutex_); return generation_; }
