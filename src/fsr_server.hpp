@@ -416,6 +416,8 @@ private:
         sharedTextures_[fsr_link::Output] = Texture2D(outputWidth, outputHeight, rgba, true, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::Occlusion] = Texture2D((width + 1) / 2, (height + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, true,
             true, D3D12_RESOURCE_STATE_COMMON);
+        sharedTextures_[fsr_link::Bounce] = Texture2D((width + 1) / 2, (height + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, true,
+            true, D3D12_RESOURCE_STATE_COMMON);
         constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         color_ = Texture2D(width, height, rgba, true, false, write);
         depth_ = Texture2D(width, height, DXGI_FORMAT_R32_FLOAT, true, false, write);
@@ -615,11 +617,12 @@ private:
         Transition(barriers[5], sharedMotion, read, common);
         list->ResourceBarrier(6, barriers);
 
-        // Ray-traced occlusion from the decoded depth, for now only while the game asks to see it
-        const std::uint32_t rtView = std::min<std::uint32_t>(shared_->rtView & 3, 3);
+        // Ray-traced occlusion and bounce from the decoded depth and the scene, while the game wants them or a view of them
+        const std::uint32_t rtView = std::min<std::uint32_t>(shared_->rtView & fsr_link::RtViewMask, 4);
         const bool rtForGame = (shared_->rtView & fsr_link::RtOcclusionForGame) != 0;
+        const bool bounceForGame = (shared_->rtView & fsr_link::RtBounceForGame) != 0;
         bool traced = false;
-        if ((rtView || rtForGame) && sceneView_ && scene_.Ready()) {
+        if ((rtView || rtForGame || bounceForGame) && sceneView_ && scene_.Ready()) {
             try {
                 const fsr_live::Matrix clipToWorld = fsr_live::Inverse(camera.viewProjection);
                 float matrix[4][4];
@@ -627,6 +630,7 @@ private:
                     for (unsigned col = 0; col < 4; ++col) matrix[row][col] = static_cast<float>(clipToWorld[row][col]);
                 rt_server::Scene::TraceSettings settings;
                 settings.view = rtView;
+                settings.bounce = bounceForGame || rtView == 4;
                 settings.jitterX = jitterX;
                 settings.jitterY = jitterY;
                 // The last frame's camera, for the occlusion's history
@@ -641,21 +645,22 @@ private:
                     }
                     for (unsigned i = 0; i < 3; ++i) settings.previousEye[i] = static_cast<float>(eye[i] / eye[3]);
                 }
-                // The game's copy of the occlusion, in the common state between frames like the other shared textures
+                // The game's copies, in the common state between frames like the other shared textures
                 ID3D12Resource* gameOcclusion = rtForGame && rtView != 3 ? sharedTextures_[fsr_link::Occlusion].Get() : nullptr;
-                const fsr_live::Matrix& toClip = camera.viewProjection;
-                for (unsigned col = 0; col < 4; ++col) settings.viewRow[col] = static_cast<float>(toClip[3][col]);
-                if (gameOcclusion) {
-                    D3D12_RESOURCE_BARRIER barrier;
-                    Transition(barrier, gameOcclusion, common, write);
-                    list->ResourceBarrier(1, &barrier);
-                }
-                traced = scene_.Trace(list, depth_.Get(), matrix, width_, height_, settings, gameOcclusion);
-                if (gameOcclusion) {
-                    D3D12_RESOURCE_BARRIER barrier;
-                    Transition(barrier, gameOcclusion, write, common);
-                    list->ResourceBarrier(1, &barrier);
-                }
+                ID3D12Resource* gameBounce = bounceForGame && rtView != 3 ? sharedTextures_[fsr_link::Bounce].Get() : nullptr;
+                for (unsigned row = 0; row < 4; ++row)
+                    for (unsigned col = 0; col < 4; ++col)
+                        settings.worldToClip[row][col] = static_cast<float>(camera.viewProjection[row][col]);
+                D3D12_RESOURCE_BARRIER handOver[2];
+                unsigned handed = 0;
+                for (ID3D12Resource* copy : {gameOcclusion, gameBounce})
+                    if (copy) Transition(handOver[handed++], copy, common, write);
+                if (handed) list->ResourceBarrier(handed, handOver);
+                traced = scene_.Trace(list, depth_.Get(), color_.Get(), matrix, width_, height_, settings, gameOcclusion, gameBounce);
+                handed = 0;
+                for (ID3D12Resource* copy : {gameOcclusion, gameBounce})
+                    if (copy) Transition(handOver[handed++], copy, write, common);
+                if (handed) list->ResourceBarrier(handed, handOver);
             } catch (const std::runtime_error&) {
             }
         }

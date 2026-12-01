@@ -82,6 +82,9 @@ inline std::atomic<int> rtViewStatus = -1;
 // rt-ao on|off: the traced occlusion in place of the screen-space one; rtAoStatus 1 on, 0 off, -1 ray tracing off
 inline std::atomic<int> rtAoRequest = -1;
 inline std::atomic<int> rtAoStatus = -1;
+// rt-bounce on|off: the traced bounce in place of the screen-space one, as rt-ao
+inline std::atomic<int> rtBounceRequest = -1;
+inline std::atomic<int> rtBounceStatus = -1;
 // indirect-ray: length, thickness, feedback; read by the render thread once ready
 inline std::array<float, 3> indirectRayTune{};
 inline std::atomic<bool> indirectRayTuneReady = false;
@@ -316,7 +319,7 @@ inline void SendStatus(SOCKET client, bool accepted, bool includeClouds = false)
         "\"contact_shadows\":%s,\"contact_shadow_draws\":%u,\"contact_shadow_lights\":%u,\"contact_shadow_light\":%s,"
         "\"indirect_light\":%s,\"reflection_filter\":%s,\"ambient_occlusion\":%s,\"temporal_noise\":%s,"
         "\"object_motion\":%s,\"detail_textures\":%s,\"screen_reflections\":%s,\"indirect_rays\":%s,\"rt_view\":%d,"
-        "\"rt_ao\":%d%s%s}",
+        "\"rt_ao\":%d,\"rt_bounce\":%d%s%s}",
         unsigned(GetCurrentProcessId()), phase, unsigned(capture >> 32), unsigned(capture), accepted ? "true" : "false",
         tick ? static_cast<long long>(GetTickCount() - tick) : -1ll,
         static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(imageBase)), imageSize,
@@ -325,7 +328,7 @@ inline void SendStatus(SOCKET client, bool accepted, bool includeClouds = false)
         lighting & 1 ? "true" : "false", lighting & 2 ? "true" : "false", lighting & 4 ? "true" : "false",
         lighting & 8 ? "true" : "false", lighting & 16 ? "true" : "false", lighting & 32 ? "true" : "false",
         lighting & 64 ? "true" : "false", lighting & 128 ? "true" : "false", rtViewStatus.load(std::memory_order_relaxed),
-        rtAoStatus.load(std::memory_order_relaxed), effectFields, cloudFields);
+        rtAoStatus.load(std::memory_order_relaxed), rtBounceStatus.load(std::memory_order_relaxed), effectFields, cloudFields);
     if (bytes > 0 && bytes < int(sizeof(json)) && SendHeader(client, static_cast<DWORD>(bytes))) {
         Send(client, json, static_cast<DWORD>(bytes));
     }
@@ -545,10 +548,13 @@ inline void Serve(SOCKET client)
                 effectsValueReady.store(true, std::memory_order_release);
                 SendStatus(client, true);
             }
+        } else if (command == "rt-bounce on" || command == "rt-bounce off") {
+            rtBounceRequest.store(command == "rt-bounce on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
         } else if (command == "rt-ao on" || command == "rt-ao off") {
             rtAoRequest.store(command == "rt-ao on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);
-        } else if (command.size() == 9 && command.starts_with("rt-view ") && command[8] >= '0' && command[8] <= '3') {
+        } else if (command.size() == 9 && command.starts_with("rt-view ") && command[8] >= '0' && command[8] <= '4') {
             rtViewRequest.store(command[8] - '0', std::memory_order_relaxed);
             SendStatus(client, true);
         } else if (command == "indirect-rays on" || command == "indirect-rays off") {

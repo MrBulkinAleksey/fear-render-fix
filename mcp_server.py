@@ -287,16 +287,27 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
     def live_set_rt_view(view: int) -> dict[str, Any]:
         """Show a ray-traced debug view over FSR's output: 0 off, 1 occlusion on the left half, 2 on the whole frame,
-        3 the alignment check (green where the traced scene lies on the depth, red nearer, yellow further, blue no hit).
-        Needs [RayTracing] Enabled and FSR on."""
-        if not 0 <= view <= 3:
-            raise ToolError("Use a view from 0 to 3")
+        3 the alignment check (green where the traced scene lies on the depth, red nearer, yellow further, blue no hit),
+        4 the traced bounce. Needs [RayTracing] Enabled and FSR on."""
+        if not 0 <= view <= 4:
+            raise ToolError("Use a view from 0 to 4")
         status = live_state(live_port)
         if "rt_view" not in status:
             raise ToolError("The running F.E.A.R. plugin needs an update to switch the ray-traced view")
         if status["rt_view"] < 0:
             raise ToolError("Ray tracing is off in the game: [RayTracing] Enabled = 1 and a restart")
         return live_state(live_port, f"rt-view {view}")
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
+    def live_set_rt_bounce(enabled: bool) -> dict[str, Any]:
+        """Use the ray-traced bounce in the game's image (on) or the screen-space one (off). Needs [RayTracing] Enabled,
+        FSR on and [Lighting] IndirectLight above 0."""
+        status = live_state(live_port)
+        if "rt_bounce" not in status:
+            raise ToolError("The running F.E.A.R. plugin needs an update to switch the ray-traced bounce")
+        if status["rt_bounce"] < 0:
+            raise ToolError("Ray tracing is off in the game: [RayTracing] Enabled = 1 and a restart")
+        return live_state(live_port, f"rt-bounce {'on' if enabled else 'off'}")
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
     def live_set_rt_ao(enabled: bool) -> dict[str, Any]:

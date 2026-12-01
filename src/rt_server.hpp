@@ -76,36 +76,49 @@ public:
         return true;
     }
 
-    // Ambient occlusion from the decoded depth (R32 device z, in a shader-readable state) at half its size, denoised
-    // over the frames (rt_trace.hlsl)
+    // Ambient occlusion and, with bounce, the light bounced in, from the decoded depth (R32 device z) and the scene
+    // (RGBA8, both at the render size in a shader-readable state), at half that size, denoised over the frames
+    // (rt_trace.hlsl)
     struct TraceSettings {
         float reach = 150.0f;   // game units: 1.5 m
         float bias = 1.0f;
         std::uint32_t rays = 8;
-        std::uint32_t view = 1;   // 3: the alignment check instead of occlusion
+        std::uint32_t view = 1;   // 3: the alignment check instead of occlusion, 4: the bounce shown
+        bool bounce = false;
+        float bounceReach = 400.0f;
+        std::uint32_t bounceRays = 4;
         float jitterX = 0, jitterY = 0; // the frame's shift in render pixels, x right and y down
         bool historyValid = false;      // false after a camera cut
+        float worldToClip[4][4]{};
         float previousWorldToClip[4][4]{};
         float previousEye[3]{};
-        float viewRow[4]{};             // the last row of world to clip: a point's view depth (clip w)
     };
 
-    // gameOcclusion, if given, also gets the result with its view depth (fsr_link::Occlusion), in the unordered-access state
-    bool Trace(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, const float clipToWorld[4][4], std::uint32_t width,
-        std::uint32_t height, const TraceSettings& settings, ID3D12Resource* gameOcclusion = nullptr)
+    // gameOcclusion and gameBounce, if given, also get the results with their view depth (fsr_link::Occlusion and
+    // Bounce), in the unordered-access state
+    bool Trace(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, ID3D12Resource* color, const float clipToWorld[4][4],
+        std::uint32_t width, std::uint32_t height, const TraceSettings& settings, ID3D12Resource* gameOcclusion = nullptr,
+        ID3D12Resource* gameBounce = nullptr)
     {
-        if (!built_ || !depth || !width || !height) return false;
+        if (!built_ || !depth || !color || !width || !height) return false;
         const std::uint32_t traceWidth = (width + 1) / 2, traceHeight = (height + 1) / 2;
         bool fresh = false;
         if (!occlusion_ || traceWidth != traceWidth_ || traceHeight != traceHeight_) {
+            constexpr auto half4 = DXGI_FORMAT_R16G16B16A16_FLOAT;
             occlusion_ = Texture(traceWidth, traceHeight, DXGI_FORMAT_R16_FLOAT);
             raw_ = Texture(traceWidth, traceHeight, DXGI_FORMAT_R16_FLOAT);
-            history_[0] = Texture(traceWidth, traceHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
-            history_[1] = Texture(traceWidth, traceHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            history_[0] = Texture(traceWidth, traceHeight, half4);
+            history_[1] = Texture(traceWidth, traceHeight, half4);
+            bounceRaw_ = Texture(traceWidth, traceHeight, half4);
+            bounce_[0] = Texture(traceWidth, traceHeight, half4);
+            bounce_[1] = Texture(traceWidth, traceHeight, half4);
             WriteView(occlusion_.Get(), DXGI_FORMAT_R16_FLOAT, OcclusionWrite);
             WriteView(raw_.Get(), DXGI_FORMAT_R16_FLOAT, RawWrite);
-            WriteView(history_[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, HistoryA);
-            WriteView(history_[1].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, HistoryB);
+            WriteView(history_[0].Get(), half4, HistoryA);
+            WriteView(history_[1].Get(), half4, HistoryB);
+            WriteView(bounceRaw_.Get(), half4, BounceRaw);
+            WriteView(bounce_[0].Get(), half4, BounceA);
+            WriteView(bounce_[1].Get(), half4, BounceB);
             traceWidth_ = traceWidth;
             traceHeight_ = traceHeight;
             fresh = true;
@@ -114,18 +127,26 @@ public:
             WriteView(gameOcclusion, DXGI_FORMAT_R16G16B16A16_FLOAT, GameOcclusion);
             gameView_ = gameOcclusion;
         }
+        if (gameBounce != gameBounceView_) {
+            WriteView(gameBounce, DXGI_FORMAT_R16G16B16A16_FLOAT, GameBounce);
+            gameBounceView_ = gameBounce;
+        }
         if (depth != depthView_) {
-            D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-            view.Format = DXGI_FORMAT_R32_FLOAT;
-            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            view.Texture2D.MipLevels = 1;
-            device_->CreateShaderResourceView(depth, &view, Cpu(DepthRead));
+            ReadView(depth, DXGI_FORMAT_R32_FLOAT, DepthRead);
             depthView_ = depth;
         }
+        if (color != colorView_) {
+            ReadView(color, DXGI_FORMAT_R8G8B8A8_UNORM, ColorRead);
+            colorView_ = color;
+        }
+        // The bounce's history starts over when it was not kept up
+        const bool bounceFresh = settings.bounce && !bounceKept_;
+        bounceKept_ = settings.bounce && settings.view != 3;
 
         TraceConstants constants{};
         std::memcpy(constants.clipToWorld, clipToWorld, sizeof(constants.clipToWorld));
+        std::memcpy(constants.worldToClip, settings.worldToClip, sizeof(constants.worldToClip));
+        std::memcpy(constants.previousWorldToClip, settings.previousWorldToClip, sizeof(constants.previousWorldToClip));
         constants.renderSize[0] = width;
         constants.renderSize[1] = height;
         constants.traceSize[0] = traceWidth;
@@ -136,14 +157,15 @@ public:
         constants.bias = settings.bias;
         constants.rays = settings.rays;
         // A view 3 frame writes no history: the next occlusion frame starts over
-        constants.historyValid = settings.historyValid && !fresh && historyFrames_ > 0 && settings.view != 3;
+        constants.historyValid = settings.historyValid && !fresh && !bounceFresh && historyFrames_ > 0 && settings.view != 3;
         constants.jitter[0] = settings.jitterX;
         constants.jitter[1] = settings.jitterY;
         constants.parity = parity_;
-        constants.writeGame = gameOcclusion ? 1u : 0u;
-        std::memcpy(constants.viewRow, settings.viewRow, sizeof(constants.viewRow));
-        std::memcpy(constants.previousWorldToClip, settings.previousWorldToClip, sizeof(constants.previousWorldToClip));
+        constants.writeGame = (gameOcclusion ? 1u : 0u) | (gameBounce && settings.bounce ? 2u : 0u);
         std::memcpy(constants.previousEye, settings.previousEye, sizeof(constants.previousEye));
+        constants.wantBounce = settings.bounce ? 1u : 0u;
+        constants.bounceReach = settings.bounceReach;
+        constants.bounceRays = settings.bounceRays;
         Bind(list, constants);
         const UINT groupsX = (traceWidth + 7) / 8, groupsY = (traceHeight + 7) / 8;
         list->SetPipelineState(trace_.Get());
@@ -164,8 +186,8 @@ public:
         return true;
     }
 
-    // The last Trace's result over an output in the unordered-access state: view 1 its left half, 2 all of it,
-    // 3 the alignment check
+    // The last Trace's result over an output in the unordered-access state: view 1 the occlusion on its left half,
+    // 2 on all of it, 3 the alignment check, 4 the bounce
     void Show(ID3D12GraphicsCommandList* list, ID3D12Resource* output, std::uint32_t width, std::uint32_t height, std::uint32_t view)
     {
         if (!occlusion_ || !output) return;
@@ -339,8 +361,11 @@ public:
 private:
     static constexpr unsigned Slots = 3;
 
+    // rt_trace.hlsl's cbuffer, register for register; in an upload ring, one 512-byte entry a Bind
     struct TraceConstants {
         float clipToWorld[4][4];
+        float worldToClip[4][4];
+        float previousWorldToClip[4][4];
         std::uint32_t renderSize[2];
         std::uint32_t traceSize[2];
         std::uint32_t outputSize[2];
@@ -353,33 +378,34 @@ private:
         float jitter[2];
         std::uint32_t parity;
         std::uint32_t writeGame;
-        float previousWorldToClip[4][4];
         float previousEye[3];
-        float padding2;
-        float viewRow[4];
+        std::uint32_t wantBounce;
+        float bounceReach;
+        std::uint32_t bounceRays;
+        float padding[2];
     };
-    // Root constants, the scene's root view (2) and the table (1) within the 64 DWORDs a root signature may hold
-    static_assert(sizeof(TraceConstants) == 56 * 4 && sizeof(TraceConstants) / 4 + 3 <= 64);
+    static_assert(sizeof(TraceConstants) == 18 * 16 && sizeof(TraceConstants) <= 512);
+    static constexpr unsigned ConstantEntries = 64;
 
-    // The table rt_trace.hlsl reads: t1 depth, then u0 occlusion, u1 output, u2 raw, u3 and u4 the two histories, u5 the
-    // game's copy
-    enum Descriptor : unsigned { DepthRead, OcclusionWrite, OutputWrite, RawWrite, HistoryA, HistoryB, GameOcclusion,
-        DescriptorCount };
+    // The table rt_trace.hlsl reads: t1 depth, t2 scene, then u0 occlusion, u1 output, u2 raw, u3 and u4 the
+    // histories, u5 the game's occlusion, u6 raw bounce, u7 and u8 its histories, u9 the game's bounce
+    enum Descriptor : unsigned { DepthRead, ColorRead, OcclusionWrite, OutputWrite, RawWrite, HistoryA, HistoryB, GameOcclusion,
+        BounceRaw, BounceA, BounceB, GameBounce, DescriptorCount };
 
     void CreateTracing()
     {
         D3D12_DESCRIPTOR_RANGE ranges[2]{};
         ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        ranges[0].NumDescriptors = 1;
+        ranges[0].NumDescriptors = 2;
         ranges[0].BaseShaderRegister = 1;
         ranges[0].OffsetInDescriptorsFromTableStart = 0;
         ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-        ranges[1].NumDescriptors = 6;
+        ranges[1].NumDescriptors = 10;
         ranges[1].BaseShaderRegister = 0;
-        ranges[1].OffsetInDescriptorsFromTableStart = 1;
+        ranges[1].OffsetInDescriptorsFromTableStart = 2;
         D3D12_ROOT_PARAMETER parameters[3]{};
-        parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        parameters[0].Constants.Num32BitValues = sizeof(TraceConstants) / 4;
+        parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        parameters[0].Descriptor.ShaderRegister = 0;
         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
         parameters[1].Descriptor.ShaderRegister = 0;
         parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -412,18 +438,18 @@ private:
         Check(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(heap_.GetAddressOf())), "Create the ray tracing descriptor heap");
         descriptorSize_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         // Null views until the real ones are known: the table is bound whole
-        D3D12_SHADER_RESOURCE_VIEW_DESC nullRead{};
-        nullRead.Format = DXGI_FORMAT_R32_FLOAT;
-        nullRead.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        nullRead.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        nullRead.Texture2D.MipLevels = 1;
-        device_->CreateShaderResourceView(nullptr, &nullRead, Cpu(DepthRead));
+        ReadView(nullptr, DXGI_FORMAT_R32_FLOAT, DepthRead);
+        ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ColorRead);
         WriteView(nullptr, DXGI_FORMAT_R16_FLOAT, OcclusionWrite);
         WriteView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, OutputWrite);
         WriteView(nullptr, DXGI_FORMAT_R16_FLOAT, RawWrite);
-        WriteView(nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, HistoryA);
-        WriteView(nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, HistoryB);
-        WriteView(nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, GameOcclusion);
+        for (auto index : {HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce})
+            WriteView(nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, index);
+
+        // The constants' ring, mapped for good
+        constants_ = Buffer(D3D12_HEAP_TYPE_UPLOAD, ConstantEntries * 512, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+        const D3D12_RANGE none{0, 0};
+        Check(constants_->Map(0, &none, reinterpret_cast<void**>(&constantsMap_)), "Map the ray tracing constants");
 
         // The passes load from the 16-bit textures they write: one channel is always allowed, four need this
         D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
@@ -455,12 +481,25 @@ private:
         list->ResourceBarrier(1, &barrier);
     }
 
+    void ReadView(ID3D12Resource* resource, DXGI_FORMAT format, Descriptor index)
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = format;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Texture2D.MipLevels = 1;
+        device_->CreateShaderResourceView(resource, &view, Cpu(index));
+    }
+
+    // The next entry of the ring: a few entries a frame, 64 of them, far more than the frames the GPU is behind
     void Bind(ID3D12GraphicsCommandList* list, const TraceConstants& constants)
     {
+        const unsigned entry = constantEntry_++ % ConstantEntries;
+        std::memcpy(constantsMap_ + entry * 512, &constants, sizeof(constants));
         ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRootSignature(root_.Get());
-        list->SetComputeRoot32BitConstants(0, sizeof(constants) / 4, &constants, 0);
+        list->SetComputeRootConstantBufferView(0, constants_->GetGPUVirtualAddress() + entry * 512);
         list->SetComputeRootShaderResourceView(1, tlas_->GetGPUVirtualAddress());
         list->SetComputeRootDescriptorTable(2, heap_->GetGPUDescriptorHandleForHeapStart());
     }
@@ -488,12 +527,18 @@ private:
     ComPtr<ID3D12PipelineState> trace_, temporal_, spatial_, show_;
     ComPtr<ID3D12DescriptorHeap> heap_;
     UINT descriptorSize_ = 0;
-    ComPtr<ID3D12Resource> occlusion_, raw_, history_[2];
+    ComPtr<ID3D12Resource> occlusion_, raw_, history_[2], bounceRaw_, bounce_[2];
+    ComPtr<ID3D12Resource> constants_;
+    std::uint8_t* constantsMap_ = nullptr;
+    unsigned constantEntry_ = 0;
+    bool bounceKept_ = false;
     std::uint32_t parity_ = 0, historyFrames_ = 0;
     std::uint32_t traceWidth_ = 0, traceHeight_ = 0, traceFrame_ = 0;
     ID3D12Resource* depthView_ = nullptr;
     ID3D12Resource* outputView_ = nullptr;
     ID3D12Resource* gameView_ = nullptr;
+    ID3D12Resource* gameBounceView_ = nullptr;
+    ID3D12Resource* colorView_ = nullptr;
 
     struct Bottom {
         ComPtr<ID3D12Resource> result;

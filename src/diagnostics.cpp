@@ -161,14 +161,18 @@ bool fsrKeyWasDown = false;
 bool anisotropyKeyWasDown = false;
 bool contactKeyWasDown = false;
 bool cloudsKeyWasDown = false;
-// The ray-traced occlusion over FSR's output: 0 off, 1 left half, 2 whole frame, 3 the alignment check; Ctrl+Shift+F5 steps
+// The ray-traced views over FSR's output: 0 off, 1 occlusion left half, 2 whole frame, 3 the alignment check, 4 the
+// bounce; Ctrl+Shift+F5 steps
 std::uint32_t rtView = 0;
 bool rtViewKeyWasDown = false;
 bool rtEnabled = false; // [RayTracing] Enabled, as buffer_census::copyBuffers further down
 bool rtAmbientOcclusion = false; // [RayTracing] AmbientOcclusion: the traced occlusion takes the screen-space one's place
+bool rtBounce = false; // [RayTracing] Bounce: the traced bounce takes the screen-space one's place
 IDirect3DTexture9* RtOcclusionForFrame(IDirect3DDevice9* device);
+IDirect3DTexture9* RtBounceForFrame(IDirect3DDevice9* device);
 IDirect3DTexture9* RtOcclusionToApply(UINT width, UINT height);
-void RtOcclusionCopied(bool copied);
+IDirect3DTexture9* RtBounceToApply(UINT width, UINT height);
+void RtCopied(bool occlusion, bool bounce);
 bool requestSeen = false;
 ReplayCapture replayCapture;
 std::array<MaterialSample, 32> materialSamples;
@@ -1036,7 +1040,10 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[first + indirect.history]));
         return pass(1, indirect.surfaces[first + written], indirect.width, indirect.height);
     };
-    if (bounce && indirectRays) {
+    // The helper's ray-traced bounce of the last frame stands in for the screen-space trace when it is there
+    IDirect3DTexture9* tracedBounce = bounce ? RtBounceToApply(indirect.width, indirect.height) : nullptr;
+    if (tracedBounce) {
+    } else if (bounce && indirectRays) {
         // The rays read last frame's bounce where they hit (Temporal.y says whether it is valid)
         original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[indirect.history]));
         result = effect(4, 0);
@@ -1049,7 +1056,8 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     if (SUCCEEDED(result) && occlusion && !traced) result = effect(3, 3);
     if (SUCCEEDED(result)) {
         // An effect that is off reads nothing: its strength is 0 in the constants
-        original.SetTexture(device, 3, bounce ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[written]) : nullptr);
+        original.SetTexture(device, 3, tracedBounce ? reinterpret_cast<IDirect3DBaseTexture9*>(tracedBounce) :
+            bounce ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[written]) : nullptr);
         original.SetTexture(device, 5, traced ? reinterpret_cast<IDirect3DBaseTexture9*>(traced) :
             occlusion ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[3 + written]) : nullptr);
         result = pass(2, source, desc.Width, desc.Height);
@@ -3984,9 +3992,10 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
     IDirect3DTexture9* objectMotion = motion.written && motion.texture && motion.width == live.width &&
         motion.height == live.height ? motion.texture : nullptr;
     IDirect3DTexture9* rtOcclusion = RtOcclusionForFrame(device);
+    IDirect3DTexture9* rtBounced = RtBounceForFrame(device);
     live.bridge->Flush();
-    const bool submitted = live.bridge->SubmitFrame(source, SceneDepth(), objectMotion, target, value, rtOcclusion);
-    RtOcclusionCopied(submitted && rtOcclusion);
+    const bool submitted = live.bridge->SubmitFrame(source, SceneDepth(), objectMotion, target, value, rtOcclusion, rtBounced);
+    RtCopied(submitted && rtOcclusion, submitted && rtBounced);
     if (scaled) IDirect3DSurface9_Release(target);
     if (!submitted) {
         static unsigned reported = 0;
@@ -4010,7 +4019,8 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
     shared.jitterX = live.jitterPixels[0];
     shared.jitterY = live.jitterPixels[1];
     shared.objectMotion = objectMotion != nullptr;
-    shared.rtView = (rtEnabled ? rtView : 0) | (rtOcclusion ? fsr_link::RtOcclusionForGame : 0);
+    shared.rtView = (rtEnabled ? rtView : 0) | (rtOcclusion ? fsr_link::RtOcclusionForGame : 0) |
+        (rtBounced ? fsr_link::RtBounceForGame : 0);
     if (!live.helper.Post(fsr_link::Command::Evaluate)) {
         LiveFail("evaluate", live.helper.failure, static_cast<long>(live.helper.error));
         return;
@@ -4335,7 +4345,7 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
         rtView = std::uint32_t(rtViewRequested);
         Log("status stage=rt-view view=%u source=live", rtView);
     } else if (rtViewKeyDown && !rtViewKeyWasDown && foreground == GetCurrentProcessId() && rtEnabled) {
-        rtView = (rtView + 1) % 4;
+        rtView = (rtView + 1) % 5;
         Log("status stage=rt-view view=%u", rtView);
     }
     rtViewKeyWasDown = rtViewKeyDown;
@@ -4346,6 +4356,12 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
         Log("status stage=rt-ao enabled=%d source=live", rtAmbientOcclusion);
     }
     live_server::rtAoStatus.store(rtEnabled ? int(rtAmbientOcclusion) : -1, std::memory_order_relaxed);
+    if (const int on = live_server::rtBounceRequest.exchange(-1, std::memory_order_relaxed); on >= 0 && rtEnabled &&
+        bool(on) != rtBounce) {
+        rtBounce = on != 0;
+        Log("status stage=rt-bounce enabled=%d source=live", rtBounce);
+    }
+    live_server::rtBounceStatus.store(rtEnabled ? int(rtBounce) : -1, std::memory_order_relaxed);
     const bool keyPressed = keyDown && !keyWasDown;
     const bool replayKeyPressed = replayKeyDown && !replayKeyWasDown;
     keyWasDown = keyDown;
@@ -4879,65 +4895,89 @@ void RtWritePayload()
     rtLink.lastBytes = rtLink.geometry.size();
 }
 
-// The game's copy of the helper's ray-traced occlusion (fsr_link::Occlusion): A16B16G16R16F at half the render size,
-// written with each frame's FSR output and read by the next frame's indirect light in place of the screen-space trace
-struct RtOcclusion {
+// The game's copies of the helper's ray-traced occlusion and bounce (fsr_link::Occlusion, Bounce): A16B16G16R16F at
+// half the render size, written with each frame's FSR output and read by the next frame's indirect light in place of
+// its own screen-space occlusion and bounce
+struct RtCopy {
+    const char* name;
     IDirect3DTexture9* texture = nullptr;
     IDirect3DDevice9* device = nullptr;
     UINT width = 0, height = 0;
     unsigned copies = 0;     // frames copied in a row; 0 while none is fit to read
     bool failed = false;
-} rtOcclusion;
+};
+RtCopy rtOcclusion{"occlusion"}, rtBounceCopy{"bounce"};
 
-void ReleaseRtOcclusion()
+void ReleaseRtCopy(RtCopy& copy)
 {
-    if (rtOcclusion.texture) IDirect3DTexture9_Release(rtOcclusion.texture);
-    rtOcclusion.texture = nullptr;
-    rtOcclusion.copies = 0;
+    if (copy.texture) IDirect3DTexture9_Release(copy.texture);
+    copy.texture = nullptr;
+    copy.copies = 0;
 }
 
-// The texture this frame's copy goes into, or nullptr: off, the helper without a scene yet, or no texture
-IDirect3DTexture9* RtOcclusionForFrame(IDirect3DDevice9* device)
+// The texture this frame's copy goes into, or nullptr: not wanted, the helper without a scene yet, or no texture
+IDirect3DTexture9* RtCopyForFrame(RtCopy& copy, IDirect3DDevice9* device, bool wanted)
 {
-    bool ready = rtAmbientOcclusion && rtLink.view && !rtOcclusion.failed;
+    bool ready = wanted && rtLink.view && !copy.failed;
     if (ready) {
         const auto& header = *reinterpret_cast<const rt_link::Header*>(rtLink.view);
         ready = header.state == rt_link::State::Ready && header.instancesBuilt > 0;
     }
     if (!ready) {
-        rtOcclusion.copies = 0;
+        copy.copies = 0;
         return nullptr;
     }
     const UINT width = (live.width + 1) / 2, height = (live.height + 1) / 2;
-    if (rtOcclusion.device != device || rtOcclusion.width != width || rtOcclusion.height != height) ReleaseRtOcclusion();
-    if (!rtOcclusion.texture) {
+    if (copy.device != device || copy.width != width || copy.height != height) ReleaseRtCopy(copy);
+    if (!copy.texture) {
         const HRESULT created = IDirect3DDevice9_CreateTexture(device, width, height, 1, D3DUSAGE_RENDERTARGET,
-            D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &rtOcclusion.texture, nullptr);
+            D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &copy.texture, nullptr);
         if (FAILED(created)) {
-            Log("error stage=rt-occlusion-texture hresult=0x%08X", unsigned(created));
-            rtOcclusion.texture = nullptr;
-            rtOcclusion.failed = true;
+            Log("error stage=rt-copy-texture name=%s hresult=0x%08X", copy.name, unsigned(created));
+            copy.texture = nullptr;
+            copy.failed = true;
             return nullptr;
         }
-        rtOcclusion.device = device;
-        rtOcclusion.width = width;
-        rtOcclusion.height = height;
-        Log("status stage=rt-occlusion size=%ux%u", width, height);
+        copy.device = device;
+        copy.width = width;
+        copy.height = height;
+        Log("status stage=rt-copy name=%s size=%ux%u", copy.name, width, height);
     }
-    return rtOcclusion.texture;
+    return copy.texture;
 }
 
-void RtOcclusionCopied(bool copied)
+IDirect3DTexture9* RtOcclusionForFrame(IDirect3DDevice9* device)
 {
-    rtOcclusion.copies = copied ? rtOcclusion.copies + 1 : 0;
+    return RtCopyForFrame(rtOcclusion, device, rtAmbientOcclusion);
 }
 
-// The last frame's traced occlusion for the indirect light at this half size, once a copy has landed
-IDirect3DTexture9* RtOcclusionToApply(UINT width, UINT height)
+IDirect3DTexture9* RtBounceForFrame(IDirect3DDevice9* device)
+{
+    return RtCopyForFrame(rtBounceCopy, device, rtBounce);
+}
+
+void RtCopied(bool occlusion, bool bounce)
+{
+    rtOcclusion.copies = occlusion ? rtOcclusion.copies + 1 : 0;
+    rtBounceCopy.copies = bounce ? rtBounceCopy.copies + 1 : 0;
+}
+
+// The last frame's copy for the indirect light at this half size, once one has landed
+IDirect3DTexture9* RtCopyToApply(const RtCopy& copy, bool wanted, UINT width, UINT height)
 {
     // The copy of a frame is queued behind the helper's work: two frames in, the first has surely landed
-    if (!rtAmbientOcclusion || rtOcclusion.copies < 2 || rtOcclusion.width != width || rtOcclusion.height != height) return nullptr;
-    return rtOcclusion.texture;
+    if (!wanted || copy.copies < 2 || copy.width != width || copy.height != height) return nullptr;
+    return copy.texture;
+}
+
+IDirect3DTexture9* RtOcclusionToApply(UINT width, UINT height)
+{
+    return RtCopyToApply(rtOcclusion, rtAmbientOcclusion, width, height);
+}
+
+IDirect3DTexture9* RtBounceToApply(UINT width, UINT height)
+{
+    return RtCopyToApply(rtBounceCopy, rtBounce, width, height);
 }
 
 // A draw without indices, only for the sampled frame
@@ -5307,9 +5347,10 @@ DWORD WINAPI Initialize(void* self)
         buffer_census::copyBuffers = GetPrivateProfileIntW(L"RayTracing", L"Enabled", 0, path) != 0;
         rtEnabled = buffer_census::copyBuffers;
         rtAmbientOcclusion = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"AmbientOcclusion", 0, path) != 0;
-        rtView = std::min<UINT>(GetPrivateProfileIntW(L"RayTracing", L"DebugView", 0, path), 3);
-        Log("status stage=rt-settings enabled=%d ambient_occlusion=%d debug_view=%u toggle=Ctrl+Shift+F5", buffer_census::copyBuffers,
-            rtAmbientOcclusion, rtView);
+        rtView = std::min<UINT>(GetPrivateProfileIntW(L"RayTracing", L"DebugView", 0, path), 4);
+        rtBounce = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Bounce", 0, path) != 0;
+        Log("status stage=rt-settings enabled=%d ambient_occlusion=%d bounce=%d debug_view=%u toggle=Ctrl+Shift+F5",
+            buffer_census::copyBuffers, rtAmbientOcclusion, rtBounce, rtView);
         GetPrivateProfileStringW(L"Lighting", L"IndirectLight", L"8", sharpness, 32, path);
         const float indirect = std::wcstof(sharpness, nullptr);
         indirectLightEnabled = std::isfinite(indirect) && indirect > 0.0f;

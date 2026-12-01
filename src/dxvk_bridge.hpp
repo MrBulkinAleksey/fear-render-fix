@@ -224,7 +224,7 @@ public:
         ReleaseImports();
         bool ok = true;
         for (unsigned i = 0; i < fsr_link::TextureCount && ok; ++i) {
-            const bool output = i == fsr_link::Output, occlusion = i == fsr_link::Occlusion;
+            const bool output = i == fsr_link::Output, occlusion = i == fsr_link::Occlusion || i == fsr_link::Bounce;
             ok = ImportImage(images_[i], reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.textureHandles[i])),
                 output ? outputWidth : occlusion ? (width + 1) / 2 : width, output ? outputHeight : occlusion ? (height + 1) / 2 : height,
                 occlusion ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM);
@@ -260,18 +260,23 @@ public:
     // objectMotion may be null: the helper then uses the camera's motion everywhere.
     // occlusion, if given (A16B16G16R16F at half the render size), gets the helper's ray-traced occlusion of this frame
     // with the output.
+    // bounce likewise gets its bounced light.
     template <typename Surface, typename Texture>
     bool SubmitFrame(Surface* scene, Texture* packedDepth, Texture* objectMotion, Surface* target, uint64_t value,
-        Texture* occlusion = nullptr)
+        Texture* occlusion = nullptr, Texture* bounce = nullptr)
     {
-        GameImage color, depth, moving, destination, occluded;
+        GameImage color, depth, moving, destination, occluded, bounced;
         if (!GetGameImage(scene, color) || !GetGameImage(packedDepth, depth) || !GetGameImage(target, destination) ||
-            (objectMotion && !GetGameImage(objectMotion, moving)) || (occlusion && !GetGameImage(occlusion, occluded))) {
+            (objectMotion && !GetGameImage(objectMotion, moving)) || (occlusion && !GetGameImage(occlusion, occluded)) ||
+            (bounce && !GetGameImage(bounce, bounced))) {
             return Fail("game-image-lookup");
         }
-        if (occlusion && (occluded.info.format != VK_FORMAT_R16G16B16A16_SFLOAT || occluded.info.extent.width != (width_ + 1) / 2 ||
-                occluded.info.extent.height != (height_ + 1) / 2)) {
-            result = static_cast<int>(occluded.info.format);
+        const auto halfSize = [&](const GameImage& image) {
+            return image.info.format == VK_FORMAT_R16G16B16A16_SFLOAT && image.info.extent.width == (width_ + 1) / 2 &&
+                image.info.extent.height == (height_ + 1) / 2;
+        };
+        if ((occlusion && !halfSize(occluded)) || (bounce && !halfSize(bounced))) {
+            result = static_cast<int>(occlusion && !halfSize(occluded) ? occluded.info.format : bounced.info.format);
             return Fail("game-occlusion-format");
         }
         if (!Matches(color, width_, height_) || !Matches(depth, width_, height_) ||
@@ -318,39 +323,45 @@ public:
         Begin(output);
         const VkImage shared = images_[fsr_link::Output].image;
         const VkImage sharedOcclusion = images_[fsr_link::Occlusion].image;
-        VkImageMemoryBarrier take[4] = {
+        const VkImage sharedBounce = images_[fsr_link::Bounce].image;
+        VkImageMemoryBarrier take[6] = {
             ImageBarrier(shared, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
                 VK_QUEUE_FAMILY_EXTERNAL, queueFamily_),
             ImageBarrier(destination.image, destination.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT),
         };
-        VkImageMemoryBarrier give[4] = {
+        VkImageMemoryBarrier give[6] = {
             ImageBarrier(shared, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, 0,
                 queueFamily_, VK_QUEUE_FAMILY_EXTERNAL),
             ImageBarrier(destination.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, destination.layout,
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT),
         };
         uint32_t barriers = 2;
-        if (occlusion) {
-            take[2] = ImageBarrier(sharedOcclusion, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
+        const auto addCopy = [&](VkImage shared, const GameImage& game) {
+            take[barriers] = ImageBarrier(shared, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
                 VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_EXTERNAL, queueFamily_);
-            take[3] = ImageBarrier(occluded.image, occluded.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-            give[2] = ImageBarrier(sharedOcclusion, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+            give[barriers++] = ImageBarrier(shared, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                 VK_ACCESS_TRANSFER_READ_BIT, 0, queueFamily_, VK_QUEUE_FAMILY_EXTERNAL);
-            give[3] = ImageBarrier(occluded.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, occluded.layout,
+            take[barriers] = ImageBarrier(game.image, game.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            give[barriers++] = ImageBarrier(game.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, game.layout,
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-            barriers = 4;
-        }
+        };
+        if (occlusion) addCopy(sharedOcclusion, occluded);
+        if (bounce) addCopy(sharedBounce, bounced);
         vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
             0, nullptr, barriers, take);
         const VkImageCopy outputCopy = FullCopy(outputWidth_, outputHeight_);
         vk_.vkCmdCopyImage(output, shared, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination.image,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &outputCopy);
+        const VkImageCopy halfCopy = FullCopy((width_ + 1) / 2, (height_ + 1) / 2);
         if (occlusion) {
-            const VkImageCopy occlusionCopy = FullCopy((width_ + 1) / 2, (height_ + 1) / 2);
             vk_.vkCmdCopyImage(output, sharedOcclusion, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, occluded.image,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &occlusionCopy);
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &halfCopy);
+        }
+        if (bounce) {
+            vk_.vkCmdCopyImage(output, sharedBounce, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, bounced.image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &halfCopy);
         }
         vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
             0, nullptr, barriers, give);

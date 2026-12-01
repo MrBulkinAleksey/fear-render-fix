@@ -16,19 +16,22 @@
 namespace fsr_link {
 
 constexpr std::uint32_t Magic = 0x314b4c46; // FLK1, little endian
-constexpr std::uint32_t Version = 5;
+constexpr std::uint32_t Version = 6;
 
 enum class Command : std::uint32_t { None, Configure, Evaluate, Shutdown };
 enum class Status : std::uint32_t { Pending, Ok, Failed };
 
 // Shared textures. All but Occlusion are R8G8B8A8_UNORM holding the bytes of D3D9's A8R8G8B8/X8R8G8B8, so B is in the
 // red channel: Vulkan copies between the two 32-bit formats byte for byte. ObjectMotion holds object_motion.hlsl's
-// encoding. Occlusion is R16G16B16A16_FLOAT at half the render size ((width + 1) / 2): the ray-traced ambient
-// occlusion in .r and the view depth in .a, as the game's own occlusion history holds them (D3D9 A16B16G16R16F).
-enum Texture : unsigned { Color, PackedDepth, ObjectMotion, Output, Occlusion, TextureCount };
+// encoding. Occlusion and Bounce are R16G16B16A16_FLOAT at half the render size ((width + 1) / 2): the ray-traced
+// ambient occlusion in .r, the bounced light in .rgb, the view depth in .a, as the game's own occlusion and bounce
+// histories hold them (D3D9 A16B16G16R16F).
+enum Texture : unsigned { Color, PackedDepth, ObjectMotion, Output, Occlusion, Bounce, TextureCount };
 
-// Bits of Shared::rtView beside the debug view (0-3): the helper traces the occlusion for the game
-constexpr std::uint32_t RtOcclusionForGame = 4;
+// Shared::rtView: the debug view in its low three bits (0-4), and what the helper traces for the game
+constexpr std::uint32_t RtViewMask = 7;
+constexpr std::uint32_t RtOcclusionForGame = 8;
+constexpr std::uint32_t RtBounceForGame = 16;
 
 struct Shared {
     // Written once by the game before the helper starts
@@ -65,13 +68,14 @@ struct Shared {
     float jitterY;
     std::uint32_t objectMotion;   // Evaluate: ObjectMotion holds this frame's moving objects
     std::uint32_t rtView;         // Evaluate: 1 the ray-traced occlusion over the left half of the output, 2 over all of it,
-                                  // 3 the alignment check; RtOcclusionForGame: the occlusion into Occlusion as well
+                                  // 3 the alignment check, 4 the bounce; RtOcclusionForGame, RtBounceForGame: into the
+                                  // shared Occlusion, Bounce as well
 };
 
 // The same layout in the 32-bit plugin and the 64-bit helper
 static_assert(offsetof(Shared, fenceValue) == 56 && offsetof(Shared, camera) == 64);
 static_assert(offsetof(Shared, responseSerial) == 180 && offsetof(Shared, textureHandles) == 192);
-static_assert(offsetof(Shared, message) == 248 && offsetof(Shared, jitterX) == 504 && offsetof(Shared, objectMotion) == 512 &&
-    sizeof(Shared) == 520);
+static_assert(offsetof(Shared, message) == 256 && offsetof(Shared, jitterX) == 512 && offsetof(Shared, objectMotion) == 520 &&
+    sizeof(Shared) == 528);
 
 } // namespace fsr_link
