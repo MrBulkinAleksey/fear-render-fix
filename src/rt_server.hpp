@@ -3,7 +3,7 @@
 // The helper's ray-traced scene (see rt_link.hpp): a bottom-level acceleration structure for each geometry the game
 // sends, built once, and a top-level one over the frame's instances, built on every payload. Its own command lists on
 // the helper's queue, ahead of the FSR work of the same Evaluate; nothing waits for the GPU but a slot reused after
-// three payloads or an epoch change. Nothing is traced yet.
+// three payloads or an epoch change. Trace and Show record into the FSR helper's own list of the same Evaluate.
 
 #include <windows.h>
 #include <d3d12.h>
@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "rt_link.hpp"
+#include "rt_trace.h"
 
 namespace rt_server {
 
@@ -69,9 +70,93 @@ public:
         tlas_ = Buffer(D3D12_HEAP_TYPE_DEFAULT, prebuild.ResultDataMaxSizeInBytes,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true);
         tlasScratch_ = Buffer(D3D12_HEAP_TYPE_DEFAULT, prebuild.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+        CreateTracing();
         log_("Ray tracing: DXR 1.1, top level %.1f MB for %zu instances", double(prebuild.ResultDataMaxSizeInBytes) / 1048576.0,
             rt_link::MaxInstances);
         return true;
+    }
+
+    // Ambient occlusion from the decoded depth (R32 device z, in a shader-readable state) at half its size
+    struct TraceSettings {
+        float reach = 150.0f;   // game units: 1.5 m
+        float bias = 1.0f;
+        std::uint32_t rays = 8;
+    };
+
+    bool Trace(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, const float clipToWorld[4][4], std::uint32_t width,
+        std::uint32_t height, const TraceSettings& settings)
+    {
+        if (!built_ || !depth || !width || !height) return false;
+        const std::uint32_t traceWidth = (width + 1) / 2, traceHeight = (height + 1) / 2;
+        if (!occlusion_ || traceWidth != traceWidth_ || traceHeight != traceHeight_) {
+            occlusion_ = Texture(traceWidth, traceHeight, DXGI_FORMAT_R16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            occlusionState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            traceWidth_ = traceWidth;
+            traceHeight_ = traceHeight;
+            depthView_ = nullptr;
+        }
+        if (depth != depthView_) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+            view.Format = DXGI_FORMAT_R32_FLOAT;
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            view.Texture2D.MipLevels = 1;
+            device_->CreateShaderResourceView(depth, &view, Cpu(DepthRead));
+            view.Format = DXGI_FORMAT_R16_FLOAT;
+            device_->CreateShaderResourceView(occlusion_.Get(), &view, Cpu(OcclusionRead));
+            D3D12_UNORDERED_ACCESS_VIEW_DESC write{};
+            write.Format = DXGI_FORMAT_R16_FLOAT;
+            write.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device_->CreateUnorderedAccessView(occlusion_.Get(), nullptr, &write, Cpu(OcclusionWrite));
+            depthView_ = depth;
+        }
+        if (occlusionState_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            Transition(list, occlusion_.Get(), occlusionState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            occlusionState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+
+        TraceConstants constants{};
+        for (unsigned r = 0; r < 4; ++r)
+            for (unsigned c = 0; c < 4; ++c) constants.clipToWorld[r][c] = clipToWorld[r][c];
+        constants.renderSize[0] = width;
+        constants.renderSize[1] = height;
+        constants.traceSize[0] = traceWidth;
+        constants.traceSize[1] = traceHeight;
+        constants.frame = ++traceFrame_;
+        constants.reach = settings.reach;
+        constants.bias = settings.bias;
+        constants.rays = settings.rays;
+        Bind(list, constants);
+        list->SetPipelineState(trace_.Get());
+        list->Dispatch((traceWidth + 7) / 8, (traceHeight + 7) / 8, 1);
+        return true;
+    }
+
+    // The last Trace's occlusion over an output in the unordered-access state: view 1 its left half, 2 all of it
+    void Show(ID3D12GraphicsCommandList* list, ID3D12Resource* output, std::uint32_t width, std::uint32_t height, std::uint32_t view)
+    {
+        if (!occlusion_ || !output) return;
+        if (output != outputView_) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC write{};
+            write.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            write.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device_->CreateUnorderedAccessView(output, nullptr, &write, Cpu(OutputWrite));
+            outputView_ = output;
+        }
+        Transition(list, occlusion_.Get(), occlusionState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        occlusionState_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        barrier.UAV.pResource = output;
+        list->ResourceBarrier(1, &barrier);
+
+        TraceConstants constants{};
+        constants.outputSize[0] = width;
+        constants.outputSize[1] = height;
+        constants.view = view;
+        Bind(list, constants);
+        list->SetPipelineState(show_.Get());
+        list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
     }
 
     ~Scene()
@@ -204,6 +289,146 @@ public:
 
 private:
     static constexpr unsigned Slots = 3;
+
+    struct TraceConstants {
+        float clipToWorld[4][4];
+        std::uint32_t renderSize[2];
+        std::uint32_t traceSize[2];
+        std::uint32_t outputSize[2];
+        std::uint32_t frame;
+        std::uint32_t view;
+        float reach;
+        float bias;
+        std::uint32_t rays;
+        std::uint32_t padding;
+    };
+    static_assert(sizeof(TraceConstants) == 28 * 4);
+
+    // The table rt_trace.hlsl reads: t1 depth, t2 occlusion, then u0 occlusion, u1 output
+    enum Descriptor : unsigned { DepthRead, OcclusionRead, OcclusionWrite, OutputWrite, DescriptorCount };
+
+    void CreateTracing()
+    {
+        D3D12_DESCRIPTOR_RANGE ranges[2]{};
+        ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        ranges[0].NumDescriptors = 2;
+        ranges[0].BaseShaderRegister = 1;
+        ranges[0].OffsetInDescriptorsFromTableStart = 0;
+        ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        ranges[1].NumDescriptors = 2;
+        ranges[1].BaseShaderRegister = 0;
+        ranges[1].OffsetInDescriptorsFromTableStart = 2;
+        D3D12_ROOT_PARAMETER parameters[3]{};
+        parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        parameters[0].Constants.Num32BitValues = sizeof(TraceConstants) / 4;
+        parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        parameters[1].Descriptor.ShaderRegister = 0;
+        parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameters[2].DescriptorTable.NumDescriptorRanges = 2;
+        parameters[2].DescriptorTable.pDescriptorRanges = ranges;
+        D3D12_STATIC_SAMPLER_DESC sampler{};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MaxLOD = D3D12_FLOAT32_MAX;
+        sampler.ShaderRegister = 0;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC desc{};
+        desc.NumParameters = 3;
+        desc.pParameters = parameters;
+        desc.NumStaticSamplers = 1;
+        desc.pStaticSamplers = &sampler;
+        ComPtr<ID3DBlob> blob, errors;
+        if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, blob.GetAddressOf(), errors.GetAddressOf()))) {
+            throw std::runtime_error(errors ? static_cast<const char*>(errors->GetBufferPointer()) : "Serialize the ray tracing root signature");
+        }
+        Check(device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(root_.GetAddressOf())),
+            "Create the ray tracing root signature");
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
+        pipeline.pRootSignature = root_.Get();
+        pipeline.CS = {RtTraceShader, sizeof(RtTraceShader)};
+        Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(trace_.GetAddressOf())), "Create the trace pipeline");
+        pipeline.CS = {RtShowShader, sizeof(RtShowShader)};
+        Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(show_.GetAddressOf())), "Create the show pipeline");
+
+        D3D12_DESCRIPTOR_HEAP_DESC heap{};
+        heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        heap.NumDescriptors = DescriptorCount;
+        heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        Check(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(heap_.GetAddressOf())), "Create the ray tracing descriptor heap");
+        descriptorSize_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        // Null views until the real ones are known: the table is bound whole
+        D3D12_SHADER_RESOURCE_VIEW_DESC nullRead{};
+        nullRead.Format = DXGI_FORMAT_R16_FLOAT;
+        nullRead.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        nullRead.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        nullRead.Texture2D.MipLevels = 1;
+        device_->CreateShaderResourceView(nullptr, &nullRead, Cpu(DepthRead));
+        device_->CreateShaderResourceView(nullptr, &nullRead, Cpu(OcclusionRead));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC nullWrite{};
+        nullWrite.Format = DXGI_FORMAT_R16_FLOAT;
+        nullWrite.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device_->CreateUnorderedAccessView(nullptr, nullptr, &nullWrite, Cpu(OcclusionWrite));
+        nullWrite.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        device_->CreateUnorderedAccessView(nullptr, nullptr, &nullWrite, Cpu(OutputWrite));
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE Cpu(Descriptor index) const
+    {
+        auto handle = heap_->GetCPUDescriptorHandleForHeapStart();
+        handle.ptr += SIZE_T(index) * descriptorSize_;
+        return handle;
+    }
+
+    void Bind(ID3D12GraphicsCommandList* list, const TraceConstants& constants)
+    {
+        ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(root_.Get());
+        list->SetComputeRoot32BitConstants(0, sizeof(constants) / 4, &constants, 0);
+        list->SetComputeRootShaderResourceView(1, tlas_->GetGPUVirtualAddress());
+        list->SetComputeRootDescriptorTable(2, heap_->GetGPUDescriptorHandleForHeapStart());
+    }
+
+    static void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
+        D3D12_RESOURCE_STATES after)
+    {
+        if (before == after) return;
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = resource;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = before;
+        barrier.Transition.StateAfter = after;
+        list->ResourceBarrier(1, &barrier);
+    }
+
+    ComPtr<ID3D12Resource> Texture(std::uint32_t width, std::uint32_t height, DXGI_FORMAT format, D3D12_RESOURCE_STATES state)
+    {
+        const D3D12_HEAP_PROPERTIES properties{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = width;
+        desc.Height = height;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        ComPtr<ID3D12Resource> resource;
+        Check(device_->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+            IID_PPV_ARGS(resource.GetAddressOf())), "Create texture");
+        return resource;
+    }
+
+    ComPtr<ID3D12RootSignature> root_;
+    ComPtr<ID3D12PipelineState> trace_, show_;
+    ComPtr<ID3D12DescriptorHeap> heap_;
+    UINT descriptorSize_ = 0;
+    ComPtr<ID3D12Resource> occlusion_;
+    D3D12_RESOURCE_STATES occlusionState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    std::uint32_t traceWidth_ = 0, traceHeight_ = 0, traceFrame_ = 0;
+    ID3D12Resource* depthView_ = nullptr;
+    ID3D12Resource* outputView_ = nullptr;
 
     struct Bottom {
         ComPtr<ID3D12Resource> result;

@@ -52,6 +52,19 @@ def main() -> None:
         shaders.append(header.read_text())
     (output / "fsr_prepare.h").write_text("#pragma once\n" + "\n".join(shaders))
 
+    # The ray-traced passes: inline ray queries need shader model 6.5, so dxc from the same Windows SDK (it signs
+    # the DXIL with the dxil.dll beside it)
+    dxc = shutil.which("dxc")
+    if not dxc:
+        raise FileNotFoundError("dxc.exe from the Windows SDK is not on PATH")
+    traced = []
+    for entry in ("Trace", "Show"):
+        header = output / f"rt_{entry}.h"
+        subprocess.run([dxc, "-nologo", "-T", "cs_6_5", "-E", entry, "-O3", "-WX", "-Vn", f"Rt{entry}Shader",
+                        "-Fh", str(header), str(repo / "src/rt_trace.hlsl")], check=True)
+        traced.append(header.read_text())
+    (output / "rt_trace.h").write_text("#pragma once\n" + "\n".join(traced))
+
     executable = output / "FEAR.FsrReplay.exe"
     subprocess.run([
         "cl", "/nologo", "/std:c++20", "/EHsc", "/O2", "/W4", "/utf-8", "/MT",

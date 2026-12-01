@@ -613,6 +613,20 @@ private:
         Transition(barriers[5], sharedMotion, read, common);
         list->ResourceBarrier(6, barriers);
 
+        // Ray-traced occlusion from the decoded depth, for now only while the game asks to see it
+        const std::uint32_t rtView = std::min<std::uint32_t>(shared_->rtView, 2);
+        bool traced = false;
+        if (rtView && sceneView_ && scene_.Ready()) {
+            try {
+                const fsr_live::Matrix clipToWorld = fsr_live::Inverse(camera.viewProjection);
+                float matrix[4][4];
+                for (unsigned row = 0; row < 4; ++row)
+                    for (unsigned col = 0; col < 4; ++col) matrix[row][col] = static_cast<float>(clipToWorld[row][col]);
+                traced = scene_.Trace(list, depth_.Get(), matrix, width_, height_, {});
+            } catch (const std::runtime_error&) {
+            }
+        }
+
         upscaler_.Dispatch(list, color_.Get(), depth_.Get(), motion_.Get(), upscaled_.Get(),
             {width_, height_, outputWidth_, outputHeight_, static_cast<float>(camera.nearPlane), static_cast<float>(camera.farPlane),
                 static_cast<float>(camera.verticalFov), frameTime > 0 && frameTime < 250 ? frameTime : 1000.0f / 60, sharpness, reset,
@@ -633,6 +647,7 @@ private:
         list->SetComputeRootDescriptorTable(2, Gpu(SharedOutputWrite));
         list->SetPipelineState(finish_.Get());
         list->Dispatch((outputWidth_ + 7) / 8, (outputHeight_ + 7) / 8, 1);
+        if (traced) scene_.Show(list, sharedOutput, outputWidth_, outputHeight_, rtView);
 
         Transition(barriers[0], upscaled_.Get(), read, write);
         Transition(barriers[1], sharedOutput, write, common);
