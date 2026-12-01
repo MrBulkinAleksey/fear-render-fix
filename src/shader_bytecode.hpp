@@ -44,6 +44,7 @@ struct Metadata {
     std::uint16_t materialSamplers = 0;
     std::uint16_t textureSamplers = 0; // every material texture, the mip bias's slots
     int diffuseSampler = -1;
+    int emissiveSampler = -1;
     int normalSampler = -1;
     int specularSampler = -1;
     bool skinned = false; // a vertex shader with bones (mModelObjectNodes): characters, the arms and weapon in hand
@@ -90,6 +91,7 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
         if (registerSet == 3 && slot < 16 && registerCount == 1) {
             if (!std::strcmp(name, "sDepthMapSampler")) result.depthSampler = slot;
             if (!std::strcmp(name, "sDiffuseMapSampler")) result.diffuseSampler = slot;
+            if (!std::strcmp(name, "sEmissiveMapSampler")) result.emissiveSampler = slot;
             if (!std::strcmp(name, "sNormalMapSampler")) result.normalSampler = slot;
             if (!std::strcmp(name, "sSpecularMapSampler")) result.specularSampler = slot;
             if (!std::strcmp(name, "sSpotProjector_LightMapSampler")) result.spotSampler = slot;

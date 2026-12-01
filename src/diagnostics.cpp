@@ -4021,7 +4021,8 @@ void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const R
     live.sceneCopied = true;
 }
 
-void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source);
+IDirect3DTexture9* CopyNativeColor(IDirect3DDevice9* device, IDirect3DSurface9* source);
+void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* nativeColor);
 void ApplyEffects(IDirect3DDevice9* device, IDirect3DSurface9* source);
 void ApplyEffectsAfterUpscale(IDirect3DDevice9* device, IDirect3DSurface9* source);
 
@@ -4030,6 +4031,9 @@ void LiveSceneEnd(IDirect3DDevice9* device)
 {
     live.sceneCopied = false;
     IDirect3DSurface9* source = live.backBuffer;
+    const bool liveActive = LiveActive();
+    auto* nativeColor = liveActive && live.packedDepth && live.cameraSeen &&
+        (rtBounce || rtReflections || rtView == 4 || rtView == 5) ? CopyNativeColor(device, source) : nullptr;
     // While the effects run they take the place of our indirect light and ambient occlusion
     const bool takeOver = EffectsTakeOver();
     const bool bounce = indirectLightEnabled, occlusion = occlusionEnabled;
@@ -4038,7 +4042,7 @@ void LiveSceneEnd(IDirect3DDevice9* device)
     indirectLightEnabled = bounce;
     occlusionEnabled = occlusion;
     ApplyEffects(device, source);
-    if (LiveActive()) LiveEvaluate(device, source);
+    if (liveActive) LiveEvaluate(device, source, nativeColor);
     else live.evaluated = true;
     if (!LiveWroteOutput() && casStrength > 0.0f) ApplySceneFilter(device, source);
     ApplyEffectsAfterUpscale(device, source);
@@ -4101,7 +4105,7 @@ void LiveBeforePresent(IDirect3DDevice9* device)
     if (live.sceneCopied && !live.evaluated && ScenePostProcessing()) LiveSceneEnd(device);
 }
 
-void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
+void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* nativeColor)
 {
     live.evaluated = true;
     if (!live.packedDepth || !live.cameraSeen) {
@@ -4138,7 +4142,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
     auto* reflectionNormals = (rtReflection || rtView == 5) && gbufferTargets.specularWritten ? gbufferTargets.textures[0] : nullptr;
     live.bridge->Flush();
     const bool submitted = live.bridge->SubmitFrame(source, SceneDepth(), objectMotion, target, value,
-        {rtOcclusion, rtBounced, rtReflection, rtShadows}, reflectionNormals);
+        {rtOcclusion, rtBounced, rtReflection, rtShadows}, reflectionNormals, nativeColor);
     RtCopied(submitted && rtOcclusion, submitted && rtBounced, submitted && rtReflection, submitted && rtShadows);
     if (scaled) IDirect3DSurface9_Release(target);
     if (!submitted) {
@@ -4167,7 +4171,8 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
         (rtBounced ? fsr_link::RtBounceForGame : 0) | (rtReflection ? fsr_link::RtReflectionForGame : 0) |
         (rtShadows ? fsr_link::RtLampShadowsForGame : 0) | (rtLampLight ? fsr_link::RtLampLight : 0) |
         (reflectionNormals ? fsr_link::RtReflectionNormals : 0) |
-        (reflectionNormals && gbufferTargets.specularSrgb ? fsr_link::RtReflectionNormalsSrgb : 0);
+        (reflectionNormals && gbufferTargets.specularSrgb ? fsr_link::RtReflectionNormalsSrgb : 0) |
+        (nativeColor ? fsr_link::RtNativeColor : 0);
     if (!live.helper.Post(fsr_link::Command::Evaluate)) {
         LiveFail("evaluate", live.helper.failure, static_cast<long>(live.helper.error));
         return;
@@ -4931,14 +4936,18 @@ struct RtLink {
         rt_link::TextureRecord record{};
         std::vector<std::uint32_t> pixels;
     };
+    struct Material {
+        std::uint32_t diffuse = 0, emissive = 0;
+        bool operator==(const Material&) const = default;
+    };
     struct MaterialRange {
         UINT start, triangles;
-        std::uint32_t texture;
+        Material material;
     };
     std::unordered_map<std::uint32_t, ColorTexture> textures;
     std::unordered_map<std::uint64_t, std::vector<MaterialRange>> materials;
     std::unordered_set<std::uint32_t> sentTextures;
-    std::unordered_map<std::uint64_t, std::uint32_t> boundMaterials;
+    std::unordered_map<std::uint64_t, Material> boundMaterials;
     std::vector<std::uint8_t> texturePayload, materialPayload;
     std::uint32_t nextTexture = 0;
     std::size_t textureCacheBytes = 0;
@@ -5051,34 +5060,35 @@ bool QueueRtTexture(std::uint32_t id)
 
 void QueueRtMaterial(const rt_scene::Instance& instance, std::uint64_t key, const rt_scene::Store& store)
 {
-    if (!instance.hasUv || (!rtReflections && !rtLampLight)) return;
+    if (!instance.hasUv || (!rtBounce && !rtReflections && !rtLampLight && rtView != 4 && rtView != 5)) return;
     const auto group = rtLink.materials.find(rt_scene::MaterialRangeKey(instance));
     if (group == rtLink.materials.end()) return;
     const auto end = std::uint64_t(instance.startIndex) + 3ull * instance.triangleCount;
-    std::uint32_t texture = 0;
+    RtLink::Material material;
     UINT span = 0;
     for (const auto& range : group->second) {
         if (range.start > instance.startIndex || std::uint64_t(range.start) + 3ull * range.triangles < end) continue;
         if (!span || range.triangles < span) {
-            texture = range.texture;
+            material = range.material;
             span = range.triangles;
-        } else if (range.triangles == span && texture != range.texture) {
-            texture = 0;
+        } else if (range.triangles == span && material != range.material) {
+            material = {};
         }
     }
-    if (!texture) return;
+    if (!material.diffuse && !material.emissive) return;
     const auto bound = rtLink.boundMaterials.find(key);
-    if (bound != rtLink.boundMaterials.end() && bound->second == texture) return;
+    if (bound != rtLink.boundMaterials.end() && bound->second == material) return;
     const auto start = rtLink.materialPayload.size();
     const auto bytes = std::size_t(instance.triangleCount) * 24;
-    if (start + sizeof(rt_link::MaterialRecord) + bytes > rt_link::MaterialBytes || !QueueRtTexture(texture) ||
+    if (start + sizeof(rt_link::MaterialRecord) + bytes > rt_link::MaterialBytes ||
+        (material.emissive && !QueueRtTexture(material.emissive)) || (material.diffuse && !QueueRtTexture(material.diffuse)) ||
         !rt_scene::ExtractUvs(store, instance, rtLink.uvs)) return;
-    const rt_link::MaterialRecord record{key, texture, instance.triangleCount};
+    const rt_link::MaterialRecord record{key, material.diffuse, material.emissive, instance.triangleCount, 0};
     rtLink.materialPayload.resize(start + sizeof(record) + bytes);
     auto* output = rtLink.materialPayload.data() + start;
     std::memcpy(output, &record, sizeof(record));
     std::memcpy(output + sizeof(record), rtLink.uvs.data(), bytes);
-    rtLink.boundMaterials[key] = texture;
+    rtLink.boundMaterials[key] = material;
 }
 
 HANDLE RtSceneMapping()
@@ -5291,8 +5301,10 @@ struct RtCopy {
     UINT width = 0, height = 0;
     unsigned copies = 0;     // frames copied in a row; 0 while none is fit to read
     bool failed = false;
+    D3DFORMAT format = D3DFMT_UNKNOWN;
 };
-RtCopy rtOcclusion{"occlusion"}, rtBounceCopy{"bounce"}, rtReflectionCopy{"reflection"}, rtShadowCopy{"lamp-shadows"};
+RtCopy rtOcclusion{"occlusion"}, rtBounceCopy{"bounce"}, rtReflectionCopy{"reflection"}, rtShadowCopy{"lamp-shadows"},
+    rtNativeColor{"native-color"};
 
 void ReleaseRtCopy(RtCopy& copy)
 {
@@ -5303,7 +5315,7 @@ void ReleaseRtCopy(RtCopy& copy)
 
 void ReleaseRtOutputs()
 {
-    for (auto* copy : {&rtOcclusion, &rtBounceCopy, &rtReflectionCopy, &rtShadowCopy}) {
+    for (auto* copy : {&rtOcclusion, &rtBounceCopy, &rtReflectionCopy, &rtShadowCopy, &rtNativeColor}) {
         ReleaseRtCopy(*copy);
         copy->failed = false;
     }
@@ -5311,7 +5323,8 @@ void ReleaseRtOutputs()
 }
 
 // The texture this frame's copy goes into, or nullptr: not wanted, the helper without a scene yet, or no texture
-IDirect3DTexture9* RtCopyForFrame(RtCopy& copy, IDirect3DDevice9* device, bool wanted, UINT width, UINT height)
+IDirect3DTexture9* RtCopyForFrame(RtCopy& copy, IDirect3DDevice9* device, bool wanted, UINT width, UINT height,
+    D3DFORMAT format = D3DFMT_A16B16G16R16F)
 {
     bool ready = wanted && rtLink.view && !copy.failed;
     if (ready) {
@@ -5322,10 +5335,10 @@ IDirect3DTexture9* RtCopyForFrame(RtCopy& copy, IDirect3DDevice9* device, bool w
         copy.copies = 0;
         return nullptr;
     }
-    if (copy.device != device || copy.width != width || copy.height != height) ReleaseRtCopy(copy);
+    if (copy.device != device || copy.width != width || copy.height != height || copy.format != format) ReleaseRtCopy(copy);
     if (!copy.texture) {
         const HRESULT created = IDirect3DDevice9_CreateTexture(device, width, height, 1, D3DUSAGE_RENDERTARGET,
-            D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &copy.texture, nullptr);
+            format, D3DPOOL_DEFAULT, &copy.texture, nullptr);
         if (FAILED(created)) {
             Log("error stage=rt-copy-texture name=%s hresult=0x%08X", copy.name, unsigned(created));
             copy.texture = nullptr;
@@ -5335,9 +5348,31 @@ IDirect3DTexture9* RtCopyForFrame(RtCopy& copy, IDirect3DDevice9* device, bool w
         copy.device = device;
         copy.width = width;
         copy.height = height;
+        copy.format = format;
         Log("status stage=rt-copy name=%s size=%ux%u", copy.name, width, height);
     }
     return copy.texture;
+}
+
+// Keep the rays' input free of their own earlier results, and of effects such as bloom.
+IDirect3DTexture9* CopyNativeColor(IDirect3DDevice9* device, IDirect3DSurface9* source)
+{
+    D3DSURFACE_DESC desc{};
+    if (!source || FAILED(IDirect3DSurface9_GetDesc(source, &desc)) ||
+        (desc.Format != D3DFMT_A8R8G8B8 && desc.Format != D3DFMT_X8R8G8B8) ||
+        desc.Width != live.width || desc.Height != live.height) return nullptr;
+    auto* texture = RtCopyForFrame(rtNativeColor, device, true, desc.Width, desc.Height, desc.Format);
+    if (!texture) return nullptr;
+    IDirect3DSurface9* surface = nullptr;
+    HRESULT result = IDirect3DTexture9_GetSurfaceLevel(texture, 0, &surface);
+    if (SUCCEEDED(result)) {
+        result = original.StretchRect(device, source, nullptr, surface, nullptr, D3DTEXF_NONE);
+        IDirect3DSurface9_Release(surface);
+    }
+    if (SUCCEEDED(result)) return texture;
+    Log("error stage=rt-native-color-copy hresult=0x%08X", unsigned(result));
+    rtNativeColor.failed = true;
+    return nullptr;
 }
 
 IDirect3DTexture9* RtOcclusionForFrame(IDirect3DDevice9* device)
@@ -5420,21 +5455,22 @@ void RtSceneSampleDraw(IDirect3DDevice9* device, UINT count)
     SampleDraw(device, count, DepthPassDraw(device, metadata, scaleRegister));
 }
 
-int RtAmbientSampler(IDirect3DDevice9* device)
+const shader_bytecode::Metadata* RtAmbientMaterial(IDirect3DDevice9* device)
 {
-    if (live.evaluated || !LiveActive() || (!rtReflections && !rtLampLight)) return -1;
+    if (live.evaluated || !LiveActive() || (!rtBounce && !rtReflections && !rtLampLight && rtView != 4 && rtView != 5))
+        return nullptr;
     IDirect3DPixelShader9* shader = nullptr;
-    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return -1;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return nullptr;
     const auto& metadata = LookupShader(shader);
-    if (metadata.diffuseSampler < 0 || !metadata.hash || metadata.depthEncodeRG ||
-        detail_texture::Glass(metadata.hash) || shader_bytecode::SikkmodSkyMaterial(metadata.hash)) return -1;
+    if ((metadata.diffuseSampler < 0 && metadata.emissiveSampler < 0) || !metadata.hash || metadata.depthEncodeRG ||
+        detail_texture::Glass(metadata.hash) || shader_bytecode::SikkmodSkyMaterial(metadata.hash)) return nullptr;
     DWORD blend = TRUE;
-    if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || blend) return -1;
+    if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || blend) return nullptr;
     IDirect3DSurface9* target = nullptr;
-    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return -1;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return nullptr;
     const bool mainScene = target == live.backBuffer;
     IDirect3DSurface9_Release(target);
-    return mainScene ? metadata.diffuseSampler : -1;
+    return mainScene ? &metadata : nullptr;
 }
 
 void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start,
@@ -5450,8 +5486,8 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
         if (depthPass) ++rtGather.notTriangleList;
         return;
     }
-    const int materialSampler = depthPass ? -1 : RtAmbientSampler(device);
-    if (!depthPass && materialSampler < 0) return;
+    const auto* materialShader = depthPass ? nullptr : RtAmbientMaterial(device);
+    if (!depthPass && !materialShader) return;
 
     rt_scene::Instance instance;
     IDirect3DVertexBuffer9* buffer = nullptr;
@@ -5475,14 +5511,16 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     instance.startIndex = start;
     instance.triangleCount = count;
     if (!depthPass) {
-        const auto texture = ReadRtTexture(device, materialSampler);
-        if (!texture) return;
+        const RtLink::Material material{
+            materialShader->diffuseSampler >= 0 ? ReadRtTexture(device, materialShader->diffuseSampler) : 0,
+            materialShader->emissiveSampler >= 0 ? ReadRtTexture(device, materialShader->emissiveSampler) : 0};
+        if (!material.diffuse && !material.emissive) return;
         auto& ranges = rtLink.materials[rt_scene::MaterialRangeKey(instance)];
         const auto found = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) {
             return range.start == start && range.triangles == count;
         });
-        if (found == ranges.end()) ranges.push_back({start, count, texture});
-        else found->texture = texture;
+        if (found == ranges.end()) ranges.push_back({start, count, material});
+        else found->material = material;
         return;
     }
 
@@ -5683,12 +5721,14 @@ void RtSceneEndFrame()
         Log("status stage=rt-link payloads=%u epoch=%u epochs=%u level_parts=%zu sent_geometries=%zu last_skinned=%u last_geometries=%u "
             "last_kb=%zu last_instances=%u deferred=%u helper=%s seen=%u bottom_levels=%u bottom_mb=%.1f helper_triangles=%llu "
             "top_instances=%u helper_ms=%.3f alpha_sent=%u alpha_unreadable=%u lamps=%u shadow_lamps=%u "
-            "materials=%zu textures=%zu projector_masks=%u message=\"%s\"",
+            "materials=%zu emissive_materials=%zu textures=%zu projector_masks=%u message=\"%s\"",
             rtLink.payloads, rtLink.epoch, rtLink.epochs, rtLink.level.size(),
             rtLink.sent.size(), rtLink.lastSkinned, rtLink.lastGeometries, rtLink.lastBytes / 1024, rtLink.lastInstances, rtLink.deferred,
             unsigned(header.state) < 4 ? states[unsigned(header.state)] : "?", header.seenSerial, header.blasCount,
             double(header.blasBytes) / 1048576.0, (unsigned long long)header.triangles, header.instancesBuilt, header.buildMs, rtLink.alphaSent,
-            rtLink.alphaUnreadable, header.lightCount, rtShadowLightCount, rtLink.boundMaterials.size(), rtLink.sentTextures.size(),
+            rtLink.alphaUnreadable, header.lightCount, rtShadowLightCount, rtLink.boundMaterials.size(),
+            static_cast<std::size_t>(std::count_if(rtLink.boundMaterials.begin(), rtLink.boundMaterials.end(),
+                [](const auto& entry) { return entry.second.emissive != 0; })), rtLink.sentTextures.size(),
             static_cast<unsigned>(std::count_if(header.lights, header.lights + header.lightCount,
                 [](const auto& light) { return light.texture != 0; })), message);
     } else if (rtLink.failed) {

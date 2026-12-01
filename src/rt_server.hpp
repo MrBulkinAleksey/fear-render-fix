@@ -90,6 +90,7 @@ public:
         bool reflection = false;
         bool reflectionNormalsSrgb = false;
         bool lampLight = false;
+        bool nativeColor = false;
         float bounceReach = 400.0f;
         std::uint32_t bounceRays = 4;
         float jitterX = 0, jitterY = 0; // the frame's shift in render pixels, x right and y down
@@ -106,7 +107,7 @@ public:
     bool Trace(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, ID3D12Resource* color, const float clipToWorld[4][4],
         std::uint32_t width, std::uint32_t height, const TraceSettings& settings, ID3D12Resource* gameOcclusion = nullptr,
         ID3D12Resource* gameBounce = nullptr, ID3D12Resource* gameReflection = nullptr, ID3D12Resource* gameShadows = nullptr,
-        ID3D12Resource* reflectionNormals = nullptr)
+        ID3D12Resource* reflectionNormals = nullptr, ID3D12Resource* nativeColor = nullptr)
     {
         if (!built_ || !depth || !color || !width || !height) return false;
         const std::uint32_t traceWidth = (width + 1) / 2, traceHeight = (height + 1) / 2;
@@ -161,6 +162,13 @@ public:
             ReadView(color, DXGI_FORMAT_R8G8B8A8_UNORM, ColorRead);
             colorView_ = color;
         }
+        if (nativeColor != nativeColorView_) {
+            ReadView(nativeColor, DXGI_FORMAT_R8G8B8A8_UNORM, NativeColorRead);
+            nativeColorView_ = nativeColor;
+        }
+        const bool useNativeColor = settings.nativeColor && nativeColor;
+        const bool colorChanged = useNativeColor != nativeColorKept_;
+        nativeColorKept_ = useNativeColor;
         // The bounce's history starts over when it was not kept up
         const bool bounceFresh = settings.bounce && !bounceKept_;
         bounceKept_ = settings.bounce && settings.view != 3;
@@ -179,7 +187,8 @@ public:
         constants.bias = settings.bias;
         constants.rays = settings.occlusion ? settings.rays : 0;
         // A view 3 frame writes no history: the next occlusion frame starts over
-        constants.historyValid = settings.historyValid && !fresh && !bounceFresh && historyFrames_ > 0 && settings.view != 3;
+        constants.historyValid = settings.historyValid && !fresh && !bounceFresh && !colorChanged &&
+            historyFrames_ > 0 && settings.view != 3;
         constants.jitter[0] = settings.jitterX;
         constants.jitter[1] = settings.jitterY;
         constants.parity = parity_;
@@ -195,6 +204,7 @@ public:
         constants.wantOcclusion = settings.occlusion;
         constants.wantLampLight = settings.lampLight;
         constants.reflectionNormalMode = reflectionNormals ? (settings.reflectionNormalsSrgb ? 2 : 1) : 0;
+        constants.useNativeColor = useNativeColor;
         std::memcpy(constants.lights, settings.lights, sizeof(constants.lights));
         for (unsigned i = 0; i < constants.lightCount; ++i) {
             auto& light = constants.lights[i];
@@ -463,9 +473,11 @@ private:
         std::uint32_t wantOcclusion;
         std::uint32_t wantLampLight;
         std::uint32_t reflectionNormalMode;
+        std::uint32_t useNativeColor;
+        std::uint32_t padding[3];
         rt_link::Light lights[rt_link::MaxLights];
     };
-    static_assert(offsetof(TraceConstants, lights) == 19 * 16);
+    static_assert(offsetof(TraceConstants, lights) == 20 * 16);
     static_assert(rt_link::MaxLights == 12 && rt_link::ShadowLights == 4); // rt_trace.hlsl's cbuffer and atlas channels
     static constexpr unsigned ConstantStride = (sizeof(TraceConstants) + 255) & ~255u;
     static constexpr unsigned ConstantEntries = 64;
@@ -473,10 +485,10 @@ private:
     // The table rt_trace.hlsl reads: t1 depth, t2 scene, then u0 occlusion, u1 output, u2 raw, u3 and u4 the
     // histories, u5 the game's occlusion, u6 raw bounce, u7 and u8 its histories, u9 the game's bounce
     enum Descriptor : unsigned { DepthRead, ColorRead, AlphaInfoRead, AlphaUvRead, AlphaTexelsRead, NormalRead, ReflectionNormalRead,
-        MaterialRead,
+        MaterialRead, NativeColorRead,
         OcclusionWrite, OutputWrite, RawWrite, HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce,
         ReflectionRaw, GameReflection, GameShadows, DescriptorCount };
-    static constexpr unsigned ReadDescriptors = MaterialRead + 1;
+    static constexpr unsigned ReadDescriptors = NativeColorRead + 1;
 
     void CreateTracing()
     {
@@ -529,6 +541,7 @@ private:
         ReadView(nullptr, DXGI_FORMAT_R32_FLOAT, DepthRead);
         ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ColorRead);
         ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionNormalRead);
+        ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, NativeColorRead);
         WriteView(nullptr, DXGI_FORMAT_R16_FLOAT, OcclusionWrite);
         WriteView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, OutputWrite);
         WriteView(nullptr, DXGI_FORMAT_R16_FLOAT, RawWrite);
@@ -645,6 +658,7 @@ private:
     std::uint8_t* constantsMap_ = nullptr;
     unsigned constantEntry_ = 0;
     bool bounceKept_ = false;
+    bool nativeColorKept_ = false;
     std::uint32_t parity_ = 0, historyFrames_ = 0;
     std::uint32_t traceWidth_ = 0, traceHeight_ = 0, traceFrame_ = 0;
     ID3D12Resource* depthView_ = nullptr;
@@ -655,6 +669,7 @@ private:
     ID3D12Resource* gameShadowsView_ = nullptr;
     ID3D12Resource* reflectionNormalsView_ = nullptr;
     ID3D12Resource* colorView_ = nullptr;
+    ID3D12Resource* nativeColorView_ = nullptr;
 
     struct Bottom {
         ComPtr<ID3D12Resource> result;
@@ -729,8 +744,9 @@ private:
             const auto bytes = std::size_t(record.triangles) * 24;
             if (!bytes || offset + bytes > materialBytes) break;
             const auto geometry = blas_.find(record.geometry);
-            const auto texture = textureSlots_.find(record.texture);
-            if (geometry != blas_.end() && texture != textureSlots_.end()) {
+            const auto diffuse = textureSlots_.find(record.diffuse);
+            const auto emissive = textureSlots_.find(record.emissive);
+            if (geometry != blas_.end() && (diffuse != textureSlots_.end() || emissive != textureSlots_.end())) {
                 auto& bottom = geometry->second;
                 if (bottom.surface && bottom.triangles == record.triangles) {
                     if (!bottom.texcoords && texcoordsWritten_ + bytes <= TexcoordCapacity) {
@@ -739,7 +755,9 @@ private:
                         texcoordsWritten_ += bytes;
                     }
                     if (bottom.texcoords) {
-                        const std::uint32_t surface[]{bottom.normalBase, bottom.texcoords, texture->second, 0};
+                        const std::uint32_t surface[]{bottom.normalBase, bottom.texcoords,
+                            diffuse == textureSlots_.end() ? 0 : diffuse->second,
+                            emissive == textureSlots_.end() ? 0 : emissive->second};
                         StageMaterial((bottom.surface - 1) * 16, surface, sizeof(surface));
                     }
                 }

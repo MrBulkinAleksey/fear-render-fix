@@ -54,6 +54,7 @@ cbuffer Constants : register(b0)
     uint wantOcclusion;
     uint wantLampLight;
     uint reflectionNormalMode;
+    uint useNativeColor;
     PointLight lights[12];
 };
 
@@ -68,6 +69,7 @@ ByteAddressBuffer alphaTexels : register(t5);
 ByteAddressBuffer surfaceNormals : register(t6);
 Texture2D<float4> reflectionNormals : register(t7);    // bytes from the D3D9 G-buffer, BGR
 ByteAddressBuffer materialData : register(t8);
+Texture2D<float4> nativeColor : register(t9);       // D3D9 scene before our lighting and effects, BGR
 RWTexture2D<float> occlusion : register(u0);       // the denoised occlusion
 RWTexture2D<unorm float4> outputBgra : register(u1);
 RWTexture2D<float> raw : register(u2);             // this frame's occlusion rays
@@ -188,7 +190,7 @@ float TraceNearest(RayDesc ray, bool readSurface, out HitSurface surface)
             surface.material = materialData.Load4((slot - 1) * 16);
             surface.primitive = query.CommittedPrimitiveIndex();
             surface.barycentrics = query.CommittedTriangleBarycentrics();
-            const uint base = surface.material.x;
+            const uint base = wantLampLight != 0 ? surface.material.x : 0;
             const uint packed = base ? surfaceNormals.Load((base - 1 + surface.primitive) * 4) : 0;
             if (packed != 0) {
                 const float3 objectNormal = float3(packed & 255, (packed >> 8) & 255, (packed >> 16) & 255) - 128;
@@ -236,7 +238,9 @@ bool LightAt(float3 world, float3 eye, out float3 light)
     const float3 seen = WorldAt(at, valid);
     const float expected = length(world - eye);
     if (!valid || abs(length(seen - eye) - expected) > 0.03 * expected + 4) return false;
-    const float3 color = sceneColor[at].rgb;
+    float3 color;
+    [branch] if (useNativeColor) color = nativeColor[at].bgr;
+    else color = sceneColor[at].rgb;
     light = color * color;
     return true;
 }
@@ -272,14 +276,19 @@ float3 SampleMaterial(uint texture, uint face, float2 uv, bool wrap)
         lerp(TexturePixel(info, face, int2(a.x, b.y)), TexturePixel(info, face, b), weight.x), weight.y);
 }
 
-float3 SurfaceAlbedo(HitSurface surface)
+float2 SurfaceUv(HitSurface surface)
 {
-    if (surface.material.z == 0) return 0.18;
     const uint offset = surface.material.y + surface.primitive * 24;
     const float2 a = asfloat(materialData.Load2(offset)), b = asfloat(materialData.Load2(offset + 8)),
         c = asfloat(materialData.Load2(offset + 16));
     const float2 t = surface.barycentrics;
-    return SampleMaterial(surface.material.z, 0, a * (1 - t.x - t.y) + b * t.x + c * t.y, true);
+    return a * (1 - t.x - t.y) + b * t.x + c * t.y;
+}
+
+float3 SurfaceAlbedo(HitSurface surface)
+{
+    if (surface.material.z == 0) return 0.18;
+    return SampleMaterial(surface.material.z, 0, SurfaceUv(surface), true);
 }
 
 void CubeCoordinates(float3 direction, out uint face, out float2 uv)
@@ -372,14 +381,19 @@ float3 LampRadiance(float3 world, HitSurface surface)
 float3 HitRadiance(RayDesc ray, float3 eye, float distance, out bool covered)
 {
     HitSurface surface;
-    const float hit = TraceNearest(ray, wantLampLight != 0, surface);
+    const float hit = TraceNearest(ray, true, surface);
     covered = false;
     if (hit < 0) return 0;
     const float3 world = ray.Origin + ray.Direction * hit;
     float3 light;
     covered = LightAt(world, eye, light);
-    if (!covered && wantLampLight != 0) {
-        light = LampRadiance(world, surface);
+    const float3 emission = surface.material.w ? SampleMaterial(surface.material.w, 0, SurfaceUv(surface), true) : 0;
+    if (covered) {
+        // The native scene already contains the visible panel's emission.
+        light = max(light, emission);
+    } else {
+        light = emission;
+        if (wantLampLight != 0) light += LampRadiance(world, surface);
         covered = any(light > 1e-5);
     }
     return light * (1 - smoothstep(distance * 0.8, distance, hit));

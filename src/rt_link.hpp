@@ -14,7 +14,7 @@
 namespace rt_link {
 
 constexpr std::uint32_t Magic = 0x31545246; // FRT1, little endian
-constexpr std::uint32_t Version = 4;
+constexpr std::uint32_t Version = 5;
 
 constexpr std::size_t HeaderBytes = 4096;
 constexpr std::size_t MaxInstances = 16384;
@@ -54,11 +54,13 @@ static_assert(sizeof(TextureRecord) == 16);
 
 struct MaterialRecord {
     std::uint64_t geometry;
-    std::uint32_t texture;
+    std::uint32_t diffuse;
+    std::uint32_t emissive;
     std::uint32_t triangles;
+    std::uint32_t padding;
     // Followed by three float2 UVs per triangle, in BLAS primitive order.
 };
-static_assert(sizeof(MaterialRecord) == 16);
+static_assert(sizeof(MaterialRecord) == 24);
 
 struct InstanceRecord {
     std::uint64_t geometry;     // GeometryRecord::key, sent in this payload or one before in the same epoch

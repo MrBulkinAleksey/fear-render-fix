@@ -414,6 +414,7 @@ private:
         sharedTextures_[fsr_link::PackedDepth] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::ObjectMotion] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::ReflectionNormals] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
+        sharedTextures_[fsr_link::NativeColor] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::Output] = Texture2D(outputWidth, outputHeight, rgba, true, true, D3D12_RESOURCE_STATE_COMMON);
         for (auto texture : {fsr_link::Occlusion, fsr_link::Bounce, fsr_link::Reflection, fsr_link::LampShadows}) {
             const bool shadows = texture == fsr_link::LampShadows;
@@ -668,21 +669,25 @@ private:
                 ID3D12Resource* gameShadows = lampShadows ? sharedTextures_[fsr_link::LampShadows].Get() : nullptr;
                 ID3D12Resource* reflectionNormals = settings.reflection && (shared_->rtView & fsr_link::RtReflectionNormals)
                     ? sharedTextures_[fsr_link::ReflectionNormals].Get() : nullptr;
+                ID3D12Resource* nativeColor = sharedTextures_[fsr_link::NativeColor].Get();
+                settings.nativeColor = (shared_->rtView & fsr_link::RtNativeColor) != 0;
                 for (unsigned row = 0; row < 4; ++row)
                     for (unsigned col = 0; col < 4; ++col)
                         settings.worldToClip[row][col] = static_cast<float>(camera.viewProjection[row][col]);
-                D3D12_RESOURCE_BARRIER handOver[fsr_link::LightingTextures + 1];
+                D3D12_RESOURCE_BARRIER handOver[fsr_link::LightingTextures + 2];
                 unsigned handed = 0;
                 for (ID3D12Resource* copy : {gameOcclusion, gameBounce, gameReflection, gameShadows})
                     if (copy) Transition(handOver[handed++], copy, common, write);
                 if (reflectionNormals) Transition(handOver[handed++], reflectionNormals, common, read);
+                if (settings.nativeColor) Transition(handOver[handed++], nativeColor, common, read);
                 if (handed) list->ResourceBarrier(handed, handOver);
                 traced = scene_.Trace(list, depth_.Get(), color_.Get(), matrix, width_, height_, settings,
-                    gameOcclusion, gameBounce, gameReflection, gameShadows, reflectionNormals);
+                    gameOcclusion, gameBounce, gameReflection, gameShadows, reflectionNormals, nativeColor);
                 handed = 0;
                 for (ID3D12Resource* copy : {gameOcclusion, gameBounce, gameReflection, gameShadows})
                     if (copy) Transition(handOver[handed++], copy, write, common);
                 if (reflectionNormals) Transition(handOver[handed++], reflectionNormals, read, common);
+                if (settings.nativeColor) Transition(handOver[handed++], nativeColor, read, common);
                 if (handed) list->ResourceBarrier(handed, handOver);
             } catch (const std::runtime_error&) {
             }

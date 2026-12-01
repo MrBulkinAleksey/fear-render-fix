@@ -16,16 +16,17 @@
 namespace fsr_link {
 
 constexpr std::uint32_t Magic = 0x314b4c46; // FLK1, little endian
-constexpr std::uint32_t Version = 9;
+constexpr std::uint32_t Version = 10;
 
 enum class Command : std::uint32_t { None, Configure, Evaluate, Shutdown };
 enum class Status : std::uint32_t { Pending, Ok, Failed };
 
 // Color through Output carry the bytes of D3D9's A8R8G8B8/X8R8G8B8 in R8G8B8A8_UNORM. ObjectMotion holds
-// object_motion.hlsl's encoding. Lighting outputs are R16G16B16A16_FLOAT. Occlusion, Bounce and Reflection are
+// object_motion.hlsl's encoding. NativeColor is the scene before our lighting and effects. Lighting outputs are
+// R16G16B16A16_FLOAT. Occlusion, Bounce and Reflection are
 // half resolution with view depth in alpha. LampShadows holds four radial depth maps in a fixed-size cube atlas.
 enum Texture : unsigned {
-    Color, PackedDepth, ObjectMotion, ReflectionNormals, Output, Occlusion, Bounce, Reflection, LampShadows, TextureCount
+    Color, PackedDepth, ObjectMotion, ReflectionNormals, NativeColor, Output, Occlusion, Bounce, Reflection, LampShadows, TextureCount
 };
 constexpr unsigned LightingTextures = TextureCount - Occlusion;
 
@@ -38,6 +39,7 @@ constexpr std::uint32_t RtLampShadowsForGame = 64;
 constexpr std::uint32_t RtLampLight = 128;
 constexpr std::uint32_t RtReflectionNormals = 256;
 constexpr std::uint32_t RtReflectionNormalsSrgb = 512;
+constexpr std::uint32_t RtNativeColor = 1024;
 
 struct Shared {
     // Written once by the game before the helper starts
@@ -81,7 +83,7 @@ struct Shared {
 // The same layout in the 32-bit plugin and the 64-bit helper
 static_assert(offsetof(Shared, fenceValue) == 56 && offsetof(Shared, camera) == 64);
 static_assert(offsetof(Shared, responseSerial) == 180 && offsetof(Shared, textureHandles) == 192);
-static_assert(offsetof(Shared, message) == 280 && offsetof(Shared, jitterX) == 536 && offsetof(Shared, objectMotion) == 544 &&
-    sizeof(Shared) == 552);
+static_assert(offsetof(Shared, message) == 288 && offsetof(Shared, jitterX) == 544 && offsetof(Shared, objectMotion) == 552 &&
+    sizeof(Shared) == 560);
 
 } // namespace fsr_link

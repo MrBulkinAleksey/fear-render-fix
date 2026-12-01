@@ -263,13 +263,15 @@ public:
     // The optional lighting targets get the helper's FP16 outputs with the FSR image.
     template <typename Surface, typename Texture>
     bool SubmitFrame(Surface* scene, Texture* packedDepth, Texture* objectMotion, Surface* target, uint64_t value,
-        const std::array<Texture*, fsr_link::LightingTextures>& lighting = {}, Texture* reflectionNormals = nullptr)
+        const std::array<Texture*, fsr_link::LightingTextures>& lighting = {}, Texture* reflectionNormals = nullptr,
+        Texture* nativeColor = nullptr)
     {
-        GameImage color, depth, moving, destination, normals;
+        GameImage color, depth, moving, destination, normals, native;
         std::array<GameImage, fsr_link::LightingTextures> lightingImages{};
         if (!GetGameImage(scene, color) || !GetGameImage(packedDepth, depth) || !GetGameImage(target, destination) ||
             (objectMotion && !GetGameImage(objectMotion, moving)) ||
-            (reflectionNormals && !GetGameImage(reflectionNormals, normals))) {
+            (reflectionNormals && !GetGameImage(reflectionNormals, normals)) ||
+            (nativeColor && !GetGameImage(nativeColor, native))) {
             return Fail("game-image-lookup");
         }
         for (unsigned i = 0; i < lighting.size(); ++i) {
@@ -287,7 +289,8 @@ public:
         }
         if (!Matches(color, width_, height_) || !Matches(depth, width_, height_) ||
             (objectMotion && !Matches(moving, width_, height_)) ||
-            (reflectionNormals && !Matches(normals, width_, height_)) || !Matches(destination, outputWidth_, outputHeight_)) {
+            (reflectionNormals && !Matches(normals, width_, height_)) ||
+            (nativeColor && !Matches(native, width_, height_)) || !Matches(destination, outputWidth_, outputHeight_)) {
             result = static_cast<int>(color.info.format) * 1000 + static_cast<int>(depth.info.format);
             return Fail("game-image-format");
         }
@@ -295,7 +298,7 @@ public:
         auto& slot = NextSlot();
         VkCommandBuffer inputs = slot.inputs;
         Begin(inputs);
-        VkImageMemoryBarrier before[8], after[8];
+        VkImageMemoryBarrier before[2 * fsr_link::Output], after[2 * fsr_link::Output];
         unsigned count = 0;
         const auto shareInput = [&](const GameImage& source, unsigned index) {
             before[count] = ImageBarrier(source.image, source.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -312,6 +315,7 @@ public:
         shareInput(depth, fsr_link::PackedDepth);
         if (objectMotion) shareInput(moving, fsr_link::ObjectMotion);
         if (reflectionNormals) shareInput(normals, fsr_link::ReflectionNormals);
+        if (nativeColor) shareInput(native, fsr_link::NativeColor);
         vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
             0, nullptr, count, before);
         const VkImageCopy inputCopy = FullCopy(width_, height_);
@@ -326,6 +330,10 @@ public:
         if (reflectionNormals) {
             vk_.vkCmdCopyImage(inputs, normals.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 images_[fsr_link::ReflectionNormals].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inputCopy);
+        }
+        if (nativeColor) {
+            vk_.vkCmdCopyImage(inputs, native.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                images_[fsr_link::NativeColor].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inputCopy);
         }
         vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
             0, nullptr, count, after);
