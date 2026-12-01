@@ -4320,11 +4320,16 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     EndCloudFrame(cloudsKeyDown && !cloudsKeyWasDown && foreground == GetCurrentProcessId());
     cloudsKeyWasDown = cloudsKeyDown;
     const bool rtViewKeyDown = modifiers && (GetAsyncKeyState(VK_F5) & 0x8000);
-    if (rtViewKeyDown && !rtViewKeyWasDown && foreground == GetCurrentProcessId() && rtEnabled) {
+    const int rtViewRequested = live_server::rtViewRequest.exchange(-1, std::memory_order_relaxed);
+    if (rtEnabled && rtViewRequested >= 0) {
+        rtView = std::uint32_t(rtViewRequested);
+        Log("status stage=rt-view view=%u source=live", rtView);
+    } else if (rtViewKeyDown && !rtViewKeyWasDown && foreground == GetCurrentProcessId() && rtEnabled) {
         rtView = (rtView + 1) % 4;
         Log("status stage=rt-view view=%u", rtView);
     }
     rtViewKeyWasDown = rtViewKeyDown;
+    live_server::rtViewStatus.store(rtEnabled ? int(rtView) : -1, std::memory_order_relaxed);
     const bool keyPressed = keyDown && !keyWasDown;
     const bool replayKeyPressed = replayKeyDown && !replayKeyWasDown;
     keyWasDown = keyDown;
