@@ -27,6 +27,19 @@ jobs:
           enable-cache: true
           cache-dependency-glob: build.sh
 
+      # zig builds libc++, the MinGW runtime and compiler-rt for x86-windows-gnu on first use, which took most of the
+      # job's minutes; the reshadefx objects (rebuilt by build.sh when their sources' hash changes) and the Vulkan
+      # headers come along. Keyed by what they are built from, so a run with nothing new restores and saves nothing.
+      - name: Restore the build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/zig
+            build/external
+            build/include
+          key: build-${{ runner.os }}-zig-0.17.1-${{ hashFiles('build.sh', 'external/**', 'src/stb_image.cpp') }}
+          restore-keys: build-${{ runner.os }}-zig-0.17.1-
+
       - name: Build and check the package
         run: |
           sh build.sh

@@ -42,15 +42,22 @@ zig_cxx() { uv run -q --with ziglang==0.17.1 python -m ziglang c++ -target x86-w
 EXTERNAL_INCLUDES="-Iexternal/reshadefx -Iexternal/spirv -Iexternal/stb"
 pids=""
 objects=""
+# Rebuilt by content, not file times: a CI checkout makes every source newer than the cached objects. The stamp is
+# the hash of the sources and headers they are built from and of this compile line.
+stamp=$( (cat external/reshadefx/*.cpp external/reshadefx/*.hpp src/stb_image.cpp external/stb/*.h 2>/dev/null; \
+    echo "zig 0.17.1 -std=c++17 -O2") | sha256sum | cut -d' ' -f1)
+fresh=0
+[ -f build/external/.stamp ] && [ "$(cat build/external/.stamp)" = "$stamp" ] && fresh=1
 for source in external/reshadefx/*.cpp src/stb_image.cpp; do
     object="build/external/$(basename "$source" .cpp).o"
     objects="$objects $object"
-    if [ ! -f "$object" ] || [ "$source" -nt "$object" ] || [ external/reshadefx/effect_module.hpp -nt "$object" ]; then
+    if [ "$fresh" = 0 ] || [ ! -f "$object" ]; then
         zig_cxx -std=c++17 -O2 -w $EXTERNAL_INCLUDES -c "$source" -o "$object" &
         pids="$pids $!"
     fi
 done
 for pid in $pids; do wait "$pid"; done
+echo "$stamp" > build/external/.stamp
 
 uv run --with ziglang==0.17.1 python -m ziglang c++ \
     -target x86-windows-gnu -std=c++20 -O2 -Wall -Wextra -Werror \
