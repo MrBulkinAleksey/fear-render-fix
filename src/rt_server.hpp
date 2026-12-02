@@ -491,7 +491,7 @@ public:
         const std::uint32_t count = std::min<std::uint32_t>(header.instanceCount, std::uint32_t(rt_link::MaxInstances));
         std::array<std::uint32_t, rt_link::MaxInstances> tlasIndices;
         const auto emitterCount = std::min(header.emitterCount, rt_link::MaxEmitters);
-        std::array<unsigned, FixtureLights> fixtureCounts{};
+        std::array<unsigned, FixtureLights> fixtureCounts{}, nearCounts{};
         UINT placed = 0;
         for (std::uint32_t i = 0; i < count; ++i) {
             const auto found = blas_.find(records[i].geometry);
@@ -503,7 +503,7 @@ public:
             desc.InstanceID = found->second.alphaIndex;
             desc.InstanceContributionToHitGroupIndex = found->second.surface |
                 ((records[i].flags & rt_link::LevelInstance) ? rt_link::LevelHit : 0u);
-            desc.InstanceMask = LampInstanceMask(found->second, records[i], header, fixtureCounts);
+            desc.InstanceMask = LampInstanceMask(found->second, records[i], header, fixtureCounts, nearCounts);
             desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
             desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
             if (emitterCount && found->second.emissiveSlot) tlasIndices[i] = placed;
@@ -563,8 +563,8 @@ public:
                 materialStats_[3], materialStats_[4], materialStats_[5], textureSlots_.size());
             for (unsigned i = 0; i < std::min(header.shadowLightCount, rt_link::ShadowLights); ++i) {
                 const auto& light = header.lights[i];
-                log_("Lamp shadow (%g,%g,%g) channel %u: excluded %u fixture meshes",
-                    light.position[0], light.position[1], light.position[2], i, fixtureCounts[i]);
+                log_("Lamp shadow (%g,%g,%g) channel %u: excluded %u fixture meshes, %u other compact meshes within 150 units",
+                    light.position[0], light.position[1], light.position[2], i, fixtureCounts[i], nearCounts[i]);
             }
             statsPayloads_ = statsBuilt_ = 0;
             statsMs_ = statsMaxMs_ = 0;
@@ -873,7 +873,7 @@ private:
     static constexpr unsigned FixtureLights = 7;
     static_assert(rt_link::ShadowLights <= FixtureLights);
     static unsigned LampInstanceMask(const Bottom& mesh, const rt_link::InstanceRecord& instance,
-        const rt_link::Header& header, std::array<unsigned, FixtureLights>& counts)
+        const rt_link::Header& header, std::array<unsigned, FixtureLights>& counts, std::array<unsigned, FixtureLights>& nearby)
     {
         if (mesh.dynamic || mesh.alphaIndex || (!mesh.emissiveSlot && (instance.flags & rt_link::LevelInstance)))
             return 0xff;
@@ -904,6 +904,9 @@ private:
             if (boxDistance2 <= 16 * 16 && (mesh.emissiveSlot || centerDistance2 <= 20 * 20)) {
                 mask &= ~(1u << i);
                 ++counts[i];
+            } else if (centerDistance2 <= 150 * 150) {
+                // Not left out but close: a copy of the shade at another place (a swinging lamp) would show here
+                ++nearby[i];
             }
         }
         return mask;

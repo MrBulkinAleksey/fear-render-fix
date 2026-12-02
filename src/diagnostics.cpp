@@ -5028,6 +5028,7 @@ struct RtLink {
         std::uint64_t lastFrame = 0;   // lightFrame of its last draw
         unsigned frames = 0;           // frames it was drawn in
         bool moving = false;
+        ULONGLONG lastMoved = 0;       // when it was last followed to a new place
         bool Kept() const { return !moving && frames >= 3 && lastSeen - firstSeen >= 125; }
     };
     std::vector<LevelLight> levelLights;
@@ -5039,6 +5040,7 @@ struct RtLink {
         std::uint64_t key = 0;
         std::uint64_t lastFrame = 0;
         unsigned missed = 0;
+        std::uint64_t movedFrame = 0; // the last frame it was followed to a new place
         bool nearEye = false; // drawn within 80 units of the eye (the weapon in hand): kept only while drawn
     };
     std::vector<Prop> props;
@@ -5300,7 +5302,8 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
     });
 
     // First the lamps in the very place they were (two bulbs close together keep their own entries), then those a
-    // little further on from a lamp drawn the frame before (one moving), then new ones
+    // little further on from a lamp drawn within the last few frames (one moving: a swinging lamp at 17 fps goes
+    // further than 32 units a frame, and the entry it left became a kept lamp frozen at that phase), then new ones
     const auto sameKind = [](const rt_link::Light& a, const rt_link::Light& b) {
         return a.type == b.type && std::abs(a.inverseRadius - b.inverseRadius) <= b.inverseRadius * 0.01f;
     };
@@ -5319,10 +5322,10 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
     for (std::size_t i = 0; i < rtFrameLights.size(); ++i) {
         if (matched[i] >= 0) continue;
         const auto& light = rtFrameLights[i];
-        float best = 32.0f * 32.0f;
+        float best = 96.0f * 96.0f;
         for (std::size_t j = 0; j < registry.size(); ++j) {
             const auto& entry = registry[j];
-            if (entry.lastFrame + 1 != frame || !sameKind(entry.light, light)) continue;
+            if (entry.lastFrame == frame || entry.lastFrame + 3 < frame || !sameKind(entry.light, light)) continue;
             float distance = 0;
             for (unsigned axis = 0; axis < 3; ++axis) {
                 const float offset = entry.light.position[axis] - light.position[axis];
@@ -5338,6 +5341,7 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
             entry.lastFrame = frame;
             if (!entry.moving) ++rtLink.lightsMoved;
             entry.moving = true;
+            entry.lastMoved = now;
         }
     }
     for (std::size_t i = 0; i < rtFrameLights.size(); ++i) {
@@ -5379,6 +5383,8 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
         entry.lastSeen = now;
         entry.lastFrame = frame;
         ++entry.frames;
+        // A lamp that stopped swinging and stayed put for two seconds is kept again where it hangs
+        if (entry.moving && now - entry.lastMoved >= 2000) entry.moving = false;
         candidates.push_back(light);
     }
     const std::size_t drawn = candidates.size();
@@ -5716,7 +5722,10 @@ void RtWritePayload()
         place(exact, key, true);
     }
     // This frame's rigid objects into the kept props: in the very place (same geometry, within a unit), else following
-    // one of the same geometry drawn the frame before within 64 units, else new
+    // one of the same geometry drawn within the last PropFollowFrames frames within 128 units, else new. Only drawn
+    // the frame before and within 64 units, a swinging lamp's shade at 17 fps left copies at old phases, which shadowed
+    // the lamp's own light (a wall in shade after the lamp came to rest)
+    constexpr std::uint64_t PropFollowFrames = 5, PropSettleFrames = 60;
     auto& props = rtLink.props;
     const auto frame = ++rtLink.propFrame;
     const auto origin = [](const rt_scene::Instance& instance) {
@@ -5733,9 +5742,10 @@ void RtWritePayload()
             if (propOf[m] >= 0) continue;
             const auto& [instance, key] = moving[m];
             const auto at = origin(*instance);
-            float best = pass == 0 ? 1.0f : 64.0f * 64.0f;
+            float best = pass == 0 ? 1.0f : 128.0f * 128.0f;
             for (std::size_t p = 0; p < props.size(); ++p) {
-                if (props[p].key != key || props[p].lastFrame == frame || (pass == 1 && props[p].lastFrame + 1 != frame)) continue;
+                if (props[p].key != key || props[p].lastFrame == frame ||
+                    (pass == 1 && props[p].lastFrame + PropFollowFrames < frame)) continue;
                 const float distance = distanceSquared(origin(props[p].instance), at);
                 if (distance <= best) {
                     best = distance;
@@ -5751,10 +5761,11 @@ void RtWritePayload()
         const bool nearEye = rtLink.lastEyeKnown && distanceSquared(origin(*instance), lastEye) < 80.0f * 80.0f;
         if (propOf[m] < 0) {
             if (props.size() >= 4096) continue;
-            props.push_back({*instance, key, frame, 0, nearEye});
+            props.push_back({*instance, key, frame, 0, 0, nearEye});
             continue;
         }
         auto& prop = props[std::size_t(propOf[m])];
+        if (distanceSquared(origin(prop.instance), origin(*instance)) > 1.0f) prop.movedFrame = frame;
         prop.instance = *instance;
         prop.missed = 0;
         prop.nearEye = nearEye;
@@ -5791,6 +5802,12 @@ void RtWritePayload()
     std::erase_if(props, [&](auto& prop) {
         if (prop.lastFrame == frame) return false;
         if (prop.nearEye) return true;
+        // One that moved lately and is no longer drawn: where it is now is unknown (still swinging, falling), and a
+        // copy left behind would shadow and reflect where nothing is. It returns when drawn again
+        if (prop.movedFrame && frame - prop.movedFrame < PropSettleFrames && frame - prop.lastFrame > PropFollowFrames) {
+            ++rtLink.propsRemoved;
+            return true;
+        }
         if (!depth.ready || prop.lastFrame >= depth.readyFrame || !sighted(origin(prop.instance))) return false;
         if (++prop.missed >= PropMissFrames) {
             ++rtLink.propsRemoved;
