@@ -27,6 +27,7 @@ float4 Rays : register(c15);       // IndirectRayTrace: ray length and surface t
                                    // frame's bounce a hit gives back, unused
 
 #include "scene_view.hlsli"
+#include "scene_radiance.hlsli"
 
 // The full-resolution pixel a half-resolution one stands for: the top left of its 2x2 block
 float2 FullUV(float2 halfUV)
@@ -337,12 +338,14 @@ float4 IndirectLight(float2 uv : TEXCOORD0) : COLOR0
     // G-buffer, an estimate from the lit colour as before. Read through sRGB conversion it is linear already.
     float3 linearAlbedo = GBuffer.y > 0 ? material.rgb : material.rgb * material.rgb;
     float3 receiver = known ? linearAlbedo : sqrt(max(base.rgb, 0.025));
-    float3 incoming = min(bounce, 0.25);
     if (GBuffer.z > 0) {
-        // Keep the new highlight energy, with a soft limit that scales RGB together.
-        const float peak = max(bounce.r, max(bounce.g, bounce.b));
-        incoming = bounce / (1 + 2 * max(0, peak - 0.25));
+        // The DXR bounce is HDR light (rt_trace.hlsl reads the scene through UnpackHdr): added to the scene unpacked
+        // the same way and packed back, so a bright bounce rolls off instead of clipping and an untouched pixel stays
+        // exactly as it was
+        float3 lit = UnpackHdr(base.rgb) * darken + min(bounce, 64.0) * receiver * Settings.y * fade;
+        return float4(PackHdr(lit), base.a);
     }
+    float3 incoming = min(bounce, 0.25);
     float3 color = sqrt(saturate(base.rgb * base.rgb * darken + incoming * receiver * Settings.y * fade));
     return float4(color, base.a);
 }

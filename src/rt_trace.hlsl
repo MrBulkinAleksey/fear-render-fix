@@ -288,12 +288,14 @@ float3 SceneLight(int2 at, bool reflection)
     if (reflection && (colorInputs & 2u)) color = reflectionSource[at].bgr;
     else if (colorInputs & 1u) color = nativeColor[at].bgr;
     else color = sceneColor[at].rgb;
-    return color * color;
+    // Reflections stay on the scale the D3D9 SSR composite uses; the bounce takes the scene as HDR light
+    return reflection ? color * color : UnpackHdr(color);
 }
 
-// The scene's light where a world point is visible. For reflections with a
-// spread (world units across the reflected lobe at the hit) average the pixels around it as SSR does: four taps at that
-// radius in pixels (at most 10) on the same surface, the centre counted twice.
+// The scene's light where a world point is visible. With a spread (world units across the reflected lobe at the hit,
+// or the part of the hemisphere a bounce ray stands for) average the pixels around it as SSR does: four taps at that
+// radius in pixels (at most 10) on the same surface, the centre counted twice. A bounce ray thus reads the light of the
+// patch it represents rather than one pixel, which is most of a ray's noise.
 float LightAt(float3 world, float3 eye, bool reflection, float spread, out float3 light)
 {
     light = 0;
@@ -310,7 +312,7 @@ float LightAt(float3 world, float3 eye, bool reflection, float spread, out float
     const float tolerance = reflection ? max(2, 0.01 * expected) : 0.03 * expected + 4;
     if (!valid || abs(length(seen - eye) - expected) > tolerance) return 0;
     light = SceneLight(at, reflection);
-    const float radius = reflection ? min(10.0, spread * length(worldToClip[1].xyz) * renderSize.y / clip.w) : 0;
+    const float radius = min(10.0, spread * length(worldToClip[1].xyz) * renderSize.y / clip.w);
     [branch] if (radius >= 0.75) {
         float3 sum = light * 2;
         float weight = 2;
@@ -321,7 +323,7 @@ float LightAt(float3 world, float3 eye, bool reflection, float spread, out float
             bool tapValid;
             const float3 tapSeen = WorldAt(tap, tapValid);
             const float w = tapValid ? saturate(1 - abs(length(tapSeen - eye) - expected) / max(4, 0.015 * expected)) : 0;
-            sum += SceneLight(tap, true) * w;
+            sum += SceneLight(tap, reflection) * w;
             weight += w;
         }
         light = sum / weight;
@@ -352,7 +354,9 @@ uint RadianceTag(uint key)
 
 void StoreRadiance(uint key, float3 color, uint table)
 {
-    const uint3 rgb = uint3(round(sqrt(saturate(color)) * float3(63, 127, 63)));
+    // The bounce's table holds HDR light, packed as the scene is
+    const float3 encoded = table == 0 ? PackHdr(color) : sqrt(saturate(color));
+    const uint3 rgb = uint3(round(saturate(encoded) * float3(63, 127, 63)));
     const uint packed = (RadianceTag(key) << 19) | (rgb.b << 13) | (rgb.g << 6) | rgb.r;
     const uint2 at = RadianceTexel(key, table);
     uint unused;
@@ -365,7 +369,7 @@ bool ReadRadiance(uint key, uint table, out float3 color)
     uint packed;
     InterlockedOr(reflectionRadiance[at], 0, packed);
     const float3 rgb = float3(packed & 63, (packed >> 6) & 127, (packed >> 13) & 63) / float3(63, 127, 63);
-    color = rgb * rgb;
+    color = table == 0 ? UnpackHdr(rgb) : rgb * rgb;
     return (packed >> 19) == RadianceTag(key);
 }
 
@@ -523,7 +527,7 @@ float WorldAmbient(uint table)
 void AddGainSample(uint table, float3 screen, float3 rebuilt, float3 albedo)
 {
     const uint at = GainOffset + table * 64;
-    const float a = min(Luma(screen), 4.0), b = min(Luma(rebuilt), 4.0), c = saturate(Luma(albedo));
+    const float a = min(Luma(screen), 16.0), b = min(Luma(rebuilt), 16.0), c = saturate(Luma(albedo));
     uint unused;
     if (b < 0.002) {
         lampState.InterlockedAdd(at + 8, uint(a * GainScale), unused);
@@ -689,10 +693,10 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
         AddGainSample(table, shown, rebuilt, albedo);
     }
     if (reflection && confidence >= 0.999) return measured;
-    if (confidence >= 0.999 && !emissive) return ExpandRadiance(measured, 0.25) * falloff;
+    if (confidence >= 0.999 && !emissive) return measured * falloff;
     const float3 emitterColor = emissive ? SampleMaterial(emissive, 0, uv, true) : 0;
-    const float3 emission = reflection ? emitterColor : ExpandRadiance(emitterColor, 0);
-    const float3 observed = ExpandRadiance(measured / max(confidence, 1e-4), 0.25);
+    const float3 emission = reflection ? emitterColor : ExpandLinear(emitterColor);
+    const float3 observed = measured / max(confidence, 1e-4);
     float3 light = reflection ? measured : max(observed, emission) * confidence;
     if (confidence < 1) {
         float3 albedo;
@@ -703,7 +707,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
             lampState.InterlockedAdd(GainOffset + table * 64 + 32, 1, unused);
             if (Luma(rebuilt) < 0.002) lampState.InterlockedAdd(GainOffset + table * 64 + 36, 1, unused);
         }
-        light += (reflection ? saturate(rebuilt + emission) : saturate(rebuilt) + emission) * (1 - confidence);
+        light += (reflection ? saturate(rebuilt + emission) : min(rebuilt, 16.0) + emission) * (1 - confidence);
     }
     // Sample listed emitters explicitly. Keep the rest of the hit's radiance in the hemisphere estimator.
     if (!reflection && any(emission > 0)) {
@@ -757,7 +761,7 @@ float3 SampleEmitter(float3 origin, float3 normal, inout uint state)
     if (hit < 0 || surface.instance != emitter.instance || surface.primitive != emitter.primitive) return 0;
     const uint texture = surface.material.z >> 16;
     if (!texture) return 0;
-    const float3 emission = ExpandRadiance(SampleMaterial(texture, 0, SurfaceUv(surface), true), 0);
+    const float3 emission = ExpandLinear(SampleMaterial(texture, 0, SurfaceUv(surface), true));
     const float3 areaNormal = cross(emitter.edgeU, emitter.edgeV) * 0.5;
     const float falloff = 1 - smoothstep(bounceReach * 0.8, bounceReach, distance);
     const float weight = cosine * abs(dot(areaNormal, direction)) * total /
@@ -946,7 +950,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
             ray.TMin = 0;
             ray.TMax = bounceReach;
             float distanceHit;
-            bounce += HitRadiance(ray, eye, false, 0, distanceHit);
+            // A quarter of the hemisphere's width a ray at the hit, narrower with more rays
+            bounce += HitRadiance(ray, eye, false, 0.5 * rsqrt(float(max(hemisphereRays, 1u))), distanceHit);
         }
         bounce /= max(hemisphereRays, 1u);
         if (emitterCount > 0 && bounceRays > 0) {
@@ -1352,7 +1357,7 @@ void Atrous(uint3 id : SV_DispatchThreadID)
         spreadWeight += k;
     }
     const float brightness = Luma(centre.rgb);
-    const float brightnessScale = 4 * sqrt(max(spread / spreadWeight, 0)) + 1e-3;
+    const float centreSpread = max(spread / spreadWeight, 0);
     // A slanted surface's distance changes with the tap's spacing
     const float distanceScale = (0.006 * guide.y + 1) * float(step);
     static const float kernel[3] = {0.375, 0.25, 0.0625};
@@ -1365,8 +1370,12 @@ void Atrous(uint3 id : SV_DispatchThreadID)
             const float4 neighbourGuide = parity == 0 ? historyB[tap] : historyA[tap];
             if (neighbourGuide.z <= 0) continue;
             const float4 value = AtrousRead(tap, iteration);
+            // Brightness: how far apart the two are against both their spreads, a statistical test as in
+            // denoisers that weigh means with their variances; a settled, sure texel keeps its value
+            const float difference = Luma(value.rgb) - brightness;
+            const float spreads = centreSpread + max(value.a, 0) + 1e-6;
             const float w = kernel[abs(x)] * kernel[abs(y)] * exp(-abs(neighbourGuide.y - guide.y) / distanceScale) *
-                exp(-abs(Luma(value.rgb) - brightness) / brightnessScale);
+                exp(-difference * difference / (8 * spreads));
             sum += w * value.rgb;
             variance += w * w * value.a;
             weight += w;
