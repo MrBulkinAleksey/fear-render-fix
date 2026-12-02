@@ -396,6 +396,7 @@ public:
             normalWritten_ = 0;
             normalStaging_.clear();
             surfaceCount_ = 0;
+            poseSurfaces_.clear();
             textureSlots_.clear();
             materialCopies_.clear();
             materialUpload_.clear();
@@ -858,6 +859,11 @@ private:
     ID3D12Resource* reflectionSourceView_ = nullptr;
 
     std::uint64_t payloadSerial_ = 0;
+    // A character pose's surface (texture and coordinates, which do not change with the pose), kept across its rebuilds
+    struct PoseSurface {
+        std::uint32_t surface = 0, texcoords = 0, triangles = 0;
+    };
+    std::unordered_map<std::uint64_t, PoseSurface> poseSurfaces_;
     struct Bottom {
         ComPtr<ID3D12Resource> result;
         float center[3]{}, extent[3]{}; // local bounds of a rigid mesh
@@ -997,6 +1003,7 @@ private:
                         bottom.texcoords = static_cast<std::uint32_t>(TexcoordData + texcoordsWritten_);
                         StageMaterial(bottom.texcoords, base + rt_link::MaterialsOffset + offset, bytes);
                         texcoordsWritten_ += bytes;
+                        if (bottom.dynamic) poseSurfaces_[record.geometry].texcoords = bottom.texcoords;
                     }
                     if (bottom.texcoords) {
                         const std::uint32_t diffuseSlot = diffuse == textureSlots_.end() ? 0 : diffuse->second;
@@ -1238,6 +1245,20 @@ private:
                 bottom.center[axis] = (high + low) * 0.5f;
                 bottom.extent[axis] = (high - low) * 0.5f;
             }
+        }
+        if (dynamic) {
+            // No triangle normals (they follow the pose): such hits get the texture and the ambient, not the lamps
+            auto& pose = poseSurfaces_[record.key];
+            if (!pose.surface && surfaceCount_ < MaxSurfaces) pose.surface = ++surfaceCount_;
+            if (pose.surface && pose.triangles != record.triangleCount) {
+                pose.triangles = record.triangleCount;
+                pose.texcoords = 0;
+                const std::uint32_t surface[]{0, 0, 0, 0};
+                StageMaterial((pose.surface - 1) * 16, surface, sizeof(surface));
+            }
+            bottom.surface = pose.surface;
+            bottom.triangles = record.triangleCount;
+            bottom.texcoords = pose.texcoords;
         }
         if (!dynamic && surfaceCount_ < MaxSurfaces) {
             bottom.normalBase = AddNormals(record, data);

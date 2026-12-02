@@ -172,6 +172,7 @@ bool rtEnabled = false; // [RayTracing] Enabled, as buffer_census::copyBuffers f
 bool rtAmbientOcclusion = false; // [RayTracing] AmbientOcclusion: the traced occlusion takes the screen-space one's place
 bool rtBounce = false; // [RayTracing] Bounce: the traced bounce takes the screen-space one's place
 bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
+bool rtCharacters = true; // [RayTracing] Characters: characters and bodies in the traced scene
 std::vector<rt_link::Light> rtFrameLights;
 // [RayTracing] LightRadius: kept level lamps whose reach comes this close to the eye light the rays (game units)
 float rtLightRadius = 3000.0f;
@@ -4603,6 +4604,7 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     setRayTracing(live_server::rtReflectionsRequest, live_server::rtReflectionsStatus, rtReflections, "rt-reflections");
     setRayTracing(live_server::rtLampShadowsRequest, live_server::rtLampShadowsStatus, rtLampShadows, "rt-lamp-shadows");
     setRayTracing(live_server::rtLampLightRequest, live_server::rtLampLightStatus, rtLampLight, "rt-lamp-light");
+    setRayTracing(live_server::rtCharactersRequest, live_server::rtCharactersStatus, rtCharacters, "rt-characters");
     PollLightScan();
     const bool keyPressed = keyDown && !keyWasDown;
     const bool replayKeyPressed = replayKeyDown && !replayKeyWasDown;
@@ -5256,7 +5258,8 @@ void CacheRtEmitters(const rt_scene::Instance& instance, std::uint64_t key, cons
     if (kept) rtLink.emissiveGeometry.emplace(key, std::move(triangles));
 }
 
-void QueueRtMaterial(const rt_scene::Instance& instance, std::uint64_t key, const rt_scene::Store& store)
+// pose: a character's, whose geometry is skinned each time (its emitters, from the unposed mesh, are left out)
+void QueueRtMaterial(const rt_scene::Instance& instance, std::uint64_t key, const rt_scene::Store& store, bool pose = false)
 {
     if (!instance.hasUv || (!rtBounce && !rtReflections && !rtLampLight && rtView != 4 && rtView != 5)) return;
     const auto group = rtLink.materials.find(rt_scene::MaterialRangeKey(instance));
@@ -5288,7 +5291,7 @@ void QueueRtMaterial(const rt_scene::Instance& instance, std::uint64_t key, cons
     std::memcpy(output, &record, sizeof(record));
     std::memcpy(output + sizeof(record), rtLink.uvs.data(), bytes);
     rtLink.boundMaterials[key] = material;
-    if (emissiveChanged) CacheRtEmitters(instance, key, store, material.emissive);
+    if (emissiveChanged && !pose) CacheRtEmitters(instance, key, store, material.emissive);
 }
 
 HANDLE RtSceneMapping()
@@ -5854,6 +5857,7 @@ void RtWritePayload()
         }
         const auto key = rt_scene::GeometryKey(instance);
         if (instance.skinned) {
+            if (!rtCharacters) continue;
             if (rtLink.lastEyeKnown) {
                 double distance = 0;
                 for (unsigned axis = 0; axis < 3; ++axis) {
@@ -5901,6 +5905,9 @@ void RtWritePayload()
             ++skinnedSent;
             ++rtLink.skinSent;
             lastPose = payload;
+            // Its texture: sent once a pose (the helper keeps it for the key across rebuilds); without it a character
+            // hit off screen showed as a grey figure
+            QueueRtMaterial(instance, dynamicKey, store, true);
             place(instance, dynamicKey);
             continue;
         }
@@ -6779,6 +6786,7 @@ DWORD WINAPI Initialize(void* self)
         rtReflections = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Reflections", 0, path) != 0;
         rtLampShadows = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampShadows", 0, path) != 0;
         rtLampLight = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampLight", 0, path) != 0;
+        rtCharacters = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Characters", 1, path) != 0;
         {
             wchar_t radius[32]{};
             GetPrivateProfileStringW(L"RayTracing", L"LightRadius", L"3000", radius, 32, path);

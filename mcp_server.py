@@ -321,8 +321,11 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
         return live_state(live_port, f"rt-ao {'on' if enabled else 'off'}")
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
-    def live_set_rt_lighting(effect: Literal["reflections", "lamp_shadows", "lamp_light"], enabled: bool) -> dict[str, Any]:
-        """Toggle DXR reflections, shadows on native lamps, or off-screen point-lamp lighting of ray hits."""
+    def live_set_rt_lighting(
+        effect: Literal["reflections", "lamp_shadows", "lamp_light", "characters"], enabled: bool
+    ) -> dict[str, Any]:
+        """Toggle DXR reflections, shadows on native lamps, off-screen lamp lighting of ray hits, or characters and bodies
+        in the traced scene."""
         status = live_state(live_port).get(f"rt_{effect}")
         if status not in (0, 1):
             raise ToolError("Enable ray tracing in a game package that supports this effect")

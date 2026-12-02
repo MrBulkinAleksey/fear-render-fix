@@ -91,6 +91,8 @@ inline std::atomic<int> rtBounceStatus = -1;
 inline std::atomic<int> rtReflectionsRequest = -1, rtReflectionsStatus = -1;
 inline std::atomic<int> rtLampShadowsRequest = -1, rtLampShadowsStatus = -1;
 inline std::atomic<int> rtLampLightRequest = -1, rtLampLightStatus = -1;
+// rt-characters on|off: characters and bodies in the traced scene (each pose skinned and rebuilt)
+inline std::atomic<int> rtCharactersRequest = -1, rtCharactersStatus = -1;
 // The level lamps the registry keeps (rt-lights in the log), and rt-light-scan's state (light_scan.hpp)
 inline std::atomic<unsigned> rtLightsKept = 0;
 // indirect-ray: length, thickness, feedback; read by the render thread once ready
@@ -328,7 +330,7 @@ inline void SendStatus(SOCKET client, bool accepted, bool includeClouds = false)
         "\"contact_shadows\":%s,\"contact_shadow_draws\":%u,\"contact_shadow_lights\":%u,\"contact_shadow_light\":%s,"
         "\"indirect_light\":%s,\"reflection_filter\":%s,\"ambient_occlusion\":%s,\"temporal_noise\":%s,"
         "\"object_motion\":%s,\"detail_textures\":%s,\"screen_reflections\":%s,\"indirect_rays\":%s,\"rt_view\":%d,"
-        "\"rt_ao\":%d,\"rt_bounce\":%d,\"rt_reflections\":%d,\"rt_lamp_shadows\":%d,\"rt_lamp_light\":%d,"
+        "\"rt_ao\":%d,\"rt_bounce\":%d,\"rt_reflections\":%d,\"rt_lamp_shadows\":%d,\"rt_lamp_light\":%d,\"rt_characters\":%d,"
         "\"rt_lights_kept\":%u,\"rt_light_scan\":\"%s\"%s%s}",
         unsigned(GetCurrentProcessId()), phase, unsigned(capture >> 32), unsigned(capture), accepted ? "true" : "false",
         tick ? static_cast<long long>(GetTickCount() - tick) : -1ll,
@@ -340,7 +342,8 @@ inline void SendStatus(SOCKET client, bool accepted, bool includeClouds = false)
         lighting & 64 ? "true" : "false", lighting & 128 ? "true" : "false", rtViewStatus.load(std::memory_order_relaxed),
         rtAoStatus.load(std::memory_order_relaxed), rtBounceStatus.load(std::memory_order_relaxed),
         rtReflectionsStatus.load(std::memory_order_relaxed), rtLampShadowsStatus.load(std::memory_order_relaxed),
-        rtLampLightStatus.load(std::memory_order_relaxed), rtLightsKept.load(std::memory_order_relaxed),
+        rtLampLightStatus.load(std::memory_order_relaxed), rtCharactersStatus.load(std::memory_order_relaxed),
+        rtLightsKept.load(std::memory_order_relaxed),
         scanStates[std::clamp(light_scan::state.load(std::memory_order_relaxed), 0, 3)], effectFields, cloudFields);
     if (bytes > 0 && bytes < int(sizeof(json)) && SendHeader(client, static_cast<DWORD>(bytes))) {
         Send(client, json, static_cast<DWORD>(bytes));
@@ -579,6 +582,9 @@ inline void Serve(SOCKET client)
             SendStatus(client, true);
         } else if (command == "rt-lamp-light on" || command == "rt-lamp-light off") {
             rtLampLightRequest.store(command.ends_with(" on"), std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command == "rt-characters on" || command == "rt-characters off") {
+            rtCharactersRequest.store(command.ends_with(" on"), std::memory_order_relaxed);
             SendStatus(client, true);
         } else if (command.size() == 9 && command.starts_with("rt-view ") && command[8] >= '0' && command[8] <= '5') {
             rtViewRequest.store(command[8] - '0', std::memory_order_relaxed);
