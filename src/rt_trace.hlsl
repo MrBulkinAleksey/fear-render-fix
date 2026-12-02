@@ -112,13 +112,15 @@ float3 WorldAt(int2 pixel, out bool valid)
 {
     pixel = clamp(pixel, int2(0, 0), int2(renderSize) - 1);
     const float z = depth[pixel];
-    valid = z < 1.0;
+    valid = z >= 0 && z < 1;
+    if (!valid) return 0;
     // D3D9 pixel centres sit on integer coordinates, as in fsr_prepare.hlsl. The depth was drawn with FSR's shift:
     // a pixel holds the surface the unshifted camera sees that many pixels the other way
     const float2 shifted = float2(pixel) - jitter;
     const float2 ndc = float2(shifted.x * (2.0 / renderSize.x) - 1, 1 - shifted.y * (2.0 / renderSize.y));
     const float4 world = mul(clipToWorld, float4(ndc, z, 1));
-    return world.xyz / world.w;
+    valid = abs(world.w) > 1e-8 && all(isfinite(world));
+    return valid ? world.xyz / world.w : 0;
 }
 
 int2 PixelOf(uint2 texel)
@@ -282,8 +284,8 @@ float LightAt(float3 world, float3 eye, bool reflection, out float3 light)
     return reflection ? smoothstep(0, 0.075, min(edge.x, edge.y)) : 1;
 }
 
-// Cache camera samples for level triangles in world space. A slot contains a fingerprint and one atomic RGB sample
-// in the scene's original display encoding, so racing stores cannot pair a colour with a different point's key.
+// The texel indexes the low 20 bits of the key. Its 13-bit tag carries all remaining bits plus an empty sentinel,
+// alongside 6:7:6 display RGB. Update them atomically so concurrent stores cannot pair different colours and tags.
 uint RadianceKey(int3 cell, HitSurface surface)
 {
     return Hash(asuint(cell.x) * 73856093u ^ asuint(cell.y) * 19349663u ^ asuint(cell.z) * 83492791u ^
@@ -297,13 +299,13 @@ uint2 RadianceTexel(uint key)
 
 uint RadianceTag(uint key)
 {
-    return 1 + ((key >> 20) % 2047u);
+    return 1 + (key >> 20);
 }
 
 void StoreReflectionRadiance(uint key, float3 color)
 {
-    const uint3 rgb = uint3(round(sqrt(saturate(color)) * 127));
-    const uint packed = (RadianceTag(key) << 21) | (rgb.b << 14) | (rgb.g << 7) | rgb.r;
+    const uint3 rgb = uint3(round(sqrt(saturate(color)) * float3(63, 127, 63)));
+    const uint packed = (RadianceTag(key) << 19) | (rgb.b << 13) | (rgb.g << 6) | rgb.r;
     const uint2 at = RadianceTexel(key);
     uint unused;
     InterlockedExchange(reflectionRadiance[at], packed, unused);
@@ -314,9 +316,9 @@ bool ReadReflectionRadiance(uint key, out float3 color)
     const uint2 at = RadianceTexel(key);
     uint packed;
     InterlockedOr(reflectionRadiance[at], 0, packed);
-    const float3 rgb = float3(packed & 127, (packed >> 7) & 127, (packed >> 14) & 127) / 127.0;
+    const float3 rgb = float3(packed & 63, (packed >> 6) & 127, (packed >> 13) & 63) / float3(63, 127, 63);
     color = rgb * rgb;
-    return (packed >> 21) == RadianceTag(key);
+    return (packed >> 19) == RadianceTag(key);
 }
 
 float3 DecodeSrgb(float3 value)
@@ -609,6 +611,25 @@ float3 UnpackNormal(float2 encoded)
     return normalize(normal);
 }
 
+float3 SurfaceEdge(float3 a, bool validA, float3 b, bool validB)
+{
+    const float lengthA = dot(a, a), lengthB = dot(b, b);
+    validA = validA && lengthA > 1e-8;
+    validB = validB && lengthB > 1e-8;
+    if (validA && (!validB || lengthA < lengthB)) return a;
+    return validB ? b : 0;
+}
+
+void ClearTrace(uint2 coord)
+{
+    raw[coord] = view == 3 ? 1000 : 1;
+    bounceRaw[coord] = 0;
+    if (wantReflection != 0) {
+        reflectionRaw[coord] = 0;
+        reflectionGuide[coord] = 0;
+    }
+}
+
 [numthreads(8, 8, 1)]
 void Trace(uint3 id : SV_DispatchThreadID)
 {
@@ -617,23 +638,24 @@ void Trace(uint3 id : SV_DispatchThreadID)
     bool valid;
     const float3 position = WorldAt(pixel, valid);
     if (!valid) {
-        raw[id.xy] = view == 3 ? 1000 : 1;
-        bounceRaw[id.xy] = 0;
-        if (wantReflection != 0) {
-            reflectionRaw[id.xy] = 0;
-            reflectionGuide[id.xy] = 0;
-        }
+        ClearTrace(id.xy);
         return;
     }
     // The normal from the nearer neighbour on each axis, so edges take the surface the pixel is on
-    bool unused;
-    const float3 right = WorldAt(pixel + int2(1, 0), unused) - position;
-    const float3 left = position - WorldAt(pixel - int2(1, 0), unused);
-    const float3 down = WorldAt(pixel + int2(0, 1), unused) - position;
-    const float3 up = position - WorldAt(pixel - int2(0, 1), unused);
-    const float3 dx = dot(right, right) < dot(left, left) ? right : left;
-    const float3 dy = dot(down, down) < dot(up, up) ? down : up;
-    float3 normal = normalize(cross(dy, dx));
+    bool rightValid, leftValid, downValid, upValid;
+    const float3 right = WorldAt(pixel + int2(1, 0), rightValid) - position;
+    const float3 left = position - WorldAt(pixel - int2(1, 0), leftValid);
+    const float3 down = WorldAt(pixel + int2(0, 1), downValid) - position;
+    const float3 up = position - WorldAt(pixel - int2(0, 1), upValid);
+    const float3 dx = SurfaceEdge(right, rightValid, left, leftValid);
+    const float3 dy = SurfaceEdge(down, downValid, up, upValid);
+    float3 normal = cross(dy, dx);
+    const float normalSquared = dot(normal, normal);
+    if (view != 3 && (!isfinite(normalSquared) || normalSquared <= 1e-12)) {
+        ClearTrace(id.xy);
+        return;
+    }
+    normal *= rsqrt(max(normalSquared, 1e-12));
     const float3 eye = Eye();
     if (dot(normal, eye - position) < 0) normal = -normal;
 
@@ -673,13 +695,13 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 origin = surface + normal * (onScene ? bias : bias + 0.01 * distance);
 
     uint state = Hash(id.x * 1973 + id.y * 9277 + frame * 26699);
+    const float viewDepth = dot(worldToClip[3], float4(position, 1));
     if (wantReflection != 0) {
         const float3 shading = ReflectionNormal(pixel, normal);
-        const float viewDepth = dot(worldToClip[3], float4(position, 1));
         float4 spec = 1;
         [branch] if (reflectionNormalMode) spec = reflectionSpecular[pixel];
         const float3 specColor = reflectionNormalMode == 2 ? DecodeSrgb(spec.rgb) : spec.rgb;
-        const bool reflective = viewDepth > 0 && dot(shading, shading) > 0.5 && dot(-forward, shading) > 0 &&
+        const bool reflective = viewDepth > 0 && viewDepth <= 65504 && dot(shading, shading) > 0.5 && dot(-forward, shading) > 0 &&
             max(specColor.r, max(specColor.g, specColor.b)) >= 0.02;
         reflectionRaw[id.xy] = 0;
         reflectionGuide[id.xy] = 0;
@@ -736,7 +758,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         bounce /= max(hemisphereRays, 1u);
         if (emitterCount > 0 && bounceRays > 0) bounce += SampleEmitter(origin, normal, state);
     }
-    bounceRaw[id.xy] = float4(bounce, 0);
+    bounceRaw[id.xy] = float4(bounce, min(viewDepth, 65504));
 }
 
 float3 CubeDirection(uint face, float2 uv)
@@ -784,13 +806,52 @@ float3 ReadBounce(int2 texel)
     return (parity == 0 ? bounceA[texel] : bounceB[texel]).rgb;
 }
 
+float RadiancePeak(float3 color)
+{
+    return max(color.r, max(color.g, color.b));
+}
+
+float3 LimitRadiance(float3 color, float limit)
+{
+    if (!all(isfinite(color))) return 0;
+    return color * min(1, limit / max(RadiancePeak(color), 1e-4));
+}
+
+// Keep coherent highlights and only limit samples that stand far above nearby samples on the same receiver.
+float NeighbourRadianceLimit(uint2 coord, float distance, bool reflection, float4 guide)
+{
+    const float tolerance = max(3, 0.015 * distance);
+    const float3 normal = reflection ? UnpackNormal(guide.xy) : 0;
+    float brightest = 0, second = 0;
+    uint neighbours = 0;
+    [unroll]
+    for (int i = 0; i < 9; ++i) {
+        if (i == 4) continue;
+        const int2 tap = int2(coord) + int2(i % 3 - 1, i / 3 - 1);
+        if (any(tap < 0) || any(tap >= int2(traceSize))) continue;
+        const float4 value = reflection ? reflectionRaw[tap] : bounceRaw[tap];
+        if (value.a <= 0 || abs(value.a - distance) > tolerance || !all(isfinite(value))) continue;
+        if (reflection) {
+            const float4 neighbourGuide = reflectionGuide[tap];
+            if (abs(neighbourGuide.w - guide.w) > 0.12 || dot(normal, UnpackNormal(neighbourGuide.xy)) < 0.94) continue;
+        }
+        ++neighbours;
+        const float peak = RadiancePeak(value.rgb);
+        second = max(second, min(brightest, peak));
+        brightest = max(brightest, peak);
+    }
+    return neighbours >= 3 ? max(0.10, max(brightest, 3 * second) + 0.04) : 32;
+}
+
 void ResolveReflection(uint2 coord, float3 position)
 {
     const float4 current = reflectionRaw[coord];
     const float4 guide = reflectionGuide[coord];
     float4 color = 0, geometry = 0;
     if (current.a > 0) {
-        color = float4(current.rgb, guide.z > 0 ? 1 : 0);
+        float3 previousColor = 0;
+        float blend = 1;
+        color.a = guide.z > 0 ? 1 : 0;
         geometry = float4(guide.xy, current.a, guide.z);
         if (reflectionHistoryValid) {
             const float4 previous = mul(previousWorldToClip, float4(position, 1));
@@ -828,8 +889,10 @@ void ResolveReflection(uint2 coord, float3 position)
                     }
                 }
                 if (total > 0.2) {
-                    const float blend = lerp(0.38, 0.12, guide.w);
-                    color = lerp(history / total, color, blend);
+                    blend = lerp(0.38, 0.12, guide.w);
+                    history /= total;
+                    previousColor = history.rgb;
+                    color.a = lerp(history.a, color.a, blend);
                     if (hitWeight > 0 && color.a > 0.08) {
                         const float oldHit = hitTotal / hitWeight;
                         geometry.w = guide.z > 0 ? lerp(oldHit, guide.z, blend) : oldHit;
@@ -837,6 +900,12 @@ void ResolveReflection(uint2 coord, float3 position)
                 }
             }
         }
+        float limit = 32;
+        // Very glossy surfaces can legitimately show a point-sized highlight on just one pixel.
+        [branch] if (guide.w > 0.16 && max(RadiancePeak(current.rgb), RadiancePeak(previousColor)) > 0.10) {
+            limit = lerp(4, NeighbourRadianceLimit(coord, current.a, true, guide), smoothstep(0.16, 0.42, guide.w));
+        }
+        color.rgb = lerp(LimitRadiance(previousColor, limit * 1.5), LimitRadiance(current.rgb, limit), blend);
     }
     if (parity == 0) {
         reflectionHistoryB[coord] = color;
@@ -846,7 +915,6 @@ void ResolveReflection(uint2 coord, float3 position)
         reflectionGeometryA[coord] = geometry;
     }
     const float4 resolved = float4(color.rgb, color.a > 0.08 ? current.a : 0);
-    reflectionRaw[coord] = resolved;
     if (writeGame & 4) gameReflection[coord] = resolved;
 }
 
@@ -859,18 +927,20 @@ void Temporal(uint3 id : SV_DispatchThreadID)
     if (wantReflection != 0) ResolveReflection(id.xy, position);
     if (wantOcclusion == 0 && wantBounce == 0) return;
     const float current = raw[id.xy];
-    const float3 currentBounce = bounceRaw[id.xy].rgb;
+    const float4 bounce = bounceRaw[id.xy];
+    const bool keepBounce = wantBounce && bounce.a > 0;
     const float distance = valid ? length(position - Eye()) : 0;
 
     float blended = current;
-    float3 blendedBounce = currentBounce;
+    float3 previousBounce = 0;
+    float bounceBlend = 1;
     float frames = 1;
     if (historyValid != 0 && valid) {
         // Where this surface was in the last frame's trace texels
         const float4 clip = mul(previousWorldToClip, float4(position, 1));
         if (clip.w > 1e-3) {
             const float2 ndc = clip.xy / clip.w;
-            const float2 pixel = float2((ndc.x + 1) * 0.5 * renderSize.x, (1 - ndc.y) * 0.5 * renderSize.y);
+            const float2 pixel = (ndc * float2(0.5, -0.5) + 0.5) * renderSize + previousJitter;
             const float2 texel = pixel * float2(traceSize) / float2(renderSize);
             const int2 base = int2(floor(texel));
             const float2 f = texel - base;
@@ -888,17 +958,27 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                 weight += w;
                 sum += w * history.x;
                 count += w * history.z;
-                if (wantBounce != 0) bounceSum += w * ReadBounce(tap);
+                if (keepBounce) bounceSum += w * ReadBounce(tap);
             }
             if (weight > 0.25) {
                 frames = min(count / weight + 1, 16);
                 blended = lerp(sum / weight, current, 1 / frames);
                 // The bounce's rays are fewer and noisier: a longer history
-                if (wantBounce != 0) blendedBounce = lerp(bounceSum / weight, currentBounce, 1 / min(frames * 2, 32));
+                if (keepBounce) {
+                    previousBounce = bounceSum / weight;
+                    bounceBlend = 1 / min(frames * 2, 32);
+                }
             }
         }
     }
     const float4 result = float4(blended, distance, valid ? frames : 0, 0);
+    float3 blendedBounce = 0;
+    if (keepBounce) {
+        float limit = 32;
+        [branch] if (max(RadiancePeak(bounce.rgb), RadiancePeak(previousBounce)) > 0.10)
+            limit = NeighbourRadianceLimit(id.xy, bounce.a, false, 0);
+        blendedBounce = lerp(LimitRadiance(previousBounce, limit * 1.5), LimitRadiance(bounce.rgb, limit), bounceBlend);
+    }
     const float4 bounceResult = float4(blendedBounce, 0);
     if (parity == 0) {
         historyB[id.xy] = result;
@@ -984,9 +1064,15 @@ void Show(uint3 id : SV_DispatchThreadID)
     const float edge = view == 1 && id.x + 2 >= outputSize.x / 2 ? 0.0 : 1.0;
     if (view == 4 || view == 5) {
         // The bounce, brightened and back to the display's gamma
-        const float3 rgb = view == 5 ? sqrt(saturate(reflectionRaw[clamp(int2(round(texel)), int2(0, 0), last)].rgb)) :
-            sqrt(saturate(lerp(lerp(bounceRaw[taps[0]].rgb, bounceRaw[taps[1]].rgb, f.x),
+        float3 rgb;
+        if (view == 5) {
+            const int2 at = clamp(int2(round(texel)), int2(0, 0), last);
+            const float4 reflection = parity == 0 ? reflectionHistoryA[at] : reflectionHistoryB[at];
+            rgb = reflection.a > 0.08 ? sqrt(saturate(reflection.rgb)) : 0;
+        } else {
+            rgb = sqrt(saturate(lerp(lerp(bounceRaw[taps[0]].rgb, bounceRaw[taps[1]].rgb, f.x),
                 lerp(bounceRaw[taps[2]].rgb, bounceRaw[taps[3]].rgb, f.x), f.y) * 4));
+        }
         outputBgra[id.xy] = float4(rgb.b, rgb.g, rgb.r, 1);
         return;
     }

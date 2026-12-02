@@ -292,6 +292,7 @@ public:
         constants.outputSize[0] = width;
         constants.outputSize[1] = height;
         constants.view = view;
+        constants.parity = parity_;
         Bind(list, constants);
         list->SetPipelineState(show_.Get());
         list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
