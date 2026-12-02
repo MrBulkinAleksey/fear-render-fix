@@ -4983,6 +4983,7 @@ struct RtLink {
         rt_link::TextureRecord record{};
         std::vector<std::uint32_t> pixels;
         bool hasColor = false;
+        bool emits = false;   // some texel brighter than 24 of 255 in a channel: worth an emissive map
     };
     struct Material {
         std::uint32_t diffuse = 0, emissive = 0;
@@ -5091,6 +5092,9 @@ bool ReadRtTextureImage(IDirect3DBaseTexture9* base, D3DRESOURCETYPE type, RtLin
     }
     texture.hasColor = std::any_of(texture.pixels.begin(), texture.pixels.end(),
         [](std::uint32_t pixel) { return (pixel & 0x00ffffffu) != 0; });
+    texture.emits = std::any_of(texture.pixels.begin(), texture.pixels.end(), [](std::uint32_t pixel) {
+        return (pixel & 0xff) > 24 || ((pixel >> 8) & 0xff) > 24 || ((pixel >> 16) & 0xff) > 24;
+    });
     rtLink.textureCacheBytes += texture.pixels.size() * sizeof(std::uint32_t);
     return true;
 }
@@ -5900,6 +5904,12 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
         RtLink::Material material{
             materialShader->diffuseSampler >= 0 ? ReadRtTexture(device, materialShader->diffuseSampler) : 0,
             materialShader->emissiveSampler >= 0 ? ReadRtTexture(device, materialShader->emissiveSampler) : 0};
+        // Most of FEAR's materials have a black placeholder bound for their emissive map: such a map emits nothing
+        // and must not make the surface an emitter (in game every textured hit was one)
+        if (material.emissive) {
+            const auto emissive = rtLink.textures.find(material.emissive);
+            if (emissive == rtLink.textures.end() || !emissive->second.emits) material.emissive = 0;
+        }
         if (!material.diffuse && !material.emissive) return;
         if (material.diffuse && (rtReflections || rtView == 5)) material.ambient = ReadRtAmbientColor(device);
         auto& ranges = rtLink.materials[rt_scene::MaterialRangeKey(instance)];

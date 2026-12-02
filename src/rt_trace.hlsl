@@ -689,6 +689,8 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     const uint emissive = surface.material.z >> 16;
     const uint diffuse = surface.material.z & 0xffffu;
     const float2 uv = surface.material.z ? SurfaceUv(surface) : 0;
+    const float3 emitterColor = emissive ? SampleMaterial(emissive, 0, uv, true) : 0;
+    const bool glowing = Luma(emitterColor) > 0.02;
     // One hit in sixteen: on screen it also rebuilds its light from the world, to match the two (WorldGain); off
     // screen it is counted, and counted black where even the matched light leaves it so
     const bool sampled = wantLampLight != 0 && (Hash(asuint(world.x) ^ Hash(asuint(world.y) ^ Hash(asuint(world.z) + frame))) & 15) == 0;
@@ -699,16 +701,15 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
         if (visible >= 0.6) lampState.InterlockedAdd(at + 48, 1, unused);
         if (diffuse) lampState.InterlockedAdd(at + 52, 1, unused);
         if (dot(surface.normal, surface.normal) > 0.5) lampState.InterlockedAdd(at + 56, 1, unused);
-        if (emissive) lampState.InterlockedAdd(at + 60, 1, unused);
+        if (glowing) lampState.InterlockedAdd(at + 60, 1, unused);
     }
-    if (sampled && visible >= 0.6 && diffuse && !emissive) {
+    if (sampled && visible >= 0.6 && diffuse && !glowing) {
         float3 albedo;
         const float3 rebuilt = RebuiltLight(surface, world, uv, reflection, albedo);
         AddGainSample(table, shown, rebuilt, albedo);
     }
     if (reflection && confidence >= 0.999) return measured;
     if (confidence >= 0.999 && !emissive) return measured * falloff;
-    const float3 emitterColor = emissive ? SampleMaterial(emissive, 0, uv, true) : 0;
     const float3 emission = reflection ? emitterColor : ExpandLinear(emitterColor);
     const float3 observed = measured / max(confidence, 1e-4);
     float3 light = reflection ? measured : max(observed, emission) * confidence;
