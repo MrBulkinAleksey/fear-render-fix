@@ -556,7 +556,9 @@ void UpdateGains()
         if (first.w >= uint(4 * GainScale)) ambient = lerp(ambient, clamp(float(first.z) / float(first.w), 0.0, 2.0), 0.05);
         if (first.y >= uint(8 * GainScale)) {
             const float screen = max(float(first.x) - ambient * float(albedoLit), 0.0);
-            gain = lerp(gain, clamp(screen / float(first.y), 0.25, 8.0), 0.05);
+            // The reflections' table settled near 15 in game (the lamps' rebuilt light runs dim against the screen):
+            // capped at 8 it left lamp-lit places off screen half as bright as SSR showed them
+            gain = lerp(gain, clamp(screen / float(first.y), 0.25, 32.0), 0.05);
         }
         lampState.Store4(GainReport + table * 64, first);
         lampState.Store4(GainReport + table * 64 + 16, uint4(asuint(gain), asuint(ambient), counts.x, counts.y));
