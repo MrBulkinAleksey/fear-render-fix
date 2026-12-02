@@ -33,8 +33,8 @@ float EdgeFade(float2 uv)
 float3 LinearScene(float2 uv)
 {
     float3 rgb = tex2Dlod(Scene, float4(uv, 0, 0)).rgb;
-    float3 linearColor = rgb * rgb;
-    return Reflection.z > 0 ? ExpandRadiance(linearColor, 0.25) : linearColor;
+    // With DXR the reflections are HDR light, on the same scale as the ray-traced ones (rt_trace.hlsl SceneLight)
+    return Reflection.z > 0 ? UnpackHdr(rgb) : rgb * rgb;
 }
 
 bool SkinnedAt(float2 uv)
@@ -217,5 +217,8 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
     float3 f90 = saturate(f0 * 4 + 0.04) * (1 - 0.85 * roughness);
     float3 fresnel = lerp(f0, max(f0, f90), pow(grazing, 5));
     float3 light = radiance * fresnel * Reflection.x * (1 - 0.72 * roughness);
+    // HDR light added to the unpacked scene and packed back: an untouched pixel comes back exactly, a bright
+    // reflection rolls off instead of clipping
+    if (Reflection.z > 0) return float4(PackHdr(UnpackHdr(scene.rgb) + light), scene.a);
     return float4(sqrt(saturate(scene.rgb * scene.rgb + light)), scene.a);
 }

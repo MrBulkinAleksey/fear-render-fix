@@ -288,8 +288,8 @@ float3 SceneLight(int2 at, bool reflection)
     if (reflection && (colorInputs & 2u)) color = reflectionSource[at].bgr;
     else if (colorInputs & 1u) color = nativeColor[at].bgr;
     else color = sceneColor[at].rgb;
-    // Reflections stay on the scale the D3D9 SSR composite uses; the bounce takes the scene as HDR light
-    return reflection ? color * color : UnpackHdr(color);
+    // The scene as HDR light, for the bounce and the reflections alike (the SSR composite unpacks the same way)
+    return UnpackHdr(color);
 }
 
 // The scene's light where a world point is visible. With a spread (world units across the reflected lobe at the hit,
@@ -354,8 +354,8 @@ uint RadianceTag(uint key)
 
 void StoreRadiance(uint key, float3 color, uint table)
 {
-    // The bounce's table holds HDR light, packed as the scene is
-    const float3 encoded = table == 0 ? PackHdr(color) : sqrt(saturate(color));
+    // HDR light, packed as the scene is
+    const float3 encoded = PackHdr(color);
     const uint3 rgb = uint3(round(saturate(encoded) * float3(63, 127, 63)));
     const uint packed = (RadianceTag(key) << 19) | (rgb.b << 13) | (rgb.g << 6) | rgb.r;
     const uint2 at = RadianceTexel(key, table);
@@ -369,7 +369,7 @@ bool ReadRadiance(uint key, uint table, out float3 color)
     uint packed;
     InterlockedOr(reflectionRadiance[at], 0, packed);
     const float3 rgb = float3(packed & 63, (packed >> 6) & 127, (packed >> 13) & 63) / float3(63, 127, 63);
-    color = table == 0 ? UnpackHdr(rgb) : rgb * rgb;
+    color = UnpackHdr(rgb);
     return (packed >> 19) == RadianceTag(key);
 }
 
@@ -710,7 +710,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     }
     if (reflection && confidence >= 0.999) return measured;
     if (confidence >= 0.999 && !emissive) return measured * falloff;
-    const float3 emission = reflection ? emitterColor : ExpandLinear(emitterColor);
+    const float3 emission = ExpandLinear(emitterColor);
     const float3 observed = measured / max(confidence, 1e-4);
     float3 light = reflection ? measured : max(observed, emission) * confidence;
     if (confidence < 1) {
@@ -722,7 +722,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
             lampState.InterlockedAdd(GainOffset + table * 64 + 32, 1, unused);
             if (Luma(rebuilt) < 0.002) lampState.InterlockedAdd(GainOffset + table * 64 + 36, 1, unused);
         }
-        light += (reflection ? saturate(rebuilt + emission) : min(rebuilt, 16.0) + emission) * (1 - confidence);
+        light += (min(rebuilt, 16.0) + emission) * (1 - confidence);
     }
     // Sample listed emitters explicitly. Keep the rest of the hit's radiance in the hemisphere estimator.
     if (!reflection && any(emission > 0)) {
