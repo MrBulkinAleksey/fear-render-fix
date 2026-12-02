@@ -132,6 +132,11 @@ float4 ReflectionTrace(float2 halfUV : TEXCOORD0) : COLOR0
                     hitConfidence = confidence;
                     break;
                 }
+            } else if (Reflection.z > 0 && refinedZ > 0 && residual >= thickness) {
+                // The ray went behind something thicker than the screen can tell (the far side of a chair). Marching
+                // on would take whatever lies past it as a confident hit; with DXR that is a miss, the ray-traced
+                // hit sees the hidden side
+                break;
             }
         }
         previous = t;
