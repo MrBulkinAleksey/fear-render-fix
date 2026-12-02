@@ -21,7 +21,8 @@ constexpr std::size_t MaxInstances = 16384;
 constexpr std::size_t GeometryBytes = 16u << 20;
 constexpr std::size_t TextureBytes = 4u << 20;
 constexpr std::size_t MaterialBytes = 4u << 20;
-constexpr unsigned MaxTextureSide = 256;
+// A hit's texture: at 256 a side a near reflection off screen showed blurred textures
+constexpr unsigned MaxTextureSide = 512;
 constexpr unsigned MaxCubeSide = 128;
 // The lamps of the level near the eye (rt_link::Light::slot): those the game drew this frame and those it drew before
 constexpr unsigned MaxLights = 48;

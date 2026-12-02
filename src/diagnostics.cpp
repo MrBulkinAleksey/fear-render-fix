@@ -5021,6 +5021,7 @@ struct RtLink {
         std::vector<std::uint32_t> pixels;
         bool hasColor = false;
         bool emits = false;   // some texel brighter than 24 of 255 in a channel: worth an emissive map
+        bool read = false;    // its image was read; the pixels go once sent, unless it emits (CacheRtEmitters reads them)
     };
     struct Material {
         std::uint32_t diffuse = 0, emissive = 0;
@@ -5155,6 +5156,7 @@ bool ReadRtTextureImage(IDirect3DBaseTexture9* base, D3DRESOURCETYPE type, RtLin
         return (pixel & 0xff) > 24 || ((pixel >> 8) & 0xff) > 24 || ((pixel >> 16) & 0xff) > 24;
     });
     rtLink.textureCacheBytes += texture.pixels.size() * sizeof(std::uint32_t);
+    texture.read = true;
     return true;
 }
 
@@ -5184,7 +5186,7 @@ std::uint32_t ReadRtTexture(IDirect3DDevice9* device, DWORD sampler)
                 texture.record.faces = srgb ? rt_link::TextureSrgb : 0;
                 if (!ReadRtTextureImage(base, type, texture)) texture = {};
             }
-            if (!texture.pixels.empty()) result = id;
+            if (texture.read) result = id;
         }
     }
     IDirect3DBaseTexture9_Release(base);
@@ -5195,8 +5197,8 @@ bool QueueRtTexture(std::uint32_t id)
 {
     if (rtLink.sentTextures.contains(id)) return true;
     const auto found = rtLink.textures.find(id);
-    if (found == rtLink.textures.end() || found->second.pixels.empty()) return false;
-    const auto& texture = found->second;
+    if (found == rtLink.textures.end() || !found->second.read || found->second.pixels.empty()) return false;
+    auto& texture = found->second;
     const auto bytes = texture.pixels.size() * sizeof(std::uint32_t);
     const auto start = rtLink.texturePayload.size();
     if (start + sizeof(texture.record) + bytes > rt_link::TextureBytes) return false;
@@ -5205,6 +5207,11 @@ bool QueueRtTexture(std::uint32_t id)
     std::memcpy(output, &texture.record, sizeof(texture.record));
     std::memcpy(output + sizeof(texture.record), texture.pixels.data(), bytes);
     rtLink.sentTextures.insert(id);
+    // The helper keeps it for the epoch: up to 512 a side the copies would crowd the game's 32-bit address space
+    if (!texture.emits) {
+        rtLink.textureCacheBytes -= bytes;
+        std::vector<std::uint32_t>().swap(texture.pixels);
+    }
     return true;
 }
 
@@ -5219,7 +5226,8 @@ void CacheRtEmitters(const rt_scene::Instance& instance, std::uint64_t key, cons
 {
     rtLink.emissiveGeometry.erase(key);
     const auto texture = rtLink.textures.find(emissive);
-    if (texture == rtLink.textures.end() || !texture->second.hasColor || (texture->second.record.faces & ~rt_link::TextureSrgb) != 1 ||
+    if (texture == rtLink.textures.end() || !texture->second.hasColor || texture->second.pixels.empty() ||
+        (texture->second.record.faces & ~rt_link::TextureSrgb) != 1 ||
         !rt_scene::Extract(store, instance, rtLink.positions, rtLink.indices)) return;
     const auto& image = texture->second;
     const auto peak = [&](float u, float v) {

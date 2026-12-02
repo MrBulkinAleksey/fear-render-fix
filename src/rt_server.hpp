@@ -1027,7 +1027,8 @@ private:
     static constexpr std::size_t TexcoordData = TextureTable + MaxTextures * 16;
     static constexpr std::size_t TexcoordCapacity = 24u << 20;
     static constexpr std::size_t TextureData = TexcoordData + TexcoordCapacity;
-    static constexpr std::size_t TextureCapacity = 64u << 20;
+    // Up to 512 a side: a level's few hundred textures. The raw view stays under its 2^27 elements
+    static constexpr std::size_t TextureCapacity = 256u << 20;
     static constexpr std::size_t MaterialDataBytes = TextureData + TextureCapacity;
     ComPtr<ID3D12Resource> materialData_;
     D3D12_RESOURCE_STATES materialState_ = D3D12_RESOURCE_STATE_COMMON;
