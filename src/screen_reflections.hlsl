@@ -1,4 +1,7 @@
-// Trace the visible opaque scene at half resolution and reconstruct it at full resolution before FSR and the HUD.
+// Trace the visible opaque scene and reconstruct it at full resolution before FSR and the HUD. The trace target is
+// the scene's size: a smooth receiver (roughness below Reflection.w) gets a ray of its own, a rougher one a ray at
+// every second pixel both ways, which the composite spreads over the rest as before at half resolution. Half
+// resolution for all blurred the near-mirror doors next to Sikkmod's native reflection, which this one replaces.
 sampler2D Scene : register(s0);
 sampler2D Depth : register(s1);
 sampler2D Reflections : register(s2); // premultiplied hit radiance, confidence + 1 for a skinned hit (-1 for a miss)
@@ -14,7 +17,7 @@ float4 PreviousProjection[4] : register(c4);
 float4 Jitter : register(c8);    // previous and current frame shifts in pixels
 float4 WorldToView[3] : register(c10);
 float4 GBuffer : register(c13);
-float4 Reflection : register(c15); // strength, max ray length, DXR result from the previous frame
+float4 Reflection : register(c15); // strength, max ray length, DXR result from the previous frame, roughness below which a pixel traces its own ray
 
 #include "scene_view.hlsli"
 #include "scene_radiance.hlsli"
@@ -65,13 +68,17 @@ float3 HitRadiance(float2 uv, float z, float distance, float roughness, bool ski
     return sum / weight;
 }
 
-float4 ReflectionTrace(float2 halfUV : TEXCOORD0) : COLOR0
+float4 ReflectionTrace(float2 traceUV : TEXCOORD0) : COLOR0
 {
-    float2 uv = ReceiverUV(floor(halfUV / Temporal.zw));
+    const float2 pixel = floor(traceUV / Frame.xy);
+    const bool representative = all(fmod(pixel, 2) < 0.5);
+    float2 uv = (pixel + 0.5) * Frame.xy;
     float z = ViewZ(uv);
     if (z <= 0 || z > Settings.w || tex2Dlod(GBufferAlbedo, float4(uv, 0, 0)).a <= 0.5) return 0;
     float4 miss = float4(0, 0, 0, -1);
     float4 spec = tex2Dlod(GBufferSpecular, float4(uv, 0, 0));
+    // Alpha 0: no ray here, the composite reads the representatives around
+    if (!representative && MaterialRoughness(spec.a) >= Reflection.w) return 0;
     if (max(spec.r, max(spec.g, spec.b)) < 0.02) return miss;
 
     float3 p = ViewPosition(uv, z);
@@ -166,12 +173,22 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
     float2 base = floor(q), f = frac(q);
     float3 radiance = 0;
     float total = 0, coverage = 0;
-    [unroll]
-    for (int i = 0; i < 4; ++i) {
+    const bool smooth = MaterialRoughness(spec.a) < Reflection.w;
+    if (smooth) {
+        // Its own ray
+        const float4 own = tex2Dlod(Reflections, float4(uv, 0, 0));
+        if (own.a != 0) {
+            radiance = own.rgb;
+            total = 1;
+            coverage = own.a > 1 ? own.a - 1 : max(own.a, 0);
+        }
+    }
+    [loop]
+    for (int i = 0; i < (smooth ? 0 : 4); ++i) {
         float2 corner = float2(i % 2, i / 2);
         float2 tap = min(base + corner, rcp(Temporal.zw) - 1);
-        float4 sample = tex2Dlod(Reflections, float4((tap + 0.5) * Temporal.zw, 0, 0));
         float2 sampleUV = ReceiverUV(tap);
+        float4 sample = tex2Dlod(Reflections, float4(sampleUV, 0, 0));
         float4 tapNormal = tex2Dlod(GBufferNormal, float4(sampleUV, 0, 0));
         float4 tapSpec = tex2Dlod(GBufferSpecular, float4(sampleUV, 0, 0));
         float plane = dot(n, ViewPosition(sampleUV, ViewZ(sampleUV)) - p);

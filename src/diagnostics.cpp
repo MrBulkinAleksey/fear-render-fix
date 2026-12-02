@@ -345,6 +345,8 @@ bool EffectsTakeOver();
 bool reflectionFilterEnabled = false;
 bool screenReflectionsEnabled = false;
 float screenReflectionStrength = 1.0f;
+// [Lighting] ScreenReflectionsFullRes: the roughness below which a receiver traces its own SSR ray (0: none)
+float screenReflectionFullRoughness = 0.35f;
 reflection_filter::SceneCopy reflectionScene;
 
 using live_server::SiblingPath;
@@ -817,7 +819,8 @@ bool PrepareScreenReflections(IDirect3DDevice9* device, const D3DSURFACE_DESC& d
     if (cas.reflectionSurface) return true;
     HRESULT result = IDirect3DDevice9_CreatePixelShader(device, ReflectionTracePixelShader, &cas.reflections[0]);
     if (SUCCEEDED(result)) result = IDirect3DDevice9_CreatePixelShader(device, ReflectionCompositePixelShader, &cas.reflections[1]);
-    if (SUCCEEDED(result)) result = IDirect3DDevice9_CreateTexture(device, (desc.Width + 1) / 2, (desc.Height + 1) / 2,
+    // The scene's size: smooth receivers trace at every pixel, the rest at every second (screen_reflections.hlsl)
+    if (SUCCEEDED(result)) result = IDirect3DDevice9_CreateTexture(device, desc.Width, desc.Height,
         1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &cas.reflectionTrace, nullptr);
     if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(cas.reflectionTrace, 0, &cas.reflectionSurface);
     if (FAILED(result)) {
@@ -861,11 +864,11 @@ void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source,
     const float gbuffer[4] = {1, 0, 0, 0};
     bind(9, traced, D3DTEXF_POINT);
     // Both passes must agree on the radiance encoding. The trace stores HDR hits when the composite blends in DXR.
-    const float settings[4] = {screenReflectionStrength, 850, traced ? 1.0f : 0.0f, 0};
+    const float settings[4] = {screenReflectionStrength, 850, traced ? 1.0f : 0.0f, screenReflectionFullRoughness};
     IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 13);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbuffer, 1);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 15, settings, 1);
-    result = DrawScenePass(device, cas.reflections[0], cas.reflectionSurface, (desc.Width + 1) / 2, (desc.Height + 1) / 2);
+    result = DrawScenePass(device, cas.reflections[0], cas.reflectionSurface, desc.Width, desc.Height);
     if (SUCCEEDED(result)) result = original.SetRenderTarget(device, 0, source);
     if (SUCCEEDED(result)) {
         bind(0, cas.input, D3DTEXF_POINT);
@@ -6888,6 +6891,8 @@ DWORD WINAPI Initialize(void* self)
         if (std::isfinite(skinWidth)) skinScatterWidth = std::clamp(skinWidth, 0.2f, 8.0f);
         Log("status stage=skin-scatter strength=%.2f width=%.2f", skinScatterStrength, skinScatterWidth);
         reflectionFilterEnabled = GetPrivateProfileIntW(L"Lighting", L"ReflectionFilter", 1, path) != 0;
+        GetPrivateProfileStringW(L"Lighting", L"ScreenReflectionsFullRes", L"0.35", sharpness, 32, path);
+        if (const float rough = std::wcstof(sharpness, nullptr); std::isfinite(rough)) screenReflectionFullRoughness = std::clamp(rough, 0.0f, 1.0f);
         GetPrivateProfileStringW(L"Lighting", L"ScreenReflections", L"0", sharpness, 32, path);
         const float reflectionStrength = std::wcstof(sharpness, nullptr);
         screenReflectionsEnabled = std::isfinite(reflectionStrength) && reflectionStrength > 0;
