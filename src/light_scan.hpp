@@ -418,9 +418,9 @@ inline void Run(const std::vector<Lamp>& lamps, const std::vector<Range>& exclud
             const auto stride = holders[i + 1].first - holders[i].first;
             std::size_t j = i + 1;
             Set<unsigned> lampSet;
-            lampSet.insert(hits[holders[i].hit].lamp);
+            lampSet.insert(hits[holders[i].second].lamp);
             if (stride > 0 && stride <= 64)
-                while (j < holders.size() && holders[j].first - holders[j - 1].first == stride) lampSet.insert(hits[holders[j++].hit].lamp);
+                while (j < holders.size() && holders[j].first - holders[j - 1].first == stride) lampSet.insert(hits[holders[j++].second].lamp);
             if (j - i >= 3 && lampSet.size() >= 2) {
                 const auto region = RegionOf(regions, holders[i].first);
                 log("status stage=light-scan-array object_start=0x%X first=0x%08X stride=%u count=%zu lamps=%zu where=%s", unsigned(delta),
@@ -438,7 +438,7 @@ inline void Run(const std::vector<Lamp>& lamps, const std::vector<Range>& exclud
             if (inObject[i]) continue;
             const auto region = RegionOf(regions, holders[i].first);
             log("status stage=light-scan-holder object_start=0x%X location=0x%08X lamp=%u where=%s", unsigned(delta),
-                unsigned(holders[i].first), hits[holders[i].hit].lamp,
+                unsigned(holders[i].first), hits[holders[i].second].lamp,
                 region == unsigned(-1) ? "?" : Where(regions, holders[i].first, region).c_str());
             if (lone++ < 8) roots.push_back(holders[i].first);
         }
