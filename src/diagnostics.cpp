@@ -5152,7 +5152,19 @@ struct RtLink {
     // Characters since the last log line: why a skeletal instance was not sent, and how many were
     unsigned skinNoWorld = 0, skinNoBones = 0, skinExtract = 0, skinBudget = 0, skinSent = 0, skinReused = 0, skinFar = 0;
     std::uint64_t skinPayload = 0;
-    std::unordered_map<std::uint64_t, std::uint64_t> skinPoses; // dynamic key: the payload its pose last went in
+    // A character piece kept by where it is: its own pose key in the helper, its last placement, whether it is at rest
+    struct Body {
+        std::uint64_t key = 0, dynamicKey = 0;
+        rt_scene::Instance instance;
+        std::uint64_t lastFrame = 0, lastPose = 0; // skin payloads it was last drawn in and its pose last sent in
+        std::uint64_t lastDepthFrame = 0;          // the prop frame it was last drawn in (PropDepth's numbering)
+        double poseSum = 0;                        // its bones summed, to see it at rest
+        unsigned still = 0, missed = 0;
+        bool posedStill = false;                   // the pose sent last was a resting one
+    };
+    std::vector<Body> bodies;
+    std::uint64_t bodySerial = 0;
+    unsigned skinKept = 0;
     std::unordered_map<std::uint64_t, rt_scene::SkinnedMesh> skinMeshes; // a piece's unposed mesh, by its geometry key
     std::vector<std::uint32_t> freeLightSlots;
     std::uint32_t nextLightSlot = 1, lightGeneration = 0;
@@ -5826,6 +5838,34 @@ void PropDepthStep(IDirect3DDevice9* device)
     d.cursor = (slot + 1) % PropDepth::Slots;
 }
 
+// Whether a place was in sight in the frame the read back depth comes from: well in view then (within 15 m, inside
+// the middle of the frame) and the depth around it not nearer than the place by more than an object's size. Known
+// tells whether the depth there was read at all (a hidden place, not an empty one)
+bool SightedInDepth(const std::array<float, 3>& at, bool& known)
+{
+    const auto& depth = propDepth;
+    known = false;
+    const auto& viewProjection = depth.readyCamera.viewProjection;
+    double clip[4]{};
+    for (unsigned row = 0; row < 4; ++row)
+        clip[row] = viewProjection[row][0] * at[0] + viewProjection[row][1] * at[1] + viewProjection[row][2] * at[2] + viewProjection[row][3];
+    const double w = clip[3];
+    if (!(w > 50 && w < 1500 && std::abs(clip[0]) < 0.8 * w && std::abs(clip[1]) < 0.8 * w)) return false;
+    const int cx = int((clip[0] / w * 0.5 + 0.5) * depth.width), cy = int((0.5 - clip[1] / w * 0.5) * depth.height);
+    const double margin = 100 + 0.03 * w;
+    for (int y = cy - 1; y <= cy + 1; ++y)
+        for (int x = cx - 1; x <= cx + 1; ++x) {
+            if (x < 0 || y < 0 || x >= int(depth.width) || y >= int(depth.height)) continue;
+            const std::uint32_t texel = depth.texels[std::size_t(y) * depth.width + std::size_t(x)];
+            // scene_view.hlsli ViewZ: dot(rgb, (1, 1/256, 1/65536)) * scale is clip Z
+            const double z = ((texel >> 16 & 0xff) + (texel >> 8 & 0xff) / 256.0 + (texel & 0xff) / 65536.0) / 255.0 * depth.readyScale;
+            if (z <= 0) continue;
+            known = true;
+            if ((z - depth.readyCamera.zIntercept) / depth.readyCamera.zFromW >= w - margin) return true;
+        }
+    return false;
+}
+
 // Send new geometry and the last frame's instances while the helper is between requests.
 void RtWritePayload()
 {
@@ -5839,7 +5879,7 @@ void RtWritePayload()
         ++rtLink.epoch;
         ++rtLink.epochs;
         rtLink.sent.clear();
-        rtLink.skinPoses.clear();
+        rtLink.bodies.clear();
         rtLink.skinMeshes.clear();
         rtLink.level.clear();
         rtLink.alphaTextures.clear();
@@ -5940,7 +5980,6 @@ void RtWritePayload()
     constexpr float SkinnedRadius = 1500.0f;
     const std::uint64_t payload = ++rtLink.skinPayload;
     std::vector<std::pair<const rt_scene::Instance*, std::uint64_t>> moving;
-    std::unordered_map<std::uint64_t, unsigned> skinnedSeen;
     unsigned skinnedSent = 0;
     for (const auto& instance : rtGather.frame.Last()) {
         if (!instance.hasWorld) {
@@ -5961,18 +6000,53 @@ void RtWritePayload()
                     continue;
                 }
             }
-            // Several characters share a mesh: one dynamic geometry each, told apart by their order in the frame
-            const auto occurrence = skinnedSeen[key]++;
-            const std::uint64_t dynamicKey = (key ^ (std::uint64_t(occurrence + 1) * 0x9e3779b97f4a7c15ull)) | 1;
-            auto& lastPose = rtLink.skinPoses[dynamicKey];
-            if (lastPose && payload - lastPose < 6 && (payload + dynamicKey) % 3 != 0) {
-                place(instance, dynamicKey);
-                ++rtLink.skinReused;
-                continue;
-            }
             const auto* bones = rtGather.frame.LastBones(instance);
             if (!bones) {
                 ++rtLink.skinNoBones;
+                continue;
+            }
+            // Its body: the same piece (geometry) drawn within 64 units of where one was last, else a new one. A body
+            // keeps its pose key, so the helper's pose is the right one whichever others are drawn (by their order in
+            // the frame, keys moved to another character when one went out of view)
+            auto& bodies = rtLink.bodies;
+            std::ptrdiff_t match = -1;
+            float best = 64.0f * 64.0f;
+            for (std::size_t b = 0; b < bodies.size(); ++b) {
+                if (bodies[b].key != key || bodies[b].lastFrame == payload) continue;
+                float distance = 0;
+                for (unsigned axis = 0; axis < 3; ++axis) {
+                    const float offset = bodies[b].instance.objectToWorld[axis][3] - instance.objectToWorld[axis][3];
+                    distance += offset * offset;
+                }
+                if (distance < best) {
+                    best = distance;
+                    match = std::ptrdiff_t(b);
+                }
+            }
+            if (match < 0) {
+                if (bodies.size() >= 512) continue;
+                RtLink::Body fresh;
+                fresh.key = key;
+                fresh.dynamicKey = (key ^ (++rtLink.bodySerial * 0x9e3779b97f4a7c15ull)) | 1;
+                bodies.push_back(fresh);
+                match = std::ptrdiff_t(bodies.size() - 1);
+            }
+            auto& body = bodies[std::size_t(match)];
+            // Still when the bones did not change: a dead body comes to rest; its pose then need not go again
+            double poseSum = 0;
+            for (std::uint32_t r = 0; r < instance.boneRegisters; ++r)
+                for (unsigned c = 0; c < 4; ++c) poseSum += bones[r][c];
+            body.still = std::abs(poseSum - body.poseSum) <= 1e-3 * (1 + std::abs(poseSum)) ? body.still + 1 : 0;
+            body.poseSum = poseSum;
+            body.instance = instance;
+            body.lastFrame = payload;
+            body.lastDepthFrame = rtLink.propFrame + 1; // the prop frame this payload counts, the depth readback's numbering
+            body.missed = 0;
+            const std::uint64_t dynamicKey = body.dynamicKey;
+            if (body.lastPose && ((body.still >= 2 && body.posedStill) ||
+                    (payload - body.lastPose < 6 && (payload + dynamicKey) % 3 != 0))) {
+                place(instance, dynamicKey);
+                ++rtLink.skinReused;
                 continue;
             }
             auto& mesh = rtLink.skinMeshes[key];
@@ -6007,7 +6081,8 @@ void RtWritePayload()
             ++geometries;
             ++skinnedSent;
             ++rtLink.skinSent;
-            lastPose = payload;
+            body.lastPose = payload;
+            body.posedStill = body.still >= 2;
             // Its texture: sent once a pose (the helper keeps it for the key across rebuilds); without it a character
             // hit off screen showed as a grey figure
             QueueRtMaterial(instance, dynamicKey, store, true);
@@ -6018,6 +6093,25 @@ void RtWritePayload()
         else moving.emplace_back(&instance, key);
     }
     rtLink.lastSkinned = skinnedSent;
+    // Bodies not drawn this payload: one at rest for a second's worth of payloads (dead) stays in its last pose, as
+    // the props do, so reflections show the bodies of a fight out of view; it goes once its place is in sight but the
+    // game does not draw it (taken away, gibbed). One that moved lately (a living character) goes after a few payloads
+    {
+        constexpr unsigned BodyRestPayloads = 30, BodyMissFrames = 10;
+        const auto& depth = propDepth;
+        std::erase_if(rtLink.bodies, [&](auto& body) {
+            if (body.lastFrame == payload) return false;
+            if (body.still < BodyRestPayloads || !body.lastPose) return payload - body.lastFrame > 5;
+            bool known = false;
+            if (depth.ready && body.lastDepthFrame < depth.readyFrame &&
+                SightedInDepth({body.instance.objectToWorld[0][3], body.instance.objectToWorld[1][3], body.instance.objectToWorld[2][3]}, known) &&
+                ++body.missed >= BodyMissFrames)
+                return true;
+            place(body.instance, body.dynamicKey);
+            ++rtLink.skinKept;
+            return false;
+        });
+    }
     for (const auto& [key, instance] : rtLink.level) {
         if (!have(instance, key)) continue;
         QueueRtMaterial(instance, key, store);
@@ -6082,26 +6176,8 @@ void RtWritePayload()
     constexpr unsigned PropMissFrames = 10;
     const auto& depth = propDepth;
     const auto sighted = [&](const std::array<float, 3>& at) {
-        const auto& viewProjection = depth.readyCamera.viewProjection;
-        double clip[4]{};
-        for (unsigned row = 0; row < 4; ++row)
-            clip[row] = viewProjection[row][0] * at[0] + viewProjection[row][1] * at[1] + viewProjection[row][2] * at[2] +
-                viewProjection[row][3];
-        const double w = clip[3];
-        if (!(w > 50 && w < 1500 && std::abs(clip[0]) < 0.8 * w && std::abs(clip[1]) < 0.8 * w)) return false;
-        const int cx = int((clip[0] / w * 0.5 + 0.5) * depth.width), cy = int((0.5 - clip[1] / w * 0.5) * depth.height);
-        const double margin = 100 + 0.03 * w;
         bool known = false;
-        for (int y = cy - 1; y <= cy + 1; ++y)
-            for (int x = cx - 1; x <= cx + 1; ++x) {
-                if (x < 0 || y < 0 || x >= int(depth.width) || y >= int(depth.height)) continue;
-                const std::uint32_t texel = depth.texels[std::size_t(y) * depth.width + std::size_t(x)];
-                // scene_view.hlsli ViewZ: dot(rgb, (1, 1/256, 1/65536)) * scale is clip Z
-                const double z = ((texel >> 16 & 0xff) + (texel >> 8 & 0xff) / 256.0 + (texel & 0xff) / 65536.0) / 255.0 * depth.readyScale;
-                if (z <= 0) continue;
-                known = true;
-                if ((z - depth.readyCamera.zIntercept) / depth.readyCamera.zFromW >= w - margin) return true;
-            }
+        if (SightedInDepth(at, known)) return true;
         if (known) ++rtLink.propsHidden;
         return false;
     };
@@ -6654,15 +6730,14 @@ void RtSceneEndFrame()
         rtGather.notTriangleList, rtGather.noBuffers, rtGather.noMatrix);
     rtGather.depthDraws = rtGather.notTriangleList = rtGather.noBuffers = rtGather.noMatrix = 0;
     Log("status stage=rt-skinned unskinnable: no_weights=%u no_indices=%u no_bones=%u bone_count=%u bone_constants=%u; "
-        "payload: no_world=%u no_bones=%u extract_failed=%u over_budget=%u sent=%u reused=%u far=%u",
+        "payload: no_world=%u no_bones=%u extract_failed=%u over_budget=%u sent=%u reused=%u far=%u kept_bodies=%u bodies=%zu",
         rtGather.skinNoWeights, rtGather.skinNoIndices, rtGather.skinNoBones, rtGather.skinBoneCount, rtGather.skinConstants,
         rtLink.skinNoWorld, rtLink.skinNoBones, rtLink.skinExtract, rtLink.skinBudget, rtLink.skinSent, rtLink.skinReused,
-        rtLink.skinFar);
+        rtLink.skinFar, rtLink.skinKept, rtLink.bodies.size());
     rtGather.skinNoWeights = rtGather.skinNoIndices = rtGather.skinNoBones = rtGather.skinBoneCount = rtGather.skinConstants = 0;
     rtLink.skinNoWorld = rtLink.skinNoBones = rtLink.skinExtract = rtLink.skinBudget = rtLink.skinSent = 0;
-    rtLink.skinReused = rtLink.skinFar = 0;
-    // Poses not sent for a while are of characters gone from view
-    std::erase_if(rtLink.skinPoses, [](const auto& entry) { return rtLink.skinPayload - entry.second > 600; });
+    rtLink.skinReused = rtLink.skinFar = rtLink.skinKept = 0;
+
     const auto& stats = rtGather.last;
     Log("status stage=rt-scene frames=%u no_camera=%u instances=%u skinned=%u world_shader=%u world_camera=%u "
         "world_missing=%u geometries=%u usable=%u triangles=%llu usable_triangles=%llu unique_triangles=%llu "

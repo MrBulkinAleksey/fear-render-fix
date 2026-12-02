@@ -575,6 +575,8 @@ public:
             desc.InstanceContributionToHitGroupIndex = found->second.surface |
                 ((records[i].flags & rt_link::LevelInstance) ? rt_link::LevelHit : 0u);
             desc.InstanceMask = LampInstanceMask(found->second, records[i], header, fixtureCounts, nearCounts);
+            // A pose placed is in use (a body at rest out of view keeps its last pose without sending it again)
+            if (found->second.dynamic) found->second.lastPose = payloadSerial_;
             desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
             desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
             if (emitterCount && found->second.emissiveSlot) tlasIndices[i] = placed;
