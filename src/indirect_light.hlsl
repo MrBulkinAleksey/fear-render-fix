@@ -302,6 +302,7 @@ float4 IndirectLight(float2 uv : TEXCOORD0) : COLOR0
     float2 previousPosition = position;
     float previousZ = z;
     bool previousValid = true;
+    float edgeCoverage = 1;
     if (GBuffer.z > 0 || GBuffer.w > 0) {
         // The helper's textures were traced at the previous camera. Reject disocclusions before adding light.
         float clipZ = (Settings.x * z + Frame.w) * (255.0 / 256.0);
@@ -320,6 +321,8 @@ float4 IndirectLight(float2 uv : TEXCOORD0) : COLOR0
             }
         }
         previousValid = old.w > 0 && all(oldPixel >= 0) && all(oldPixel < 1 / Frame.xy);
+        float2 edge = min(oldPixel, 1 / Frame.xy - 1 - oldPixel);
+        edgeCoverage = previousValid ? saturate((min(edge.x, edge.y) + 0.5) * 0.25) : 0;
         previousPosition = oldPixel * 0.5;
     }
     float3 bounce = 0;
@@ -346,7 +349,25 @@ float4 IndirectLight(float2 uv : TEXCOORD0) : COLOR0
         occlusion += (1 - seen.r) * aoWeight;
         occlusionTotal += aoWeight;
     }
-    bounce = (GBuffer.z <= 0 || previousValid) ? bounce / max(total, GBuffer.z > 0 ? 0.25 : 1e-5) : 0;
+    bounce /= max(total, 1e-5);
+    if (GBuffer.z > 0) {
+        // DXR describes the previous view. Fill missing coverage on the current surface,
+        // including the border revealed by stepping back and the far side of a doorway.
+        float coverage = edgeCoverage * smoothstep(0, 0.75, total);
+        [branch] if (coverage < 1) {
+            float3 current = 0;
+            float currentWeight = 0;
+            for (int j = 0; j < 4; ++j) {
+                float2 o = float2(j % 2, j / 2);
+                float2 bw = lerp(1 - frac(position), frac(position), o);
+                float4 tap = tex2Dlod(Trace, float4((floor(position) + o + 0.5) * Temporal.zw, 0, 0));
+                float weight = tap.a > 0 ? bw.x * bw.y * exp(-abs(tap.a - z) / (0.03 * z + 1)) : 0;
+                current += tap.rgb * weight;
+                currentWeight += weight;
+            }
+            bounce = lerp(current / max(currentWeight, 1e-5), bounce, coverage);
+        }
+    }
     occlusion = 1 - ((GBuffer.w <= 0 || previousValid) ? occlusion / max(occlusionTotal, GBuffer.w > 0 ? 0.25 : 1e-5) : 0);
     // Light surfaces bounce light into their own corners and darken less there (Jimenez et al. 2016's multiple
     // bounce fit, with the scene's luminance for the albedo, as FusionFix's MultiBounce)

@@ -1070,6 +1070,9 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     // The helper's ray-traced bounce of the last frame stands in for the screen-space trace when it is there
     IDirect3DTexture9* tracedBounce = bounce ? RtBounceToApply(indirect.width, indirect.height) : nullptr;
     if (tracedBounce) {
+        // Newly exposed pixels have no DXR result until the next frame. Trace a current-frame
+        // diffuse estimate at half resolution for the composite to use on those receivers.
+        result = pass(0, indirect.surfaces[0], indirect.width, indirect.height);
     } else if (bounce && indirectRays) {
         // The rays read last frame's bounce where they hit (Temporal.y says whether it is valid)
         original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[indirect.history]));
@@ -1095,6 +1098,7 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
             gbufferFlag[3] = traced ? 1.0f : 0.0f;
             IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbufferFlag, 1);
         }
+        if (tracedBounce) original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[0]));
         original.SetTexture(device, 3, tracedBounce ? reinterpret_cast<IDirect3DBaseTexture9*>(tracedBounce) :
             bounce ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[written]) : nullptr);
         original.SetTexture(device, 5, traced ? reinterpret_cast<IDirect3DBaseTexture9*>(traced) :

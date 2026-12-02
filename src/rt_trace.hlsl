@@ -720,7 +720,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 bitangent = cross(normal, tangent);
     const float3 origin = surface + normal * (onScene ? bias : bias + 0.01 * distance);
 
-    uint state = Hash(id.x * 1973 + id.y * 9277 + frame * 26699);
+    uint rotationState = Hash(id.x * 1973 + id.y * 9277 + 1);
     const float viewDepth = dot(worldToClip[3], float4(position, 1));
     if (wantReflection != 0) {
         const float3 shading = ReflectionNormal(pixel, normal);
@@ -751,7 +751,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     }
     if (wantOcclusion == 0 && wantBounce == 0) return;
     float occluded = 0;
-    const float2 occlusionRotation = float2(Random(state), Random(state));
+    const float2 occlusionRotation = float2(Random(rotationState), Random(rotationState));
     for (uint i = 0; i < rays; ++i) {
         RayDesc ray;
         ray.Origin = origin;
@@ -766,7 +766,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     float3 bounce = 0;
     if (wantBounce != 0) {
         const uint hemisphereRays = bounceRays > 1 && emitterCount > 0 ? bounceRays - 1 : bounceRays;
-        const float2 bounceRotation = float2(Random(state), Random(state));
+        const float2 bounceRotation = float2(Random(rotationState), Random(rotationState));
         for (uint i = 0; i < hemisphereRays; ++i) {
             RayDesc ray;
             ray.Origin = origin;
@@ -777,7 +777,10 @@ void Trace(uint3 id : SV_DispatchThreadID)
             bounce += HitRadiance(ray, eye, false, 0, distanceHit);
         }
         bounce /= max(hemisphereRays, 1u);
-        if (emitterCount > 0 && bounceRays > 0) bounce += SampleEmitter(origin, normal, state);
+        if (emitterCount > 0 && bounceRays > 0) {
+            uint emitterState = Hash(rotationState + frame * 26699);
+            bounce += SampleEmitter(origin, normal, emitterState);
+        }
     }
     bounceRaw[id.xy] = float4(bounce, min(viewDepth, 65504));
 }
@@ -853,6 +856,7 @@ Neighbourhood GatherNeighbourhood(uint2 coord, float distance, bool reflection, 
     const float tolerance = max(3, 0.015 * distance);
     const float3 normal = reflection ? UnpackNormal(guide.xy) : 0;
     float brightest = 0, second = 0;
+    float3 brightestColor = 0;
     float3 sum = 0, squares = 0;
     uint neighbours = 0;
     [unroll]
@@ -870,16 +874,29 @@ Neighbourhood GatherNeighbourhood(uint2 coord, float distance, bool reflection, 
         }
         ++neighbours;
         const float peak = RadiancePeak(value.rgb);
+        float3 contribution = value.rgb;
+        if (!reflection && peak >= brightest) {
+            // Fold the brightest neighbour in last, after its limit is known. A lone
+            // hot ray must not seed all eight surrounding pixels when history resets.
+            contribution = brightestColor;
+            brightestColor = value.rgb;
+        }
         second = max(second, min(brightest, peak));
         brightest = max(brightest, peak);
-        sum += value.rgb;
-        squares += value.rgb * value.rgb;
+        sum += contribution;
+        squares += contribution * contribution;
     }
     Neighbourhood result;
     result.count = neighbours;
     // Without history (a place just come into view, the dots of a quick turn) the texel may not pass the second
     // brightest neighbour; with it, twice that or the brightest, which keeps edges and real small highlights
     result.limit = neighbours >= 3 ? max(1e-3, fresh ? second : max(brightest, 2 * second)) : 32;
+    if (!reflection) {
+        if (fresh && neighbours > 0 && neighbours < 3) result.limit = max(1e-3, brightest);
+        const float3 supported = neighbours >= 3 ? LimitRadiance(brightestColor, max(1e-3, max(second, RadiancePeak(centre)))) : brightestColor;
+        sum += supported;
+        squares += supported * supported;
+    }
     const float3 limited = LimitRadiance(centre, result.limit);
     sum += limited;
     squares += limited * limited;
@@ -1047,7 +1064,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                 if (any(tap < 0) || any(tap >= int2(traceSize))) continue;
                 const float4 history = ReadHistory(tap);
                 // The same surface: its distance from the last eye within 2 % (plus a little for near ones)
-                if (abs(history.y - expected) > 0.02 * expected + 2) continue;
+                if (history.z <= 0 || abs(history.y - expected) > 0.02 * expected + 2) continue;
                 const float w = (offset.x ? f.x : 1 - f.x) * (offset.y ? f.y : 1 - f.y);
                 weight += w;
                 sum += w * history.x;
@@ -1075,7 +1092,10 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         const Neighbourhood around = GatherNeighbourhood(id.xy, bounce.a, false, 0, bounce.rgb, fresh);
         const float historyLimit = max(around.limit * 2, RadiancePeak(around.mean + 4 * around.sigma));
         const float3 limitedBounce = LimitRadiance(bounce.rgb, around.limit);
-        const float3 estimate = fresh && around.count >= 3 ? LimitRadiance(around.mean, around.limit) : limitedBounce;
+        // Ease in the individual texel as it accumulates samples; a single lucky ray
+        // in frame two of a disocclusion is almost as noisy as one in frame one.
+        const float bootstrap = around.count >= 3 ? saturate((5 - frames) * 0.25) : 0;
+        const float3 estimate = lerp(limitedBounce, LimitRadiance(around.mean, around.limit), bootstrap);
         blendedBounce = lerp(LimitRadiance(previousBounce, historyLimit), estimate, bounceBlend);
     }
     const float4 bounceResult = float4(blendedBounce, 0);
