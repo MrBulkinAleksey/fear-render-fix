@@ -562,6 +562,7 @@ HRESULT WINAPI ObserveCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE typ
 }
 
 void ReleaseLiveDepth();
+void ReleasePropDepth();
 void ReleaseIndirect();
 void ReleaseGBuffer();
 void ReleaseEffectsDepth();
@@ -573,6 +574,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
     if (device == cas.device) ReleaseCas();
     ReleaseIndirect();
     ReleaseLiveDepth();
+    ReleasePropDepth();
     ReleaseEffectsDepth();
     contactShaders.Reset();
     lampShadowShaders.Reset();
@@ -1829,6 +1831,7 @@ void RtSceneEndFrame();
 void RtSceneSampleDraw(IDirect3DDevice9* device, UINT count);
 HANDLE RtSceneMapping();
 void RtWritePayload();
+void PropDepthStep(IDirect3DDevice9* device);
 void PollLightScan();
 std::uint32_t ReadRtTexture(IDirect3DDevice9* device, DWORD sampler);
 
@@ -4153,6 +4156,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
 
     // The helper is between requests: the scene's mapping is the game's to write
     if (!diffuse.payloadWritten) {
+        PropDepthStep(device);
         RtWritePayload();
         diffuse.payloadWritten = true;
     }
@@ -5039,7 +5043,7 @@ struct RtLink {
     };
     std::vector<Prop> props;
     std::uint64_t propFrame = 0;
-    unsigned propsRemoved = 0;
+    unsigned propsRemoved = 0, propsHidden = 0;
     std::vector<std::uint32_t> freeLightSlots;
     std::uint32_t nextLightSlot = 1, lightGeneration = 0;
     std::uint64_t lightFrame = 0;
@@ -5458,6 +5462,111 @@ void PollLightScan()
     live_server::rtLightsKept.store(rtLink.lightsKept, std::memory_order_relaxed);
 }
 
+// The scene depth on the CPU, a quarter size and three frames late (a ring of system copies, read only once the GPU is
+// done with them: no stall): a kept prop the game does not draw counts as gone only where this depth shows its place
+// in sight. The game culls what walls and partitions hide, so the frame test alone dropped props behind them.
+struct PropDepth {
+    static constexpr unsigned Slots = 3, Divisor = 4;
+    IDirect3DSurface9* reduced[Slots]{};
+    IDirect3DSurface9* system[Slots]{};
+    bool pending[Slots]{};
+    std::uint64_t frame[Slots]{};
+    fsr_live::Camera camera[Slots]{};
+    float scale[Slots]{};
+    UINT width = 0, height = 0;
+    unsigned cursor = 0;
+    bool failed = false;
+    // The slot read this frame
+    bool ready = false;
+    std::uint64_t readyFrame = 0;
+    fsr_live::Camera readyCamera{};
+    float readyScale = 0;
+    std::vector<std::uint32_t> texels;
+    unsigned reads = 0, busy = 0;
+};
+PropDepth& propDepth = *new PropDepth;
+
+void ReleasePropDepth()
+{
+    auto& d = propDepth;
+    for (unsigned slot = 0; slot < PropDepth::Slots; ++slot) {
+        if (d.reduced[slot]) IDirect3DSurface9_Release(d.reduced[slot]);
+        if (d.system[slot]) IDirect3DSurface9_Release(d.system[slot]);
+        d.reduced[slot] = d.system[slot] = nullptr;
+        d.pending[slot] = false;
+    }
+    d.width = d.height = 0;
+    d.ready = false;
+}
+
+// Before RtWritePayload: read the oldest copy if the GPU has finished it, then copy this frame's depth into its slot
+void PropDepthStep(IDirect3DDevice9* device)
+{
+    auto& d = propDepth;
+    d.ready = false;
+    if (d.failed || !rtLink.view) return;
+    const unsigned slot = d.cursor;
+    if (d.pending[slot]) {
+        D3DLOCKED_RECT locked{};
+        const HRESULT result = IDirect3DSurface9_LockRect(d.system[slot], &locked, nullptr, D3DLOCK_READONLY | D3DLOCK_DONOTWAIT);
+        if (result == D3DERR_WASSTILLDRAWING) {
+            ++d.busy;
+            return;
+        }
+        if (SUCCEEDED(result) && locked.pBits) {
+            d.texels.resize(std::size_t(d.width) * d.height);
+            for (UINT y = 0; y < d.height; ++y)
+                std::memcpy(d.texels.data() + std::size_t(y) * d.width, static_cast<const char*>(locked.pBits) + std::size_t(y) * locked.Pitch,
+                    std::size_t(d.width) * 4);
+            IDirect3DSurface9_UnlockRect(d.system[slot]);
+            d.ready = true;
+            d.readyFrame = d.frame[slot];
+            d.readyCamera = d.camera[slot];
+            d.readyScale = d.scale[slot];
+            ++d.reads;
+        }
+        d.pending[slot] = false;
+    }
+    if (!live.sceneDepthFresh || !live.sceneDepthSurface || live.clipDepthScale <= 0) return;
+    fsr_live::Camera camera{};
+    try {
+        camera = fsr_live::RecoverCamera(live.camera);
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    D3DSURFACE_DESC desc{};
+    if (FAILED(IDirect3DSurface9_GetDesc(live.sceneDepthSurface, &desc)) || desc.Format != D3DFMT_A8R8G8B8) return;
+    const UINT width = std::max(1u, desc.Width / PropDepth::Divisor), height = std::max(1u, desc.Height / PropDepth::Divisor);
+    if (width != d.width || height != d.height) {
+        ReleasePropDepth();
+        for (unsigned i = 0; i < PropDepth::Slots; ++i) {
+            if (FAILED(IDirect3DDevice9_CreateRenderTarget(device, width, height, desc.Format, D3DMULTISAMPLE_NONE, 0, FALSE,
+                    &d.reduced[i], nullptr)) ||
+                FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(device, width, height, desc.Format, D3DPOOL_SYSTEMMEM,
+                    &d.system[i], nullptr))) {
+                ReleasePropDepth();
+                d.failed = true;
+                Log("error stage=prop-depth-create size=%ux%u", width, height);
+                return;
+            }
+        }
+        d.width = width;
+        d.height = height;
+    }
+    // Point taps: the packed depth must not be blended
+    if (FAILED(original.StretchRect(device, live.sceneDepthSurface, nullptr, d.reduced[slot], nullptr, D3DTEXF_POINT)) ||
+        FAILED(original.GetRenderTargetData(device, d.reduced[slot], d.system[slot]))) {
+        static unsigned reported = 0;
+        if (reported++ < 5) Log("error stage=prop-depth-copy");
+        return;
+    }
+    d.pending[slot] = true;
+    d.frame[slot] = rtLink.propFrame + 1; // the prop frame RtWritePayload is about to count
+    d.camera[slot] = camera;
+    d.scale[slot] = live.clipDepthScale;
+    d.cursor = (slot + 1) % PropDepth::Slots;
+}
+
 // Send new geometry and the last frame's instances while the helper is between requests.
 void RtWritePayload()
 {
@@ -5650,28 +5759,45 @@ void RtWritePayload()
         prop.missed = 0;
         prop.nearEye = nearEye;
     }
-    // A kept prop whose place is well in view (within 15 m, inside the middle of the frame) but which the game did
-    // not draw: counted, and dropped after PropMissFrames such frames
+    // A kept prop the game did not draw in the frame the read back depth comes from, whose place was well in view
+    // then (within 15 m, inside the middle of the frame) and in sight (the depth there not nearer by more than a
+    // prop's size): counted, and dropped after PropMissFrames such frames. Hidden behind a wall it stays
     constexpr unsigned PropMissFrames = 10;
-    try {
-        const auto viewProjection = fsr_live::RecoverCamera(live.camera).viewProjection;
-        std::erase_if(props, [&](auto& prop) {
-            if (prop.lastFrame == frame) return false;
-            if (prop.nearEye) return true;
-            const auto at = origin(prop.instance);
-            double clip[4]{};
-            for (unsigned row = 0; row < 4; ++row)
-                clip[row] = viewProjection[row][0] * at[0] + viewProjection[row][1] * at[1] + viewProjection[row][2] * at[2] +
-                    viewProjection[row][3];
-            const bool inView = clip[3] > 50 && clip[3] < 1500 && std::abs(clip[0]) < 0.8 * clip[3] && std::abs(clip[1]) < 0.8 * clip[3];
-            if (inView && ++prop.missed >= PropMissFrames) {
-                ++rtLink.propsRemoved;
-                return true;
+    const auto& depth = propDepth;
+    const auto sighted = [&](const std::array<float, 3>& at) {
+        const auto& viewProjection = depth.readyCamera.viewProjection;
+        double clip[4]{};
+        for (unsigned row = 0; row < 4; ++row)
+            clip[row] = viewProjection[row][0] * at[0] + viewProjection[row][1] * at[1] + viewProjection[row][2] * at[2] +
+                viewProjection[row][3];
+        const double w = clip[3];
+        if (!(w > 50 && w < 1500 && std::abs(clip[0]) < 0.8 * w && std::abs(clip[1]) < 0.8 * w)) return false;
+        const int cx = int((clip[0] / w * 0.5 + 0.5) * depth.width), cy = int((0.5 - clip[1] / w * 0.5) * depth.height);
+        const double margin = 100 + 0.03 * w;
+        bool known = false;
+        for (int y = cy - 1; y <= cy + 1; ++y)
+            for (int x = cx - 1; x <= cx + 1; ++x) {
+                if (x < 0 || y < 0 || x >= int(depth.width) || y >= int(depth.height)) continue;
+                const std::uint32_t texel = depth.texels[std::size_t(y) * depth.width + std::size_t(x)];
+                // scene_view.hlsli ViewZ: dot(rgb, (1, 1/256, 1/65536)) * scale is clip Z
+                const double z = ((texel >> 16 & 0xff) + (texel >> 8 & 0xff) / 256.0 + (texel & 0xff) / 65536.0) / 255.0 * depth.readyScale;
+                if (z <= 0) continue;
+                known = true;
+                if ((z - depth.readyCamera.zIntercept) / depth.readyCamera.zFromW >= w - margin) return true;
             }
-            return false;
-        });
-    } catch (const std::runtime_error&) {
-    }
+        if (known) ++rtLink.propsHidden;
+        return false;
+    };
+    std::erase_if(props, [&](auto& prop) {
+        if (prop.lastFrame == frame) return false;
+        if (prop.nearEye) return true;
+        if (!depth.ready || prop.lastFrame >= depth.readyFrame || !sighted(origin(prop.instance))) return false;
+        if (++prop.missed >= PropMissFrames) {
+            ++rtLink.propsRemoved;
+            return true;
+        }
+        return false;
+    });
     for (const auto& prop : props)
         if (have(prop.instance, prop.key)) {
             QueueRtMaterial(prop.instance, prop.key, store);
@@ -6215,7 +6341,8 @@ void RtSceneEndFrame()
             })), header.emitterCount, rtLink.sentTextures.size(),
             static_cast<unsigned>(std::count_if(header.lights, header.lights + header.lightCount,
                 [](const auto& light) { return light.texture != 0; })), message);
-        Log("status stage=rt-props kept=%zu removed=%u", rtLink.props.size(), rtLink.propsRemoved);
+        Log("status stage=rt-props kept=%zu removed=%u hidden=%u depth_reads=%u depth_busy=%u", rtLink.props.size(), rtLink.propsRemoved,
+            rtLink.propsHidden, propDepth.reads, propDepth.busy);
         Log("status stage=rt-lights registry=%zu kept=%u moving=%zu sent=%u sent_drawn=%u sent_registry=%u radius=%.0f "
             "moved_ever=%u free_slots=%zu next_slot=%u",
             rtLink.levelLights.size(), rtLink.lightsKept,
