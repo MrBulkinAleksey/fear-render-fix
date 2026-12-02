@@ -1,7 +1,7 @@
 // Trace the visible opaque scene at half resolution and reconstruct it at full resolution before FSR and the HUD.
 sampler2D Scene : register(s0);
 sampler2D Depth : register(s1);
-sampler2D Reflections : register(s2); // hit radiance times confidence, confidence (-1 for a valid receiver with no hit)
+sampler2D Reflections : register(s2); // premultiplied hit radiance, confidence + 1 for a skinned hit (-1 for a miss)
 sampler2D GBufferNormal : register(s6);
 sampler2D GBufferAlbedo : register(s7); // alpha is the receiver coverage mask
 sampler2D GBufferSpecular : register(s8); // specular colour (material encoding), gloss in alpha
@@ -37,7 +37,13 @@ float3 LinearScene(float2 uv)
     return Reflection.z > 0 ? ExpandRadiance(linearColor, 0.25) : linearColor;
 }
 
-float3 HitRadiance(float2 uv, float z, float distance, float roughness)
+bool SkinnedAt(float2 uv)
+{
+    const float mark = tex2Dlod(GBufferAlbedo, float4(uv, 0, 0)).a;
+    return mark > 0.625 && mark < 0.875; // gbuffer::SkinnedMark
+}
+
+float3 HitRadiance(float2 uv, float z, float distance, float roughness, bool skinned)
 {
     float3 sum = LinearScene(uv) * 2;
     float weight = 2;
@@ -51,6 +57,7 @@ float3 HitRadiance(float2 uv, float z, float distance, float roughness)
         float tolerance = max(4, z * 0.015);
         if (all(tap > 0) && all(tap < 1) && tapZ > 0) {
             float w = saturate(1 - abs(tapZ - z) / tolerance);
+            if (Reflection.z > 0 && SkinnedAt(tap) != skinned) w = 0;
             sum += LinearScene(tap) * w;
             weight += w;
         }
@@ -132,7 +139,9 @@ float4 ReflectionTrace(float2 halfUV : TEXCOORD0) : COLOR0
         previousDelta = separation;
     }
     if (hitConfidence <= 0) return miss;
-    return float4(HitRadiance(hitUV, hitDepth, hitDistance, MaterialRoughness(spec.a)) * hitConfidence, hitConfidence);
+    const bool skinned = Reflection.z > 0 && SkinnedAt(hitUV);
+    const float3 hitLight = HitRadiance(hitUV, hitDepth, hitDistance, MaterialRoughness(spec.a), skinned);
+    return float4(hitLight * hitConfidence, hitConfidence + (skinned ? 1 : 0));
 }
 
 float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
@@ -150,8 +159,8 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
     float4 stored = tex2Dlod(GBufferNormal, float4(uv, 0, 0));
     float2 q = max(0, (uv / Frame.xy - 0.5) * 0.5);
     float2 base = floor(q), f = frac(q);
-    float3 radiance = 0;
-    float total = 0;
+    float3 radiance = 0, skinnedRadiance = 0;
+    float total = 0, skinnedCoverage = 0;
     [unroll]
     for (int i = 0; i < 4; ++i) {
         float2 corner = float2(i % 2, i / 2);
@@ -169,8 +178,13 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
         float weight = sample.a != 0 ? w.x * w.y * depthWeight * normalWeight * specWeight : 0;
         radiance += sample.rgb * weight;
         total += weight;
+        if (sample.a > 1) {
+            skinnedRadiance += sample.rgb * weight;
+            skinnedCoverage += (sample.a - 1) * weight;
+        }
     }
-    radiance /= max(total, 0.25);
+    const float normalization = max(total, 0.25);
+    radiance /= normalization;
     if (Reflection.z > 0) {
         const float2 ndc = (uv - (0.5 + Jitter.zw) * Frame.xy) * float2(2, -2) + float2(-1, 1);
         const float4 clip = float4(ndc * z, Settings.x * z + Frame.w, z);
@@ -193,8 +207,12 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                 raySum += sample.rgb * weight;
                 rayWeight += weight;
             }
-            // A depth-matched DXR hit takes precedence over an unrelated SSR hit.
-            if (rayWeight > 0) radiance = lerp(radiance, raySum / rayWeight, saturate(rayWeight));
+            // A skinned mesh from the current frame can cover the world hit behind it in the ray-traced scene.
+            if (rayWeight > 0) {
+                const float uncovered = 1 - saturate(skinnedCoverage / normalization);
+                const float3 reflected = skinnedRadiance / normalization + raySum * (uncovered / rayWeight);
+                radiance = lerp(radiance, reflected, saturate(rayWeight));
+            }
         }
     }
 
