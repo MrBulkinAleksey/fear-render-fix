@@ -857,16 +857,14 @@ void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source,
     bind(8, gbufferTargets.textures[2], D3DTEXF_POINT, gbufferTargets.specularSrgb);
     const float gbuffer[4] = {1, 0, 0, 0};
     bind(9, traced, D3DTEXF_POINT);
-    // Keep the SSR trace identical in both modes. Only the composite consumes the DXR texture.
-    float settings[4] = {screenReflectionStrength, 850, 0, 0};
+    // Both passes must agree on the radiance encoding. The trace stores HDR hits when the composite blends in DXR.
+    const float settings[4] = {screenReflectionStrength, 850, traced ? 1.0f : 0.0f, 0};
     IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 13);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbuffer, 1);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 15, settings, 1);
     result = DrawScenePass(device, cas.reflections[0], cas.reflectionSurface, (desc.Width + 1) / 2, (desc.Height + 1) / 2);
     if (SUCCEEDED(result)) result = original.SetRenderTarget(device, 0, source);
     if (SUCCEEDED(result)) {
-        settings[2] = traced ? 1.0f : 0.0f;
-        IDirect3DDevice9_SetPixelShaderConstantF(device, 15, settings, 1);
         bind(0, cas.input, D3DTEXF_POINT);
         result = original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(cas.reflectionTrace));
         if (SUCCEEDED(result)) result = DrawScenePass(device, cas.reflections[1], source, desc.Width, desc.Height);
