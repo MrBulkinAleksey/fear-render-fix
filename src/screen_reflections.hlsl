@@ -159,8 +159,8 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
     float4 stored = tex2Dlod(GBufferNormal, float4(uv, 0, 0));
     float2 q = max(0, (uv / Frame.xy - 0.5) * 0.5);
     float2 base = floor(q), f = frac(q);
-    float3 radiance = 0, skinnedRadiance = 0;
-    float total = 0, skinnedCoverage = 0;
+    float3 radiance = 0;
+    float total = 0, coverage = 0;
     [unroll]
     for (int i = 0; i < 4; ++i) {
         float2 corner = float2(i % 2, i / 2);
@@ -178,13 +178,11 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
         float weight = sample.a != 0 ? w.x * w.y * depthWeight * normalWeight * specWeight : 0;
         radiance += sample.rgb * weight;
         total += weight;
-        if (sample.a > 1) {
-            skinnedRadiance += sample.rgb * weight;
-            skinnedCoverage += (sample.a - 1) * weight;
-        }
+        coverage += (sample.a > 1 ? sample.a - 1 : max(sample.a, 0)) * weight; // confidence, +1 on a skinned hit
     }
     const float normalization = max(total, 0.25);
     radiance /= normalization;
+    coverage /= normalization;
     if (Reflection.z > 0) {
         const float2 ndc = (uv - (0.5 + Jitter.zw) * Frame.xy) * float2(2, -2) + float2(-1, 1);
         const float4 clip = float4(ndc * z, Settings.x * z + Frame.w, z);
@@ -207,12 +205,9 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                 raySum += sample.rgb * weight;
                 rayWeight += weight;
             }
-            // A skinned mesh from the current frame can cover the world hit behind it in the ray-traced scene.
-            if (rayWeight > 0) {
-                const float uncovered = 1 - saturate(skinnedCoverage / normalization);
-                const float3 reflected = skinnedRadiance / normalization + raySum * (uncovered / rayWeight);
-                radiance = lerp(radiance, reflected, saturate(rayWeight));
-            }
+            // SSR first: it shows this frame's image exactly where it reaches (characters included); the DXR hit, a
+            // frame old and reprojected, fills only what SSR's confidence leaves (off screen, behind things, misses)
+            if (rayWeight > 0) radiance += raySum / rayWeight * (saturate(rayWeight) * (1 - saturate(coverage)));
         }
     }
 
