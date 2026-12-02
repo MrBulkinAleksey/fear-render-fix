@@ -953,7 +953,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
             const float cosine = dot(ray.Direction, shading);
             // No masking term: the composite's Fresnel and roughness fade already stand for it, as they do for SSR
             // The hit's light is averaged over the full lobe's width there, as SSR averages its hit
-            if (cosine > 0 && dot(ray.Direction, normal) > 0) reflection = HitRadiance(ray, eye, true, rough * rough * 0.07, hit);
+            // The hit's light at the hit, not averaged over the lobe: the screen reflection no longer blurs by roughness
+            // ([Lighting] ScreenReflectionsBlur 0, as Sikkmod's), and next to it the floor filled in by DXR was a smear
+            if (cosine > 0 && dot(ray.Direction, normal) > 0) reflection = HitRadiance(ray, eye, true, 0, hit);
             reflectionRaw[id.xy] = float4(reflection, viewDepth);
             reflectionGuide[id.xy] = float4(PackNormal(shading), hit, rough);
         }
