@@ -68,8 +68,8 @@ public:
                 if (command == fsr_link::Command::Configure) {
                     Configure();
                     Respond(serial, true, "configured %ux%u to %ux%u", width_, height_, outputWidth_, outputHeight_);
-                } else if (command == fsr_link::Command::Evaluate) {
-                    Evaluate();
+                } else if (command == fsr_link::Command::Evaluate || command == fsr_link::Command::TraceDiffuse) {
+                    Evaluate(command == fsr_link::Command::TraceDiffuse);
                     Respond(serial, true, "");
                 } else {
                     Respond(serial, true, "");
@@ -77,7 +77,7 @@ public:
             } catch (const std::exception& error) {
                 Log("Request %u failed: %s", unsigned(command), error.what());
                 // The game's copy of the output waits for this frame's fence value: let it go
-                if (command == fsr_link::Command::Evaluate) LetGo(shared_->fenceValue);
+                if (command == fsr_link::Command::Evaluate || command == fsr_link::Command::TraceDiffuse) LetGo(shared_->fenceValue);
                 Respond(serial, false, "%s", error.what());
             }
         }
@@ -167,7 +167,8 @@ private:
     HANDLE fenceEvent_ = nullptr;
     std::uint64_t localValue_ = 0;
     std::uint64_t slotValues_[Slots]{};
-    bool slotTimed_[Slots]{};
+    bool slotTimed_[Slots]{}, slotDiffuse_[Slots]{};
+    double pendingDiffuseGpuMs_ = 0, pendingDiffuseCpuMs_ = 0;
     unsigned slot_ = 0;
     char adapterName_[128]{};
 
@@ -482,9 +483,15 @@ private:
                 const auto* ticks = reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(mapped) + range.Begin);
                 if (ticks[1] > ticks[0]) {
                     const double ms = double(ticks[1] - ticks[0]) * 1000.0 / double(timestampFrequency_);
-                    statsGpu_ += ms;
-                    statsGpuMax_ = std::max(statsGpuMax_, ms);
-                    ++statsGpuFrames_;
+                    if (slotDiffuse_[slot_]) {
+                        pendingDiffuseGpuMs_ = ms;
+                    } else {
+                        const double frameMs = ms + pendingDiffuseGpuMs_;
+                        pendingDiffuseGpuMs_ = 0;
+                        statsGpu_ += frameMs;
+                        statsGpuMax_ = std::max(statsGpuMax_, frameMs);
+                        ++statsGpuFrames_;
+                    }
                 }
                 const D3D12_RANGE none{0, 0};
                 timestampReadback_->Unmap(0, &none);
@@ -548,7 +555,18 @@ private:
         SubmitList(value);
     }
 
-    void Evaluate()
+    void SkipEvaluation(std::uint64_t value, const char* reason, bool diffuseOnly)
+    {
+        if (diffuseOnly) {
+            // Release the Vulkan copy. The game uses its screen-space passes when diffuseReady is zero.
+            BeginList();
+            SubmitList(value);
+        } else {
+            Passthrough(value, reason);
+        }
+    }
+
+    void Evaluate(bool diffuseOnly)
     {
         const auto start = std::chrono::steady_clock::now();
         const std::uint64_t value = shared_->fenceValue;
@@ -559,20 +577,21 @@ private:
         const float jitterX = std::isfinite(shared_->jitterX) ? std::clamp(shared_->jitterX, -1.0f, 1.0f) : 0.0f;
         const float jitterY = std::isfinite(shared_->jitterY) ? std::clamp(shared_->jitterY, -1.0f, 1.0f) : 0.0f;
         if (!width_ || !value) throw std::runtime_error("Evaluate before Configure");
+        shared_->diffuseReady = 0;
         UpdateScene();
 
         fsr_live::Camera camera{};
         try {
             camera = fsr_live::RecoverCamera(constants);
         } catch (const std::exception& error) {
-            Passthrough(value, error.what());
+            SkipEvaluation(value, error.what(), diffuseOnly);
             return;
         }
         // Sikkmod encodes through 256-texel lookup maps (the code is about the scaled depth times 2^24) and decodes by
         // 255 * 65536, 0.39 % long, which its own effects never see; the rays need the depth where the scene is
         const double clipScale = double(constants.clipDepthScale) / (256.0 * 65536.0);
         if (!std::isfinite(clipScale) || clipScale <= 0 || camera.verticalFov <= 0 || camera.verticalFov >= 3.14) {
-            Passthrough(value, "invalid depth packing or field of view");
+            SkipEvaluation(value, "invalid depth packing or field of view", diffuseOnly);
             return;
         }
         const bool infinite = camera.farPlane == 0;
@@ -593,13 +612,20 @@ private:
         prepare.zFromW = static_cast<float>(camera.zFromW);
         prepare.zIntercept = static_cast<float>(camera.zIntercept);
         prepare.clipScale = static_cast<float>(clipScale);
-        prepare.hasPrevious = reset ? 0.0f : 1.0f;
+        prepare.hasPrevious = !diffuseOnly && !reset ? 1.0f : 0.0f;
         prepare.width = width_;
         prepare.height = height_;
         prepare.objectMotion = shared_->objectMotion != 0;
 
         auto* list = BeginList();
         const bool timed = timestamps_ && timestampReadback_;
+        slotDiffuse_[slot_] = diffuseOnly;
+        const auto finishTiming = [&]() {
+            if (!timed) return;
+            list->EndQuery(timestamps_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2 + 1);
+            list->ResolveQueryData(timestamps_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2, 2, timestampReadback_.Get(), slot_ * 16);
+            slotTimed_[slot_] = true;
+        };
         if (timed) list->EndQuery(timestamps_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2);
 
         ID3D12Resource* sharedColor = sharedTextures_[fsr_link::Color].Get();
@@ -634,21 +660,27 @@ private:
 
         // Ray-traced occlusion and bounce from the decoded depth and the scene, while the game wants them or a view of them
         const std::uint32_t rtView = std::min<std::uint32_t>(shared_->rtView & fsr_link::RtViewMask, 5);
+        const bool reuseDiffuseView = (shared_->rtView & fsr_link::RtDiffuseViewReady) != 0;
+        const auto traceView = reuseDiffuseView ? 0u : rtView;
         const bool rtForGame = (shared_->rtView & fsr_link::RtOcclusionForGame) != 0;
         const bool bounceForGame = (shared_->rtView & fsr_link::RtBounceForGame) != 0;
         const bool reflectionForGame = (shared_->rtView & fsr_link::RtReflectionForGame) != 0;
         const bool lampShadows = (shared_->rtView & fsr_link::RtLampShadowsForGame) != 0;
         bool traced = false;
-        if ((rtView || rtForGame || bounceForGame || reflectionForGame || lampShadows) && sceneView_ && scene_.Ready()) {
+        if ((traceView || rtForGame || bounceForGame || reflectionForGame || lampShadows) && sceneView_ && scene_.Ready() &&
+            reinterpret_cast<const rt_link::Header*>(sceneView_)->state == rt_link::State::Ready) {
+            D3D12_RESOURCE_BARRIER handOver[fsr_link::LightingTextures + 4];
+            unsigned handed = 0;
             try {
                 const fsr_live::Matrix clipToWorld = fsr_live::Inverse(camera.viewProjection);
                 float matrix[4][4];
                 for (unsigned row = 0; row < 4; ++row)
                     for (unsigned col = 0; col < 4; ++col) matrix[row][col] = static_cast<float>(clipToWorld[row][col]);
                 rt_server::Scene::TraceSettings settings;
-                settings.view = rtView;
-                settings.bounce = bounceForGame || rtView == 4;
-                settings.occlusion = rtForGame || rtView == 1 || rtView == 2;
+                settings.frame = frames_ + 1;
+                settings.view = traceView;
+                settings.bounce = bounceForGame || traceView == 4;
+                settings.occlusion = rtForGame || traceView == 1 || traceView == 2;
                 settings.reflection = reflectionForGame || rtView == 5;
                 settings.reflectionNormalsSrgb = (shared_->rtView & fsr_link::RtReflectionNormalsSrgb) != 0;
                 settings.lampLight = (shared_->rtView & fsr_link::RtLampLight) != 0;
@@ -688,8 +720,6 @@ private:
                 for (unsigned row = 0; row < 4; ++row)
                     for (unsigned col = 0; col < 4; ++col)
                         settings.worldToClip[row][col] = static_cast<float>(camera.viewProjection[row][col]);
-                D3D12_RESOURCE_BARRIER handOver[fsr_link::LightingTextures + 4];
-                unsigned handed = 0;
                 for (ID3D12Resource* copy : {gameOcclusion, gameBounce, gameReflection, gameShadows})
                     if (copy) Transition(handOver[handed++], copy, common, write);
                 if (reflectionNormals) Transition(handOver[handed++], reflectionNormals, common, read);
@@ -699,16 +729,25 @@ private:
                 if (handed) list->ResourceBarrier(handed, handOver);
                 traced = scene_.Trace(list, depth_.Get(), color_.Get(), matrix, width_, height_, settings,
                     gameOcclusion, gameBounce, gameReflection, gameShadows, reflectionNormals, nativeColor, reflectionSpecular, reflectionSource);
-                handed = 0;
-                for (ID3D12Resource* copy : {gameOcclusion, gameBounce, gameReflection, gameShadows})
-                    if (copy) Transition(handOver[handed++], copy, write, common);
-                if (reflectionNormals) Transition(handOver[handed++], reflectionNormals, read, common);
-                if (reflectionSpecular) Transition(handOver[handed++], reflectionSpecular, read, common);
-                if (reflectionSource) Transition(handOver[handed++], reflectionSource, read, common);
-                if (settings.nativeColor) Transition(handOver[handed++], nativeColor, read, common);
-                if (handed) list->ResourceBarrier(handed, handOver);
-            } catch (const std::runtime_error&) {
+            } catch (const std::runtime_error& error) {
+                static unsigned reported = 0;
+                if (reported++ < 5) Log("Trace failed: %s", error.what());
             }
+            for (unsigned i = 0; i < handed; ++i)
+                std::swap(handOver[i].Transition.StateBefore, handOver[i].Transition.StateAfter);
+            if (handed) list->ResourceBarrier(handed, handOver);
+        }
+
+        if (diffuseOnly) {
+            Transition(barriers[0], color_.Get(), read, write);
+            Transition(barriers[1], depth_.Get(), read, write);
+            Transition(barriers[2], motion_.Get(), read, write);
+            list->ResourceBarrier(3, barriers);
+            finishTiming();
+            SubmitList(value);
+            shared_->diffuseReady = traced;
+            pendingDiffuseCpuMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            return;
         }
 
         upscaler_.Dispatch(list, color_.Get(), depth_.Get(), motion_.Get(), upscaled_.Get(),
@@ -731,16 +770,12 @@ private:
         list->SetComputeRootDescriptorTable(2, Gpu(SharedOutputWrite));
         list->SetPipelineState(finish_.Get());
         list->Dispatch((outputWidth_ + 7) / 8, (outputHeight_ + 7) / 8, 1);
-        if (traced && rtView) scene_.Show(list, sharedOutput, outputWidth_, outputHeight_, rtView);
+        if (rtView && (traced || reuseDiffuseView)) scene_.Show(list, sharedOutput, outputWidth_, outputHeight_, rtView);
 
         Transition(barriers[0], upscaled_.Get(), read, write);
         Transition(barriers[1], sharedOutput, write, common);
         list->ResourceBarrier(2, barriers);
-        if (timed) {
-            list->EndQuery(timestamps_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2 + 1);
-            list->ResolveQueryData(timestamps_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2, 2, timestampReadback_.Get(), slot_ * 16);
-            slotTimed_[slot_] = true;
-        }
+        finishTiming();
         SubmitList(value);
         previous_ = camera;
         previousJitter_[0] = jitterX;
@@ -748,7 +783,8 @@ private:
         hasPrevious_ = true;
         if (frames_++ == 0) Log("First frame evaluated");
 
-        const double cpu = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        const double cpu = pendingDiffuseCpuMs_ + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        pendingDiffuseCpuMs_ = 0;
         statsCpu_ += cpu;
         statsCpuMax_ = std::max(statsCpuMax_, cpu);
         if (++statsFrames_ >= StatsFrames) {

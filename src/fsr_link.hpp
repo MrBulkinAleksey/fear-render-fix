@@ -16,9 +16,9 @@
 namespace fsr_link {
 
 constexpr std::uint32_t Magic = 0x314b4c46; // FLK1, little endian
-constexpr std::uint32_t Version = 13;
+constexpr std::uint32_t Version = 14;
 
-enum class Command : std::uint32_t { None, Configure, Evaluate, Shutdown };
+enum class Command : std::uint32_t { None, Configure, Evaluate, Shutdown, TraceDiffuse };
 enum class Status : std::uint32_t { Pending, Ok, Failed };
 
 // Color through Output carry the bytes of D3D9's A8R8G8B8/X8R8G8B8 in R8G8B8A8_UNORM. ObjectMotion holds
@@ -42,6 +42,7 @@ constexpr std::uint32_t RtReflectionNormals = 256;
 constexpr std::uint32_t RtReflectionNormalsSrgb = 512;
 constexpr std::uint32_t RtNativeColor = 1024;
 constexpr std::uint32_t RtReflectionSource = 2048; // SSR input after scene lighting, before reflections and effects
+constexpr std::uint32_t RtDiffuseViewReady = 4096; // Show the diffuse pass already queued for this frame
 
 struct Shared {
     // Written once by the game before the helper starts
@@ -67,7 +68,7 @@ struct Shared {
     // Answer: the helper fills it, sets responseSerial = requestSerial and sets the response event
     std::uint32_t responseSerial;
     Status status;
-    std::uint32_t padding;
+    std::uint32_t diffuseReady; // TraceDiffuse answer: the current view was traced and queued for the game
     std::uint64_t textureHandles[TextureCount]; // Configure: duplicated into the game, which closes them
     std::uint64_t inputFenceHandle;
     std::uint64_t outputFenceHandle;

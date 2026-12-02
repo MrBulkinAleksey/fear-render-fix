@@ -180,11 +180,16 @@ IDirect3DTexture9* RtOcclusionForFrame(IDirect3DDevice9* device);
 IDirect3DTexture9* RtBounceForFrame(IDirect3DDevice9* device);
 IDirect3DTexture9* RtReflectionForFrame(IDirect3DDevice9* device);
 IDirect3DTexture9* RtShadowsForFrame(IDirect3DDevice9* device);
-IDirect3DTexture9* RtOcclusionToApply(UINT width, UINT height);
-IDirect3DTexture9* RtBounceToApply(UINT width, UINT height);
+// The textures are usable only in the scene-end call that submitted their depth and camera.
+struct FrameDiffuse {
+    IDirect3DTexture9* occlusion = nullptr;
+    IDirect3DTexture9* bounce = nullptr;
+    bool payloadWritten = false;
+    double cpuMs = 0;
+};
 IDirect3DTexture9* RtReflectionToApply(UINT width, UINT height);
 IDirect3DTexture9* RtShadowsToApply();
-void RtCopied(bool occlusion, bool bounce, bool reflection, bool shadows);
+void RtCopied(bool reflection, bool shadows);
 void ReleaseRtOutputs();
 bool requestSeen = false;
 ReplayCapture replayCapture;
@@ -954,7 +959,7 @@ struct IndirectTargets {
     IDirect3DTexture9* textures[6]{};
     IDirect3DSurface9* surfaces[6]{};
     unsigned history = 1;          // 1 or 2: the one holding the last frame's result; the other is written (3 more for AO)
-    bool historyValid = false;
+    bool bounceHistory = false, occlusionHistory = false;
     bool failed = false;
     // Full resolution, the scene's format: the skin scatter's first direction
     IDirect3DTexture9* scatter = nullptr;
@@ -1002,7 +1007,7 @@ bool PrepareIndirect(IDirect3DDevice9* device, UINT width, UINT height)
 // Trace and accumulate at half resolution, then add the bounce to the scene, which stays bound with its depth buffer
 void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* depth,
     const float (&constants)[14][4], IDirect3DTexture9* objectMotion, bool bounce, bool occlusion,
-    const fsr_live::Matrix& clipToWorld, const float (&currentJitter)[2])
+    const FrameDiffuse& diffuse)
 {
     IDirect3DSurface9* target = nullptr;
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
@@ -1060,45 +1065,26 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         return draw(cas.indirect[shader], output, width, height);
     };
     // Each effect: its trace, then the trace blended into its history. The temporal shader serves both.
-    const auto effect = [&](unsigned trace, unsigned first) {
+    const auto effect = [&](unsigned trace, unsigned first, bool keptHistory) {
+        const float temporal[4] = {constants[3][0], keptHistory ? constants[3][1] : 0.0f, constants[3][2], constants[3][3]};
+        IDirect3DDevice9_SetPixelShaderConstantF(device, 3, temporal, 1);
         HRESULT drawn = pass(trace, indirect.surfaces[first], indirect.width, indirect.height);
         if (FAILED(drawn)) return drawn;
         original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[first]));
         original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[first + indirect.history]));
         return pass(1, indirect.surfaces[first + written], indirect.width, indirect.height);
     };
-    // The helper's ray-traced bounce of the last frame stands in for the screen-space trace when it is there
-    IDirect3DTexture9* tracedBounce = bounce ? RtBounceToApply(indirect.width, indirect.height) : nullptr;
-    if (tracedBounce) {
-        // Newly exposed pixels have no DXR result until the next frame. Trace a current-frame
-        // diffuse estimate at half resolution for the composite to use on those receivers.
-        result = pass(0, indirect.surfaces[0], indirect.width, indirect.height);
-    } else if (bounce && indirectRays) {
-        // The rays read last frame's bounce where they hit (Temporal.y says whether it is valid)
-        original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[indirect.history]));
-        result = effect(4, 0);
-    } else if (bounce) {
-        result = effect(0, 0);
+    auto* tracedBounce = bounce ? diffuse.bounce : nullptr;
+    auto* traced = occlusion ? diffuse.occlusion : nullptr;
+    if (bounce && !tracedBounce) {
+        if (indirectRays) original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[indirect.history]));
+        result = effect(indirectRays ? 4 : 0, 0, indirect.bounceHistory);
     }
-    // The helper's ray-traced occlusion of the last frame, in the same layout as the screen-space history, stands in
-    // for the screen-space trace when it is there; the upsampling below keeps to the depth either way
-    IDirect3DTexture9* traced = occlusion ? RtOcclusionToApply(indirect.width, indirect.height) : nullptr;
-    if (SUCCEEDED(result) && occlusion && !traced) result = effect(3, 3);
+    if (SUCCEEDED(result) && occlusion && !traced) result = effect(3, 3, indirect.occlusionHistory);
     if (SUCCEEDED(result)) {
-        // An effect that is off reads nothing: its strength is 0 in the constants
-        if (tracedBounce || traced) {
-            const auto previous = fsr_live::Multiply(rtLightingPreviousCamera, clipToWorld);
-            float rows[4][4];
-            for (unsigned i = 0; i < 4; ++i)
-                for (unsigned j = 0; j < 4; ++j) rows[i][j] = static_cast<float>(previous[i][j]);
-            const float jitter[4] = {rtLightingPreviousJitter[0], rtLightingPreviousJitter[1], currentJitter[0], currentJitter[1]};
-            IDirect3DDevice9_SetPixelShaderConstantF(device, 16, rows[0], 4);
-            IDirect3DDevice9_SetPixelShaderConstantF(device, 20, jitter, 1);
-            gbufferFlag[2] = tracedBounce ? 1.0f : 0.0f;
-            gbufferFlag[3] = traced ? 1.0f : 0.0f;
-            IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbufferFlag, 1);
-        }
-        if (tracedBounce) original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[0]));
+        gbufferFlag[2] = tracedBounce ? 1.0f : 0.0f;
+        gbufferFlag[3] = traced ? 1.0f : 0.0f;
+        IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbufferFlag, 1);
         original.SetTexture(device, 3, tracedBounce ? reinterpret_cast<IDirect3DBaseTexture9*>(tracedBounce) :
             bounce ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[written]) : nullptr);
         original.SetTexture(device, 5, traced ? reinterpret_cast<IDirect3DBaseTexture9*>(traced) :
@@ -1148,12 +1134,9 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     original.SetRenderTarget(device, 0, source);
     IDirect3DStateBlock9_Apply(cas.state);
     IDirect3DDevice9_SetViewport(device, &previous);
-    if (SUCCEEDED(result)) {
-        indirect.history = written;
-        indirect.historyValid = true;
-    } else {
-        indirect.historyValid = false;
-    }
+    if (SUCCEEDED(result)) indirect.history = written;
+    indirect.bounceHistory = SUCCEEDED(result) && bounce && !tracedBounce;
+    indirect.occlusionHistory = SUCCEEDED(result) && occlusion && !traced;
     if (!cas.indirectReported) {
         if (SUCCEEDED(result)) Log("status stage=indirect-light-active bounce=%.3f rays=%d occlusion=%.3f size=%ux%u half=%ux%u",
             bounce ? indirectLightStrength : 0.0f, indirectRays, occlusion ? occlusionStrength : 0.0f, desc.Width, desc.Height,
@@ -3066,7 +3049,7 @@ fsr_live::Matrix indirectPreviousViewProjection{};
 bool indirectPreviousValid = false;
 bool indirectAppliedThisFrame = false;
 
-void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source)
+void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source, const FrameDiffuse& diffuse)
 {
     const bool indirectLighting = (indirectLightEnabled || occlusionEnabled) && live.packedDepth;
     const bool reflections = (screenReflectionsEnabled || (rtReflections && LiveActive())) && gbufferTargets.specularWritten;
@@ -3096,7 +3079,7 @@ void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source)
             for (unsigned j = 0; j < 3; ++j) viewAxes[i][j] = static_cast<float>(axis[j] / std::sqrt(scale));
         }
         for (unsigned j = 0; j < 3; ++j) viewAxes[2][j] = static_cast<float>(w[j] / std::sqrt(forwardSquared));
-        const bool historyValid = indirectLighting && indirect.historyValid && indirectPreviousValid;
+        const bool historyValid = indirectLighting && indirectPreviousValid;
         const auto clipToWorld = fsr_live::Inverse(camera.viewProjection);
         const auto reproject = historyValid ?
             fsr_live::Multiply(indirectPreviousViewProjection, clipToWorld) : fsr_live::Matrix{};
@@ -3118,7 +3101,7 @@ void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source)
         for (unsigned row = 0; row < 4; ++row)
             for (unsigned col = 0; col < 4; ++col) constants[4 + row][col] = static_cast<float>(reproject[row][col]);
         if (indirectLighting) {
-            ApplyIndirectPasses(device, source, depth, constants, objectMotion, indirectLightEnabled, occlusionEnabled, clipToWorld, live.jitterPixels);
+            ApplyIndirectPasses(device, source, depth, constants, objectMotion, indirectLightEnabled, occlusionEnabled, diffuse);
             indirectPreviousViewProjection = camera.viewProjection;
             indirectPreviousValid = true;
             indirectAppliedThisFrame = true;
@@ -4048,7 +4031,8 @@ void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const R
 }
 
 IDirect3DTexture9* CopyNativeColor(IDirect3DDevice9* device, IDirect3DSurface9* source);
-void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* nativeColor);
+void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* nativeColor,
+    FrameDiffuse& diffuse, bool diffuseOnly);
 void ApplyEffects(IDirect3DDevice9* device, IDirect3DSurface9* source);
 void ApplyEffectsAfterUpscale(IDirect3DDevice9* device, IDirect3DSurface9* source);
 
@@ -4065,11 +4049,14 @@ void LiveSceneEnd(IDirect3DDevice9* device)
     const bool bounce = indirectLightEnabled, occlusion = occlusionEnabled;
     if (takeOver) indirectLightEnabled = occlusionEnabled = false;
     cas.reflectionHealthy = false;
-    ApplySceneLighting(device, source);
+    FrameDiffuse diffuse;
+    if (liveActive && rtView != 3 && ((indirectLightEnabled && rtBounce) || (occlusionEnabled && rtAmbientOcclusion)))
+        LiveEvaluate(device, source, nativeColor, diffuse, true);
+    ApplySceneLighting(device, source, diffuse);
     indirectLightEnabled = bounce;
     occlusionEnabled = occlusion;
     ApplyEffects(device, source);
-    if (liveActive) LiveEvaluate(device, source, nativeColor);
+    if (LiveActive()) LiveEvaluate(device, source, nativeColor, diffuse, false);
     else live.evaluated = true;
     if (!LiveWroteOutput() && casStrength > 0.0f) ApplySceneFilter(device, source);
     ApplyEffectsAfterUpscale(device, source);
@@ -4132,11 +4119,12 @@ void LiveBeforePresent(IDirect3DDevice9* device)
     if (live.sceneCopied && !live.evaluated && ScenePostProcessing()) LiveSceneEnd(device);
 }
 
-void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* nativeColor)
+void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* nativeColor,
+    FrameDiffuse& diffuse, bool diffuseOnly)
 {
-    live.evaluated = true;
+    if (!diffuseOnly) live.evaluated = true;
     if (!live.packedDepth || !live.cameraSeen) {
-        ++(live.packedDepth ? live.noCamera : live.noDepth);
+        if (!diffuseOnly) ++(live.packedDepth ? live.noCamera : live.noDepth);
         live.reset = true;
         return;
     }
@@ -4155,25 +4143,29 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     }
 
     // The helper is between requests: the scene's mapping is the game's to write
-    RtWritePayload();
+    if (!diffuse.payloadWritten) {
+        RtWritePayload();
+        diffuse.payloadWritten = true;
+    }
     const std::uint64_t value = live.value + 1;
-    IDirect3DSurface9* target = source;
-    if (scaled && (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target)) || !target)) return;
+    IDirect3DSurface9* target = diffuseOnly ? nullptr : source;
+    if (target && scaled && (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target)) || !target)) return;
     // The motion target holds this frame's objects only once a depth-pass draw wrote it
-    IDirect3DTexture9* objectMotion = motion.written && motion.texture && motion.width == live.width &&
+    IDirect3DTexture9* objectMotion = !diffuseOnly && motion.written && motion.texture && motion.width == live.width &&
         motion.height == live.height ? motion.texture : nullptr;
-    IDirect3DTexture9* rtOcclusion = RtOcclusionForFrame(device);
-    IDirect3DTexture9* rtBounced = RtBounceForFrame(device);
-    IDirect3DTexture9* rtReflection = RtReflectionForFrame(device);
-    IDirect3DTexture9* rtShadows = RtShadowsForFrame(device);
-    auto* reflectionNormals = (rtReflection || rtView == 5) && gbufferTargets.specularWritten ? gbufferTargets.textures[0] : nullptr;
+    IDirect3DTexture9* rtOcclusion = diffuseOnly && occlusionEnabled ? RtOcclusionForFrame(device) : nullptr;
+    IDirect3DTexture9* rtBounced = diffuseOnly && indirectLightEnabled ? RtBounceForFrame(device) : nullptr;
+    if (diffuseOnly && !rtOcclusion && !rtBounced) return;
+    IDirect3DTexture9* rtReflection = diffuseOnly ? nullptr : RtReflectionForFrame(device);
+    IDirect3DTexture9* rtShadows = diffuseOnly ? nullptr : RtShadowsForFrame(device);
+    auto* reflectionNormals = !diffuseOnly && (rtReflection || rtView == 5) && gbufferTargets.specularWritten ? gbufferTargets.textures[0] : nullptr;
     auto* reflectionSpecular = reflectionNormals ? gbufferTargets.textures[2] : nullptr;
-    auto* reflectionSource = (rtReflection || rtView == 5) && cas.reflectionHealthy ? cas.input : nullptr;
+    auto* reflectionSource = !diffuseOnly && (rtReflection || rtView == 5) && cas.reflectionHealthy ? cas.input : nullptr;
     live.bridge->Flush();
     const bool submitted = live.bridge->SubmitFrame(source, SceneDepth(), objectMotion, target, value,
         {rtOcclusion, rtBounced, rtReflection, rtShadows}, reflectionNormals, nativeColor, reflectionSpecular, reflectionSource);
-    RtCopied(submitted && rtOcclusion, submitted && rtBounced, submitted && rtReflection, submitted && rtShadows);
-    if (scaled) IDirect3DSurface9_Release(target);
+    if (!diffuseOnly) RtCopied(submitted && rtReflection, submitted && rtShadows);
+    if (target && scaled) IDirect3DSurface9_Release(target);
     if (!submitted) {
         static unsigned reported = 0;
         if (reported++ < 5) Log("error stage=fsr-submit reason=%s code=%d", live.bridge->failure, live.bridge->result);
@@ -4188,7 +4180,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     shared.camera.clipDepthScale = live.clipDepthScale;
     const double sinceLast = live.lastEvaluate.QuadPart && live.frequency.QuadPart
         ? double(start.QuadPart - live.lastEvaluate.QuadPart) * 1000.0 / double(live.frequency.QuadPart) : 0.0;
-    live.lastEvaluate = start;
+    if (!diffuseOnly) live.lastEvaluate = start;
     if (sinceLast <= 0 || sinceLast > 250) live.reset = true;
     shared.frameTimeMs = sinceLast > 0 && sinceLast <= 250 ? static_cast<float>(sinceLast) : 1000.0f / 60;
     shared.reset = live.reset;
@@ -4196,12 +4188,31 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     shared.jitterX = live.jitterPixels[0];
     shared.jitterY = live.jitterPixels[1];
     shared.objectMotion = objectMotion != nullptr;
-    shared.rtView = (rtEnabled ? rtView : 0) | (rtOcclusion ? fsr_link::RtOcclusionForGame : 0) |
+    shared.rtView = (!diffuseOnly && rtEnabled ? rtView : 0) | (rtOcclusion ? fsr_link::RtOcclusionForGame : 0) |
         (rtBounced ? fsr_link::RtBounceForGame : 0) | (rtReflection ? fsr_link::RtReflectionForGame : 0) |
         (rtShadows ? fsr_link::RtLampShadowsForGame : 0) | (rtLampLight ? fsr_link::RtLampLight : 0) |
         (reflectionNormals ? fsr_link::RtReflectionNormals : 0) |
         (reflectionNormals && gbufferTargets.specularSrgb ? fsr_link::RtReflectionNormalsSrgb : 0) |
         (nativeColor ? fsr_link::RtNativeColor : 0) | (reflectionSource ? fsr_link::RtReflectionSource : 0);
+    if (!diffuseOnly && (((rtView == 1 || rtView == 2) && diffuse.occlusion) || (rtView == 4 && diffuse.bounce)))
+        shared.rtView |= fsr_link::RtDiffuseViewReady;
+    if (diffuseOnly) {
+        if (!live.helper.Call(fsr_link::Command::TraceDiffuse, 2000)) {
+            LiveFail("trace-diffuse", live.helper.failure, static_cast<long>(live.helper.error), live.helper.Message());
+        } else if (shared.diffuseReady) {
+            diffuse.occlusion = rtOcclusion;
+            diffuse.bounce = rtBounced;
+            static bool reported = false;
+            if (!reported) {
+                Log("status stage=rt-current-diffuse bounce=%d occlusion=%d", rtBounced != nullptr, rtOcclusion != nullptr);
+                reported = true;
+            }
+        }
+        LARGE_INTEGER end{};
+        QueryPerformanceCounter(&end);
+        if (live.frequency.QuadPart) diffuse.cpuMs = double(end.QuadPart - start.QuadPart) * 1000.0 / double(live.frequency.QuadPart);
+        return;
+    }
     if (!live.helper.Post(fsr_link::Command::Evaluate)) {
         LiveFail("evaluate", live.helper.failure, static_cast<long>(live.helper.error));
         return;
@@ -4213,8 +4224,9 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     LARGE_INTEGER end{};
     QueryPerformanceCounter(&end);
     const double ms = live.frequency.QuadPart ? double(end.QuadPart - start.QuadPart) * 1000.0 / double(live.frequency.QuadPart) : 0.0;
-    live.cpuMs += ms;
-    if (ms > live.cpuMaxMs) live.cpuMaxMs = ms;
+    const double frameMs = ms + diffuse.cpuMs;
+    live.cpuMs += frameMs;
+    live.cpuMaxMs = std::max(live.cpuMaxMs, frameMs);
 }
 
 // Once a frame at Present, before the next frame starts
@@ -4267,7 +4279,7 @@ void LiveEndFrame(bool togglePressed)
     gbufferTargets.cleared = gbufferTargets.written = false;
     gbufferTargets.specularWritten = false;
     gbufferTargets.skinnedDraws = 0;
-    if (!live.wroteOutput) RtCopied(false, false, false, false);
+    if (!live.wroteOutput) RtCopied(false, false);
     rtFrameLights.clear();
     live.evaluated = false;
     live.sceneCopied = false;
@@ -5482,9 +5494,7 @@ void RtWritePayload()
     rtLink.lastBytes = rtLink.geometry.size();
 }
 
-// The game's copies of the helper's ray-traced occlusion and bounce (fsr_link::Occlusion, Bounce): A16B16G16R16F at
-// half the render size, written with each frame's FSR output and read by the next frame's indirect light in place of
-// its own screen-space occlusion and bounce
+// GPU copies shared with the helper. Diffuse lighting is consumed in the scene that supplied its depth.
 struct RtCopy {
     const char* name;
     IDirect3DTexture9* texture = nullptr;
@@ -5588,17 +5598,15 @@ IDirect3DTexture9* RtShadowsForFrame(IDirect3DDevice9* device)
     return RtCopyForFrame(rtShadowCopy, device, rtLampShadows && ready, rt_link::ShadowWidth, rt_link::ShadowHeight);
 }
 
-void RtCopied(bool occlusion, bool bounce, bool reflection, bool shadows)
+void RtCopied(bool reflection, bool shadows)
 {
-    rtOcclusion.copies = occlusion ? rtOcclusion.copies + 1 : 0;
-    rtBounceCopy.copies = bounce ? rtBounceCopy.copies + 1 : 0;
     rtReflectionCopy.copies = reflection ? rtReflectionCopy.copies + 1 : 0;
-    if (reflection || occlusion || bounce) {
+    if (reflection) {
         try {
             rtLightingPreviousCamera = fsr_live::RecoverCamera(live.camera).viewProjection;
             rtLightingPreviousJitter = {live.jitterPixels[0], live.jitterPixels[1]};
         } catch (const std::runtime_error&) {
-            rtReflectionCopy.copies = rtOcclusion.copies = rtBounceCopy.copies = 0;
+            rtReflectionCopy.copies = 0;
         }
     }
     rtShadowCopy.copies = shadows ? rtShadowCopy.copies + 1 : 0;
@@ -5616,16 +5624,6 @@ IDirect3DTexture9* RtCopyToApply(const RtCopy& copy, bool wanted, UINT width, UI
     // The copy of a frame is queued behind the helper's work: two frames in, the first has surely landed
     if (!wanted || copy.copies < 2 || copy.width != width || copy.height != height) return nullptr;
     return copy.texture;
-}
-
-IDirect3DTexture9* RtOcclusionToApply(UINT width, UINT height)
-{
-    return RtCopyToApply(rtOcclusion, rtAmbientOcclusion, width, height);
-}
-
-IDirect3DTexture9* RtBounceToApply(UINT width, UINT height)
-{
-    return RtCopyToApply(rtBounceCopy, rtBounce, width, height);
 }
 
 IDirect3DTexture9* RtReflectionToApply(UINT width, UINT height)

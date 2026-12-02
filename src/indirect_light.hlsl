@@ -26,9 +26,6 @@ float4 GBuffer : register(c13);    // x G-buffer present, y its albedo reads bac
 float4 Rays : register(c15);       // IndirectRayTrace: ray length and surface thickness in game units, share of last
                                    // frame's bounce a hit gives back, unused
 
-float4 RayReproject[4] : register(c16);
-float4 RayJitter : register(c20); // previous and current shifts in render pixels
-
 #include "scene_view.hlsli"
 
 // The full-resolution pixel a half-resolution one stands for: the top left of its 2x2 block
@@ -299,76 +296,32 @@ float4 IndirectLight(float2 uv : TEXCOORD0) : COLOR0
     // The four nearest half-resolution texels, weighted by distance and by how close their depth is to this pixel's
     float2 halfSize = 1 / Temporal.zw;
     float2 position = (uv - 0.5 * Frame.xy) * halfSize;
-    float2 previousPosition = position;
-    float previousZ = z;
-    bool previousValid = true;
-    float edgeCoverage = 1;
-    if (GBuffer.z > 0 || GBuffer.w > 0) {
-        // The helper's textures were traced at the previous camera. Reject disocclusions before adding light.
-        float clipZ = (Settings.x * z + Frame.w) * (255.0 / 256.0);
-        float w = (clipZ - Frame.w) / Settings.x;
-        float2 ndc = (uv - (0.5 + RayJitter.zw) * Frame.xy) * float2(2, -2) + float2(-1, 1);
-        float4 clip = float4(ndc * w, clipZ, w);
-        float4 old = float4(dot(RayReproject[0], clip), dot(RayReproject[1], clip),
-                            dot(RayReproject[2], clip), dot(RayReproject[3], clip));
-        float2 oldPixel = (old.xy / max(old.w, 1e-4) * float2(0.5, -0.5) + 0.5) / Frame.xy + RayJitter.xy;
-        previousZ = old.w;
-        if (Movement.x > 0) {
-            float4 bytes = round(tex2Dlod(Motion, float4(uv, 0, 0)) * 255);
-            if (dot(bytes, 1) > 0) {
-                float2 motion = float2(bytes.r * 256 + bytes.g, bytes.b * 256 + bytes.a) / 32 - 1024;
-                oldPixel = uv / Frame.xy - 0.5 + motion + RayJitter.xy - RayJitter.zw;
-            }
-        }
-        previousValid = old.w > 0 && all(oldPixel >= 0) && all(oldPixel < 1 / Frame.xy);
-        float2 edge = min(oldPixel, 1 / Frame.xy - 1 - oldPixel);
-        edgeCoverage = previousValid ? saturate((min(edge.x, edge.y) + 0.5) * 0.25) : 0;
-        previousPosition = oldPixel * 0.5;
-    }
+    // DXR and the current packed depth use the same camera. Account only for the different
+    // unpack scales in the helper and Sikkmod when comparing the receiver's view depth.
+    float tracedZ = ((Settings.x * z + Frame.w) * (255.0 / 256.0) - Frame.w) / Settings.x;
     float3 bounce = 0;
     float occlusion = 0;
     float total = 0, occlusionTotal = 0;
-    float2 bouncePosition = GBuffer.z > 0 ? previousPosition : position;
-    float2 aoPosition = GBuffer.w > 0 ? previousPosition : position;
     for (int i = 0; i < 4; ++i) {
         float2 o = float2(i % 2, i / 2);
-        float2 bw = lerp(1 - frac(bouncePosition), frac(bouncePosition), o);
-        float4 tap = tex2Dlod(History, float4((floor(bouncePosition) + o + 0.5) * Temporal.zw, 0, 0));
-        float bz = GBuffer.z > 0 ? previousZ : z;
+        float2 bw = lerp(1 - frac(position), frac(position), o);
+        float4 tap = tex2Dlod(History, float4((floor(position) + o + 0.5) * Temporal.zw, 0, 0));
+        float bz = GBuffer.z > 0 ? tracedZ : z;
         float weight = GBuffer.z > 0
             ? bw.x * bw.y * (tap.a > 0 ? saturate(1 - abs(tap.a - bz) / (0.025 * bz + 2)) : 0)
             : bw.x * bw.y * (tap.a > 0 ? exp(-abs(tap.a - z) / (0.03 * z + 1)) : 0) + 1e-5;
         bounce += tap.rgb * weight;
         total += weight;
-        float2 aw = lerp(1 - frac(aoPosition), frac(aoPosition), o);
-        float4 seen = tex2Dlod(OcclusionHistory, float4((floor(aoPosition) + o + 0.5) * Temporal.zw, 0, 0));
-        float az = GBuffer.w > 0 ? previousZ : z;
+        float4 seen = tex2Dlod(OcclusionHistory, float4((floor(position) + o + 0.5) * Temporal.zw, 0, 0));
+        float az = GBuffer.w > 0 ? tracedZ : z;
         float aoWeight = GBuffer.w > 0
-            ? aw.x * aw.y * (seen.a > 0 ? saturate(1 - abs(seen.a - az) / (0.025 * az + 2)) : 0)
-            : aw.x * aw.y * (seen.a > 0 ? exp(-abs(seen.a - z) / (0.03 * z + 1)) : 0) + 1e-5;
+            ? bw.x * bw.y * (seen.a > 0 ? saturate(1 - abs(seen.a - az) / (0.025 * az + 2)) : 0)
+            : bw.x * bw.y * (seen.a > 0 ? exp(-abs(seen.a - z) / (0.03 * z + 1)) : 0) + 1e-5;
         occlusion += (1 - seen.r) * aoWeight;
         occlusionTotal += aoWeight;
     }
     bounce /= max(total, 1e-5);
-    if (GBuffer.z > 0) {
-        // DXR describes the previous view. Fill missing coverage on the current surface,
-        // including the border revealed by stepping back and the far side of a doorway.
-        float coverage = edgeCoverage * smoothstep(0, 0.75, total);
-        [branch] if (coverage < 1) {
-            float3 current = 0;
-            float currentWeight = 0;
-            for (int j = 0; j < 4; ++j) {
-                float2 o = float2(j % 2, j / 2);
-                float2 bw = lerp(1 - frac(position), frac(position), o);
-                float4 tap = tex2Dlod(Trace, float4((floor(position) + o + 0.5) * Temporal.zw, 0, 0));
-                float weight = tap.a > 0 ? bw.x * bw.y * exp(-abs(tap.a - z) / (0.03 * z + 1)) : 0;
-                current += tap.rgb * weight;
-                currentWeight += weight;
-            }
-            bounce = lerp(current / max(currentWeight, 1e-5), bounce, coverage);
-        }
-    }
-    occlusion = 1 - ((GBuffer.w <= 0 || previousValid) ? occlusion / max(occlusionTotal, GBuffer.w > 0 ? 0.25 : 1e-5) : 0);
+    occlusion = 1 - occlusion / max(occlusionTotal, GBuffer.w > 0 ? 0.25 : 1e-5);
     // Light surfaces bounce light into their own corners and darken less there (Jimenez et al. 2016's multiple
     // bounce fit, with the scene's luminance for the albedo, as FusionFix's MultiBounce)
     // The material's own colour where the G-buffer holds it, the lit scene's otherwise

@@ -647,8 +647,10 @@ float3 SurfaceEdge(float3 a, bool validA, float3 b, bool validB)
 
 void ClearTrace(uint2 coord)
 {
-    raw[coord] = view == 3 ? 1000 : 1;
-    bounceRaw[coord] = 0;
+    if (wantOcclusion || wantBounce || view == 3) {
+        raw[coord] = view == 3 ? 1000 : 1;
+        bounceRaw[coord] = 0;
+    }
     if (wantReflection != 0) {
         reflectionRaw[coord] = 0;
         reflectionGuide[coord] = 0;
@@ -711,8 +713,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 surface = onScene ? eye + forward * hit : position;
     if (observeRadiance && primary.level && abs(hit - distance) <= max(2, 0.01 * distance)) {
         const uint key = RadianceKey(int3(round(surface / 6)), primary);
-        StoreRadiance(key, SceneLight(pixel, false), 0);
-        StoreRadiance(key, SceneLight(pixel, true), 1);
+        if (wantBounce) StoreRadiance(key, SceneLight(pixel, false), 0);
+        if (wantReflection) StoreRadiance(key, SceneLight(pixel, true), 1);
     }
 
     const float3 tangentSeed = abs(normal.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);

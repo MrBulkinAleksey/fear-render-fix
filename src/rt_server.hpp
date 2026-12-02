@@ -82,6 +82,7 @@ public:
     // (RGBA8, both at the render size in a shader-readable state), at half that size, denoised over the frames
     // (rt_trace.hlsl)
     struct TraceSettings {
+        std::uint64_t frame = 0; // the diffuse and reflection passes of one displayed frame share this index
         float reach = 150.0f;   // game units: 1.5 m
         float bias = 1.0f;
         std::uint32_t rays = 8;
@@ -146,11 +147,11 @@ public:
             traceHeight_ = traceHeight;
             fresh = true;
         }
-        if (gameOcclusion != gameView_) {
+        if (gameOcclusion && gameOcclusion != gameView_) {
             WriteView(gameOcclusion, DXGI_FORMAT_R16G16B16A16_FLOAT, GameOcclusion);
             gameView_ = gameOcclusion;
         }
-        if (gameBounce != gameBounceView_) {
+        if (gameBounce && gameBounce != gameBounceView_) {
             WriteView(gameBounce, DXGI_FORMAT_R16G16B16A16_FLOAT, GameBounce);
             gameBounceView_ = gameBounce;
         }
@@ -178,8 +179,9 @@ public:
             ReadView(color, DXGI_FORMAT_R8G8B8A8_UNORM, ColorRead);
             colorView_ = color;
         }
-        const bool reflectionSourceChanged = bool(reflectionSource) != bool(reflectionSourceView_);
-        if (reflectionSource != reflectionSourceView_) {
+        const bool reflectionSourceChanged = settings.reflection && (bool(reflectionSource) != hadReflectionSource_);
+        if (settings.reflection) hadReflectionSource_ = reflectionSource != nullptr;
+        if (reflectionSource && reflectionSource != reflectionSourceView_) {
             ReadView(reflectionSource, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionSourceRead);
             reflectionSourceView_ = reflectionSource;
         }
@@ -188,11 +190,13 @@ public:
             nativeColorView_ = nativeColor;
         }
         const bool useNativeColor = settings.nativeColor && nativeColor;
-        const bool colorChanged = useNativeColor != nativeColorKept_;
-        nativeColorKept_ = useNativeColor;
+        const bool diffuseColorChanged = useNativeColor != diffuseNativeColor_;
+        const bool reflectionColorChanged = useNativeColor != reflectionNativeColor_;
+        if (settings.bounce || settings.occlusion) diffuseNativeColor_ = useNativeColor;
+        if (settings.reflection) reflectionNativeColor_ = useNativeColor;
         // The bounce's history starts over when it was not kept up
         const bool bounceFresh = settings.bounce && !bounceKept_;
-        bounceKept_ = settings.bounce && settings.view != 3;
+        if (settings.bounce || settings.occlusion) bounceKept_ = settings.bounce && settings.view != 3;
 
         TraceConstants constants{};
         std::memcpy(constants.clipToWorld, clipToWorld, sizeof(constants.clipToWorld));
@@ -202,17 +206,17 @@ public:
         constants.renderSize[1] = height;
         constants.traceSize[0] = traceWidth;
         constants.traceSize[1] = traceHeight;
-        constants.frame = ++traceFrame_;
+        constants.frame = static_cast<std::uint32_t>(settings.frame);
         constants.view = settings.view;
         constants.reach = settings.reach;
         constants.bias = settings.bias;
         constants.rays = settings.occlusion ? settings.rays : 0;
         // A view 3 frame writes no history: the next occlusion frame starts over
-        constants.historyValid = settings.historyValid && !fresh && !bounceFresh && !colorChanged &&
-            historyFrames_ > 0 && settings.view != 3;
+        constants.historyValid = settings.historyValid && !fresh && !bounceFresh && !diffuseColorChanged &&
+            lastDiffuseFrame_ != 0 && lastDiffuseFrame_ + 1 == settings.frame && settings.view != 3;
         constants.jitter[0] = settings.jitterX;
         constants.jitter[1] = settings.jitterY;
-        constants.parity = parity_;
+        constants.parity = constants.frame & 1;
         constants.writeGame = (gameOcclusion ? 1u : 0u) | (gameBounce && settings.bounce ? 2u : 0u) |
             (gameReflection && settings.reflection ? 4u : 0u);
         std::memcpy(constants.previousEye, settings.previousEye, sizeof(constants.previousEye));
@@ -227,8 +231,8 @@ public:
         constants.reflectionNormalMode = reflectionNormals && reflectionSpecular ? (settings.reflectionNormalsSrgb ? 2 : 1) : 0;
         constants.colorInputs = (useNativeColor ? 1u : 0u) | (reflectionSource ? 2u : 0u);
         constants.shadowLightCount = settings.shadowLightCount;
-        constants.reflectionHistoryValid = settings.historyValid && reflectionKept_ && !fresh && !colorChanged && !reflectionSourceChanged;
-        reflectionKept_ = settings.reflection && settings.view != 3;
+        constants.reflectionHistoryValid = settings.historyValid && lastReflectionFrame_ != 0 && lastReflectionFrame_ + 1 == settings.frame &&
+            !fresh && !reflectionColorChanged && !reflectionSourceChanged;
         std::copy_n(settings.previousJitter, 2, constants.previousJitter);
         constants.emitterCount = settings.bounce ? activeEmitterCount_ : 0;
         std::copy_n(activeEmitters_.begin(), constants.emitterCount, constants.emitters);
@@ -241,7 +245,8 @@ public:
             light.texture = found == textureSlots_.end() ? 0 : found->second;
         }
         Bind(list, constants);
-        if (cacheRadiance) {
+        if (cacheRadiance && (clearRadiance || lastSweepFrame_ != settings.frame)) {
+            lastSweepFrame_ = settings.frame;
             const UINT zero[4]{};
             auto gpu = heap_->GetGPUDescriptorHandleForHeapStart();
             gpu.ptr += UINT64(ReflectionRadiance) * descriptorSize_;
@@ -267,13 +272,11 @@ public:
         }
         const UINT groupsX = (traceWidth + 7) / 8, groupsY = (traceHeight + 7) / 8;
         if (!settings.view && !settings.occlusion && !settings.bounce && !settings.reflection) {
-            historyFrames_ = 0;
             return true;
         }
         list->SetPipelineState(trace_.Get());
         list->Dispatch(groupsX, groupsY, 1);
         if (settings.view == 3) {
-            historyFrames_ = 0;
             return true;
         }
         Barrier(list);
@@ -286,9 +289,9 @@ public:
             list->Dispatch(groupsX, groupsY, 1);
             Barrier(list);
         }
-        if (settings.occlusion || settings.bounce) ++historyFrames_;
-        else historyFrames_ = 0;
-        parity_ ^= 1;
+        if (settings.occlusion || settings.bounce) lastDiffuseFrame_ = settings.frame;
+        if (settings.reflection) lastReflectionFrame_ = settings.frame;
+        parity_ = constants.parity ^ 1;
         return true;
     }
 
@@ -348,8 +351,8 @@ public:
             materialUpload_.clear();
             textureWritten_ = texcoordsWritten_ = 0;
             reflectionRadianceValid_ = false;
-            reflectionKept_ = bounceKept_ = false;
-            historyFrames_ = 0;
+            bounceKept_ = false;
+            lastDiffuseFrame_ = lastReflectionFrame_ = lastSweepFrame_ = 0;
             blasBytes_ = 0;
             triangles_ = 0;
             built_ = false;
@@ -758,10 +761,11 @@ private:
     std::uint8_t* constantsMap_ = nullptr;
     unsigned constantEntry_ = 0;
     bool bounceKept_ = false;
-    bool reflectionKept_ = false;
-    bool nativeColorKept_ = false;
-    std::uint32_t parity_ = 0, historyFrames_ = 0;
-    std::uint32_t traceWidth_ = 0, traceHeight_ = 0, traceFrame_ = 0;
+    bool hadReflectionSource_ = false;
+    bool diffuseNativeColor_ = false, reflectionNativeColor_ = false;
+    std::uint32_t parity_ = 0;
+    std::uint64_t lastDiffuseFrame_ = 0, lastReflectionFrame_ = 0, lastSweepFrame_ = 0;
+    std::uint32_t traceWidth_ = 0, traceHeight_ = 0;
     ID3D12Resource* depthView_ = nullptr;
     ID3D12Resource* outputView_ = nullptr;
     ID3D12Resource* gameView_ = nullptr;
