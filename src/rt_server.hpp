@@ -283,6 +283,7 @@ public:
         list->SetPipelineState(temporal_.Get());
         list->Dispatch(groupsX, groupsY, 1);
         Barrier(list);
+        if (settings.lampLight) ReportWorldLight(list);
         // Spatial also filters the reflection into the game's copy
         if (settings.occlusion || settings.bounce || (settings.reflection && (constants.writeGame & 4))) {
             list->SetPipelineState(spatial_.Get());
@@ -293,6 +294,35 @@ public:
         if (settings.reflection) lastReflectionFrame_ = settings.frame;
         parity_ = constants.parity ^ 1;
         return true;
+    }
+
+    // The world light match (rt_trace.hlsl UpdateGains) of a frame or two before, read back while the GPU copies the
+    // newest, logged every 300 traced frames
+    void ReportWorldLight(ID3D12GraphicsCommandList* list)
+    {
+        if (gainReport_ && ++gainFrames_ % 300 == 0) {
+            static const char* const names[2] = {"bounce", "reflections"};
+            for (unsigned table = 0; table < 2; ++table) {
+                const auto* words = gainReport_ + table * 16;
+                float gain, ambient;
+                std::memcpy(&gain, &words[4], 4);
+                std::memcpy(&ambient, &words[5], 4);
+                log_("Ray tracing world light %s: gain %.3f ambient %.4f; lit samples %u (screen %.1f, rebuilt %.1f, albedo %.1f), "
+                    "unlit %u (screen %.1f, albedo %.1f); off-screen hits %u, black %u", names[table], gain, ambient, words[6],
+                    words[0] / 1024.0, words[1] / 1024.0, words[10] / 1024.0, words[7], words[2] / 1024.0, words[3] / 1024.0,
+                    words[8], words[9]);
+            }
+        }
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = lampState_.Get();
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        list->ResourceBarrier(1, &barrier);
+        list->CopyBufferRegion(gainReadback_.Get(), 0, lampState_.Get(), GainReportOffset, GainReportBytes);
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        list->ResourceBarrier(1, &barrier);
     }
 
     // The last Trace's result over an output in the unordered-access state: view 1 the occlusion on its left half,
@@ -561,9 +591,11 @@ private:
     static_assert(rt_link::MaxEmitters == 32 && offsetof(TraceConstants, emitters) == 20 * 16 + 48 * 128 &&
         offsetof(TraceConstants, previousJitter) == 20 * 16 + 48 * 128 + 32 * 48);
     // rt_trace.hlsl's lampState: 16 bytes a registry slot (generation, frames judged dark, receivers seen this frame),
-    // then the two world light gains (the bounce's, then the reflections': sums of screen and rebuilt light, the gain)
+    // then the world light match of the bounce and the reflections (64 bytes each: this frame's sums, gain, ambient),
+    // then the last frame's copy of both, which is read back for the log
     static_assert(rt_link::LightSlots == 1024);
-    static constexpr UINT64 LampStateBytes = rt_link::LightSlots * 16 + 2 * 16;
+    static constexpr UINT64 GainReportOffset = rt_link::LightSlots * 16 + 128, GainReportBytes = 128;
+    static constexpr UINT64 LampStateBytes = GainReportOffset + GainReportBytes;
     static constexpr unsigned ConstantStride = (sizeof(TraceConstants) + 255) & ~255u;
     static constexpr unsigned ConstantEntries = 64;
     static constexpr unsigned RadianceSide = 1024; // one table's side, as rt_trace.hlsl's world-space radiance cache
@@ -671,6 +703,9 @@ private:
         lampView.Buffer.NumElements = UINT(LampStateBytes / 4);
         lampView.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
         device_->CreateUnorderedAccessView(lampState_.Get(), nullptr, &lampView, Cpu(LampState));
+        gainReadback_ = Buffer(D3D12_HEAP_TYPE_READBACK, GainReportBytes, D3D12_RESOURCE_STATE_COPY_DEST, false);
+        const D3D12_RANGE whole{0, SIZE_T(GainReportBytes)};
+        Check(gainReadback_->Map(0, &whole, reinterpret_cast<void**>(&gainReport_)), "Map the world light report");
 
         // The constants' ring, mapped for good
         constants_ = Buffer(D3D12_HEAP_TYPE_UPLOAD, ConstantEntries * ConstantStride, D3D12_RESOURCE_STATE_GENERIC_READ, false);
@@ -769,7 +804,9 @@ private:
     ComPtr<ID3D12Resource> reflectionGuide_, reflectionHistory_[2], reflectionGeometry_[2];
     ComPtr<ID3D12Resource> constants_;
     ComPtr<ID3D12Resource> reflectionRadiance_;
-    ComPtr<ID3D12Resource> lampState_;
+    ComPtr<ID3D12Resource> lampState_, gainReadback_;
+    const std::uint32_t* gainReport_ = nullptr;
+    std::uint32_t gainFrames_ = 0;
     bool reflectionRadianceValid_ = false;
     std::uint8_t* constantsMap_ = nullptr;
     unsigned constantEntry_ = 0;

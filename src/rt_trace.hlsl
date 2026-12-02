@@ -496,34 +496,67 @@ float Luma(float3 color)
     return dot(color, float3(0.2126, 0.7152, 0.0722));
 }
 
-// The light rebuilt from the world (texture, native ambient, lamps) scaled to what the screen shows for the same
-// surfaces: measured each frame where a hit is both on screen and rebuilt, so a hit off screen is as bright as the
-// same hit on screen. 0 the bounce, 1 reflections (HitRadiance's table).
+// The light rebuilt from the world (texture, native ambient, lamps) brought to what the screen shows for the same
+// surfaces, measured where a hit is both on screen and rebuilt, so a hit off screen is as bright as the same hit on
+// screen: screen = gain x rebuilt + albedo x ambient. The ambient stands for the light the rebuild lacks (Sikkmod's
+// ambient and fill lights, lamps out of the list): it is measured on samples the rebuild leaves unlit, the gain on the
+// rest after the ambient's share. Per table (0 the bounce, 1 reflections, HitRadiance's table) 64 bytes of this
+// frame's sums, then a copy of the last frame's for the helper's log:
+//   0 screen (lit), 4 rebuilt (lit), 8 screen (unlit), 12 albedo (unlit), 16 gain, 20 ambient, 24 lit samples,
+//   28 unlit samples, 32 off-screen hits rebuilt (one in sixteen), 36 of them black, 40 albedo (lit)
+static const uint GainReport = GainOffset + 128;
+
 float WorldGain(uint table)
 {
-    const float gain = asfloat(lampState.Load(GainOffset + table * 16 + 8));
+    const float gain = asfloat(lampState.Load(GainOffset + table * 64 + 16));
     return gain > 0.01 && gain < 100 ? gain : 1;
 }
 
-void AddGainSample(uint table, float3 screen, float3 rebuilt)
+float WorldAmbient(uint table)
 {
-    const float a = min(Luma(screen), 4.0), b = min(Luma(rebuilt), 4.0);
-    if (b < 0.002) return;
-    uint unused;
-    lampState.InterlockedAdd(GainOffset + table * 16, uint(a * GainScale), unused);
-    lampState.InterlockedAdd(GainOffset + table * 16 + 4, uint(b * GainScale), unused);
+    const float ambient = asfloat(lampState.Load(GainOffset + table * 64 + 20));
+    return ambient > 0 && ambient < 4 ? ambient : 0;
 }
 
-// After Trace: this frame's ratio eases the gain (5 % a frame) once enough light was summed
+void AddGainSample(uint table, float3 screen, float3 rebuilt, float3 albedo)
+{
+    const uint at = GainOffset + table * 64;
+    const float a = min(Luma(screen), 4.0), b = min(Luma(rebuilt), 4.0), c = saturate(Luma(albedo));
+    uint unused;
+    if (b < 0.002) {
+        lampState.InterlockedAdd(at + 8, uint(a * GainScale), unused);
+        lampState.InterlockedAdd(at + 12, uint(c * GainScale), unused);
+        lampState.InterlockedAdd(at + 28, 1, unused);
+    } else {
+        lampState.InterlockedAdd(at, uint(a * GainScale), unused);
+        lampState.InterlockedAdd(at + 4, uint(b * GainScale), unused);
+        lampState.InterlockedAdd(at + 40, uint(c * GainScale), unused);
+        lampState.InterlockedAdd(at + 24, 1, unused);
+    }
+}
+
+// After Trace: this frame's measurements ease the ambient and the gain (5 % a frame) once enough was summed
 void UpdateGains()
 {
     [unroll]
     for (uint table = 0; table < 2; ++table) {
-        const uint at = GainOffset + table * 16;
-        const uint2 sums = lampState.Load2(at);
+        const uint at = GainOffset + table * 64;
+        const uint4 first = lampState.Load4(at);
+        const uint4 counts = lampState.Load4(at + 24);   // lit, unlit, off-screen, black
+        const uint albedoLit = lampState.Load(at + 40);
+        float ambient = WorldAmbient(table);
         float gain = WorldGain(table);
-        if (sums.y >= uint(8 * GainScale)) gain = lerp(gain, clamp(float(sums.x) / float(sums.y), 0.25, 4.0), 0.05);
-        lampState.Store4(at, uint4(0, 0, asuint(gain), 0));
+        if (first.w >= uint(4 * GainScale)) ambient = lerp(ambient, clamp(float(first.z) / float(first.w), 0.0, 2.0), 0.05);
+        if (first.y >= uint(8 * GainScale)) {
+            const float screen = max(float(first.x) - ambient * float(albedoLit), 0.0);
+            gain = lerp(gain, clamp(screen / float(first.y), 0.25, 8.0), 0.05);
+        }
+        lampState.Store4(GainReport + table * 64, first);
+        lampState.Store4(GainReport + table * 64 + 16, uint4(asuint(gain), asuint(ambient), counts.x, counts.y));
+        lampState.Store4(GainReport + table * 64 + 32, uint4(counts.z, counts.w, albedoLit, 0));
+        lampState.Store4(at, uint4(0, 0, 0, 0));
+        lampState.Store4(at + 16, uint4(asuint(gain), asuint(ambient), 0, 0));
+        lampState.Store4(at + 32, uint4(0, 0, 0, 0));
     }
 }
 
@@ -588,12 +621,12 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
 }
 
 // A hit's light from the world: its diffuse map (or grey) times the native ambient (reflections) and the lamps
-float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection)
+float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection, out float3 albedo)
 {
     const uint diffuse = surface.material.z & 0xffffu;
     const uint ambient = reflection ? surface.material.w : 0;
+    albedo = diffuse ? SampleMaterial(diffuse, 0, uv, true) : 0.18;
     if (wantLampLight == 0 && !ambient) return 0;
-    const float3 albedo = diffuse ? SampleMaterial(diffuse, 0, uv, true) : 0.18;
     float3 rebuilt = 0;
     if (ambient && diffuse) {
         const float3 tint = float3(ambient & 255, (ambient >> 8) & 255, (ambient >> 16) & 255) / 255.0;
@@ -645,10 +678,14 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     const uint emissive = surface.material.z >> 16;
     const uint diffuse = surface.material.z & 0xffffu;
     const float2 uv = surface.material.z ? SurfaceUv(surface) : 0;
-    // One on-screen hit in sixteen also rebuilds its light from the world, to match the two (WorldGain)
-    if (wantLampLight != 0 && visible >= 0.6 && diffuse && !emissive &&
-        (Hash(asuint(world.x) ^ Hash(asuint(world.y) ^ Hash(asuint(world.z) + frame))) & 15) == 0)
-        AddGainSample(table, shown, RebuiltLight(surface, world, uv, reflection));
+    // One hit in sixteen: on screen it also rebuilds its light from the world, to match the two (WorldGain); off
+    // screen it is counted, and counted black where even the matched light leaves it so
+    const bool sampled = wantLampLight != 0 && (Hash(asuint(world.x) ^ Hash(asuint(world.y) ^ Hash(asuint(world.z) + frame))) & 15) == 0;
+    if (sampled && visible >= 0.6 && diffuse && !emissive) {
+        float3 albedo;
+        const float3 rebuilt = RebuiltLight(surface, world, uv, reflection, albedo);
+        AddGainSample(table, shown, rebuilt, albedo);
+    }
     if (reflection && confidence >= 0.999) return measured;
     if (confidence >= 0.999 && !emissive) return ExpandRadiance(measured, 0.25) * falloff;
     const float3 emitterColor = emissive ? SampleMaterial(emissive, 0, uv, true) : 0;
@@ -656,7 +693,14 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     const float3 observed = ExpandRadiance(measured / max(confidence, 1e-4), 0.25);
     float3 light = reflection ? measured : max(observed, emission) * confidence;
     if (confidence < 1) {
-        const float3 rebuilt = RebuiltLight(surface, world, uv, reflection) * WorldGain(table);
+        float3 albedo;
+        const float3 rebuilt = RebuiltLight(surface, world, uv, reflection, albedo) * WorldGain(table) +
+            albedo * WorldAmbient(table);
+        if (sampled) {
+            uint unused;
+            lampState.InterlockedAdd(GainOffset + table * 64 + 32, 1, unused);
+            if (Luma(rebuilt) < 0.002) lampState.InterlockedAdd(GainOffset + table * 64 + 36, 1, unused);
+        }
         light += (reflection ? saturate(rebuilt + emission) : saturate(rebuilt) + emission) * (1 - confidence);
     }
     // Sample listed emitters explicitly. Keep the rest of the hit's radiance in the hemisphere estimator.
