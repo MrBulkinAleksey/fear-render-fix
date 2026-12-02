@@ -236,13 +236,21 @@ public:
             light.texture = found == textureSlots_.end() ? 0 : found->second;
         }
         Bind(list, constants);
-        if (clearRadiance) {
+        if (cacheRadiance) {
             const UINT zero[4]{};
             auto gpu = heap_->GetGPUDescriptorHandleForHeapStart();
             gpu.ptr += UINT64(ReflectionRadiance) * descriptorSize_;
-            list->ClearUnorderedAccessViewUint(gpu, radianceClearHeap_->GetCPUDescriptorHandleForHeapStart(),
-                reflectionRadiance_.Get(), zero, 0, nullptr);
-            Barrier(list);
+            // Whole table after a cut; otherwise one band of rows a frame, so a sample nobody sees again (a flashlight's
+            // spot, a lamp that went dark) leaves within RadianceSweepFrames. What is on screen is stored again within
+            // a few frames.
+            constexpr UINT rows = (RadianceSide + RadianceSweepFrames - 1) / RadianceSweepFrames;
+            const LONG top = LONG((radianceSweep_++ % RadianceSweepFrames) * rows);
+            const D3D12_RECT band{0, top, LONG(RadianceSide), std::min(top + LONG(rows), LONG(RadianceSide))};
+            if (clearRadiance || band.top < band.bottom) {
+                list->ClearUnorderedAccessViewUint(gpu, radianceClearHeap_->GetCPUDescriptorHandleForHeapStart(),
+                    reflectionRadiance_.Get(), zero, clearRadiance ? 0 : 1, clearRadiance ? nullptr : &band);
+                Barrier(list);
+            }
             reflectionRadianceValid_ = true;
         }
         if (gameShadows) {
@@ -264,14 +272,14 @@ public:
         list->SetPipelineState(temporal_.Get());
         list->Dispatch(groupsX, groupsY, 1);
         Barrier(list);
-        if (settings.occlusion || settings.bounce) {
+        // Spatial also filters the reflection into the game's copy
+        if (settings.occlusion || settings.bounce || (settings.reflection && (constants.writeGame & 4))) {
             list->SetPipelineState(spatial_.Get());
             list->Dispatch(groupsX, groupsY, 1);
             Barrier(list);
-            ++historyFrames_;
-        } else {
-            historyFrames_ = 0;
         }
+        if (settings.occlusion || settings.bounce) ++historyFrames_;
+        else historyFrames_ = 0;
         parity_ ^= 1;
         return true;
     }
@@ -538,6 +546,8 @@ private:
     static constexpr unsigned ConstantStride = (sizeof(TraceConstants) + 255) & ~255u;
     static constexpr unsigned ConstantEntries = 64;
     static constexpr unsigned RadianceSide = 1024; // matches rt_trace.hlsl's world-space radiance cache
+    static constexpr unsigned RadianceSweepFrames = 256; // every row cleared once in this many traced frames
+    std::uint32_t radianceSweep_ = 0;
 
     // The table rt_trace.hlsl reads: t1 depth, t2 scene, then u0 occlusion, u1 output, u2 raw, u3 and u4 the
     // histories, u5 the game's occlusion, u6 raw bounce, u7 and u8 its histories, u9 the game's bounce

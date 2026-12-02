@@ -139,8 +139,9 @@ struct Instance {
     float objectToClip[4][4]{};
     float objectToWorld[3][4]{};
     // Alpha tested (fences, grilles, leaves): the diffuse map whose alpha cuts the holes, its texture coordinates
-    // (D3DDECLTYPE_FLOAT2 at this offset in stream 0) and the alpha it must pass (D3DRS_ALPHAREF, greater)
-    const void* alphaTexture = nullptr;
+    // (D3DDECLTYPE_FLOAT2 at this offset in stream 0) and the alpha it must pass (D3DRS_ALPHAREF, greater). The map is
+    // named by the id the plugin keeps in its private data, not by its address, which a later texture may reuse
+    std::uint32_t alphaTexture = 0;
     std::uint32_t uvOffset = 0;
     bool hasUv = false;
     std::uint32_t alphaRef = 96;
@@ -154,7 +155,7 @@ inline std::uint64_t GeometryKey(const Instance& instance)
              std::uint64_t(reinterpret_cast<std::uintptr_t>(instance.indexBuffer)), std::uint64_t(instance.streamOffset),
              std::uint64_t(instance.stride), std::uint64_t(std::uint32_t(instance.baseVertex)), std::uint64_t(instance.minIndex),
              std::uint64_t(instance.vertexCount), std::uint64_t(instance.startIndex), std::uint64_t(instance.triangleCount),
-             std::uint64_t(instance.position.offset), std::uint64_t(reinterpret_cast<std::uintptr_t>(instance.alphaTexture)),
+             std::uint64_t(instance.position.offset), std::uint64_t(instance.alphaTexture),
              std::uint64_t(instance.uvOffset), std::uint64_t(instance.alphaRef)})
         key = (key ^ part) * 0x100000001b3ull;
     return key;

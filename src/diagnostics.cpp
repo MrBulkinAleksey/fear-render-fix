@@ -4935,7 +4935,8 @@ struct RtLink {
         bool readable = false;
         rt_scene::AlphaImage image;
     };
-    std::unordered_map<const void*, AlphaTexture> alphaTextures;
+    std::unordered_map<std::uint32_t, AlphaTexture> alphaTextures; // by RtAlphaTextureId
+    std::uint32_t nextAlphaTexture = 0;
     struct ColorTexture {
         rt_link::TextureRecord record{};
         std::vector<std::uint32_t> pixels;
@@ -4969,6 +4970,18 @@ struct RtLink {
     unsigned alphaSent = 0, alphaUnreadable = 0;
     std::size_t lastBytes = 0;
 } rtLink;
+
+// A diffuse map's id for its alpha image, kept in its private data: a texture released and another made at the same
+// address must not inherit the first one's alpha (nor its geometry key). 0 when the tag cannot be set.
+std::uint32_t RtAlphaTextureId(IDirect3DBaseTexture9* texture)
+{
+    static constexpr GUID Tag{0x6c0b5e21, 0x93fa, 0x4d17, {0x8e, 0x52, 0x1d, 0x7a, 0xc4, 0x0f, 0x66, 0xb3}};
+    std::uint32_t id = 0;
+    DWORD bytes = sizeof(id);
+    if (SUCCEEDED(IDirect3DBaseTexture9_GetPrivateData(texture, Tag, &id, &bytes)) && bytes == sizeof(id) && id) return id;
+    id = ++rtLink.nextAlphaTexture;
+    return SUCCEEDED(IDirect3DBaseTexture9_SetPrivateData(texture, Tag, &id, sizeof(id), 0)) ? id : 0;
+}
 
 bool ReadRtTextureImage(IDirect3DBaseTexture9* base, D3DRESOURCETYPE type, RtLink::ColorTexture& texture)
 {
@@ -5750,8 +5763,9 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
                 auto* map = reinterpret_cast<IDirect3DTexture9*>(texture);
                 D3DSURFACE_DESC top{};
                 IDirect3DTexture9_GetLevelDesc(map, 0, &top);
-                auto& entry = rtLink.alphaTextures[texture];
-                if (entry.width != top.Width || entry.height != top.Height || entry.format != top.Format) {
+                const std::uint32_t id = RtAlphaTextureId(texture);
+                auto& entry = rtLink.alphaTextures[id];
+                if (id && (entry.width != top.Width || entry.height != top.Height || entry.format != top.Format)) {
                     // Keep the first mip that fits the alpha image budget
                     entry = {};
                     entry.width = top.Width;
@@ -5774,8 +5788,8 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
                     }
                     if (!entry.readable) ++rtLink.alphaUnreadable;
                 }
-                if (entry.readable) {
-                    instance.alphaTexture = texture;
+                if (id && entry.readable) {
+                    instance.alphaTexture = id;
                     instance.alphaRef = reference & 0xff;
                 }
             }

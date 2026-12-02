@@ -15,7 +15,12 @@
 // history whose distance from the last eye disagrees (newly seen places, moving things) is dropped.
 // Spatial: a 5x5 blur of the histories that keeps to surfaces of about the same distance; also into the game's copies
 // with the view depth (.a, 0 where there is no surface), which the game's indirect light upsamples.
-// Show: the occlusion (views 1, 2) or the bounce (view 4) over the left half (or all) of FSR's output.
+// Reflections (wantReflection): one ray a texel over half the material's GGX lobe; Temporal resolves them into their
+// own history (hit distance checked only for near-mirrors, misses only lower the coverage), Spatial blurs them by
+// roughness into the game's copy.
+// ShadowMaps: radial depth of up to four lamps into a 3x2 cube atlas, a lamp a channel, for the lamps' own shaders.
+// Show: the occlusion (views 1, 2), the bounce (view 4) or the reflections (view 5) over the left half (or all) of
+// FSR's output.
 
 struct PointLight
 {
@@ -55,7 +60,7 @@ cbuffer Constants : register(b0)
     uint historyValid;  // 0 after a camera cut or on the first frame
     float2 jitter;      // this frame's shift of the scene in render pixels, x right and y down
     uint parity;        // which history is read (0: A, 1: B); the other is written
-    uint writeGame;     // 1: Spatial writes the game's occlusion copy, 2: its bounce copy too (bits)
+    uint writeGame;     // bits for Spatial's copies to the game: 1 occlusion, 2 bounce, 4 reflection
     float3 previousEye;
     uint wantBounce;
     float bounceReach;  // game units, the bounce's rays
@@ -707,7 +712,10 @@ void Trace(uint3 id : SV_DispatchThreadID)
         reflectionGuide[id.xy] = 0;
         if (reflective) {
             const float rough = reflectionNormalMode ? MaterialRoughness(spec.a) : 0;
-            const float alpha = rough * rough;
+            // The lobe is sampled at half the material's roughness: one ray a texel over the full lobe of FEAR's mostly
+            // rough materials scattered every frame (glitter that never settled) and averaged reflections away; the
+            // spatial pass widens the result by the full roughness instead.
+            const float alpha = 0.25 * rough * rough;
             uint reflectedState = Hash(state ^ 0x6ab3f923u);
             const float u = Random(reflectedState), v = Random(reflectedState);
             RayDesc ray;
@@ -718,10 +726,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
             float hit = -1;
             float3 reflection = 0;
             const float cosine = dot(ray.Direction, shading);
-            if (cosine > 0 && dot(ray.Direction, normal) > 0) {
-                const float masking = 2 * cosine / (cosine + sqrt(lerp(cosine * cosine, 1, alpha * alpha)));
-                reflection = HitRadiance(ray, eye, true, hit) * masking;
-            }
+            // No masking term: the composite's Fresnel and roughness fade already stand for it, as they do for SSR
+            if (cosine > 0 && dot(ray.Direction, normal) > 0) reflection = HitRadiance(ray, eye, true, hit);
             reflectionRaw[id.xy] = float4(reflection, viewDepth);
             reflectionGuide[id.xy] = float4(PackNormal(shading), hit, rough);
         }
@@ -833,6 +839,8 @@ float NeighbourRadianceLimit(uint2 coord, float distance, bool reflection, float
         if (value.a <= 0 || abs(value.a - distance) > tolerance || !all(isfinite(value))) continue;
         if (reflection) {
             const float4 neighbourGuide = reflectionGuide[tap];
+            // A miss carries no radiance: counted as a dark neighbour it would cut a real highlight
+            if (neighbourGuide.z <= 0) continue;
             if (abs(neighbourGuide.w - guide.w) > 0.12 || dot(normal, UnpackNormal(neighbourGuide.xy)) < 0.94) continue;
         }
         ++neighbours;
@@ -872,12 +880,14 @@ void ResolveReflection(uint2 coord, float3 position)
                     const float4 old = parity == 0 ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
                     if (old.z <= 0 || abs(old.z - previous.w) > max(3, previous.w * 0.015) ||
                         dot(normal, UnpackNormal(old.xy)) < 0.96) continue;
+                    // Only a near-mirror's hit distance tells its reflected object apart; a glossy lobe's rays land at
+                    // different distances every frame, and dropping the history on that showed raw single rays
                     const bool currentHit = guide.z > 0, oldHit = old.w > 0;
-                    if (currentHit && oldHit) {
-                        // A wider lobe samples more of the reflected geometry, so allow a wider distance interval.
-                        const float tolerance = max(6, min(guide.z, old.w) * (0.06 + 0.45 * guide.w * guide.w));
-                        if (abs(guide.z - old.w) > tolerance) continue;
-                    } else if (currentHit != oldHit && guide.w < 0.25) continue;
+                    if (guide.w < 0.2) {
+                        if (currentHit && oldHit) {
+                            if (abs(guide.z - old.w) > max(6, min(guide.z, old.w) * 0.06)) continue;
+                        } else if (currentHit != oldHit) continue;
+                    }
                     const float4 oldColor = parity == 0 ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
                     const float2 weights = lerp(1 - f, f, float2(corner));
                     const float weight = weights.x * weights.y;
@@ -889,7 +899,7 @@ void ResolveReflection(uint2 coord, float3 position)
                     }
                 }
                 if (total > 0.2) {
-                    blend = lerp(0.38, 0.12, guide.w);
+                    blend = lerp(0.3, 0.1, saturate(guide.w * 2));
                     history /= total;
                     previousColor = history.rgb;
                     color.a = lerp(history.a, color.a, blend);
@@ -905,7 +915,10 @@ void ResolveReflection(uint2 coord, float3 position)
         [branch] if (guide.w > 0.16 && max(RadiancePeak(current.rgb), RadiancePeak(previousColor)) > 0.10) {
             limit = lerp(4, NeighbourRadianceLimit(coord, current.a, true, guide), smoothstep(0.16, 0.42, guide.w));
         }
-        color.rgb = lerp(LimitRadiance(previousColor, limit * 1.5), LimitRadiance(current.rgb, limit), blend);
+        // A miss (nothing within reach) only lowers the coverage: blended in as black it dimmed the reflection
+        color.rgb = guide.z > 0 || blend >= 1
+            ? lerp(LimitRadiance(previousColor, limit * 1.5), LimitRadiance(current.rgb, limit), blend)
+            : LimitRadiance(previousColor, limit * 1.5);
     }
     if (parity == 0) {
         reflectionHistoryB[coord] = color;
@@ -914,8 +927,42 @@ void ResolveReflection(uint2 coord, float3 position)
         reflectionHistoryA[coord] = color;
         reflectionGeometryA[coord] = geometry;
     }
-    const float4 resolved = float4(color.rgb, color.a > 0.08 ? current.a : 0);
-    if (writeGame & 4) gameReflection[coord] = resolved;
+}
+
+// The resolved reflection into the game's copy, blurred within the same receiver (depth, normal, roughness) the wider
+// the rougher, since the rays were traced over half the lobe; .a the receiver's view depth, 0 where there is none.
+void FilterReflection(uint2 coord)
+{
+    const float4 centre = parity == 0 ? reflectionHistoryB[coord] : reflectionHistoryA[coord];
+    const float depthC = reflectionRaw[coord].a;
+    if (depthC <= 0 || centre.a <= 0.08) {
+        gameReflection[coord] = 0;
+        return;
+    }
+    const float4 guide = reflectionGuide[coord];
+    const float3 normal = UnpackNormal(guide.xy);
+    const float spread = 0.5 + 3 * guide.w; // texels
+    const float tolerance = max(3, 0.015 * depthC);
+    float3 sum = centre.rgb;
+    float weight = 1;
+    [branch] if (guide.w >= 0.1) {
+        [unroll] for (int y = -2; y <= 2; ++y) {
+            [unroll] for (int x = -2; x <= 2; ++x) {
+                if (x == 0 && y == 0) continue;
+                const int2 tap = int2(coord) + int2(x, y);
+                if (any(tap < 0) || any(tap >= int2(traceSize))) continue;
+                const float4 value = parity == 0 ? reflectionHistoryB[tap] : reflectionHistoryA[tap];
+                const float depthT = reflectionRaw[tap].a;
+                if (value.a <= 0.08 || depthT <= 0 || abs(depthT - depthC) > tolerance) continue;
+                const float4 other = reflectionGuide[tap];
+                if (abs(other.w - guide.w) > 0.12 || dot(normal, UnpackNormal(other.xy)) < 0.9) continue;
+                const float w = exp(-(x * x + y * y) / (2 * spread * spread));
+                sum += value.rgb * w;
+                weight += w;
+            }
+        }
+    }
+    gameReflection[coord] = float4(sum / weight, depthC);
 }
 
 [numthreads(8, 8, 1)]
@@ -993,6 +1040,8 @@ void Temporal(uint3 id : SV_DispatchThreadID)
 void Spatial(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= traceSize)) return;
+    if (writeGame & 4) FilterReflection(id.xy);
+    if (wantOcclusion == 0 && wantBounce == 0) return;
     // The histories this frame wrote
     const float4 centre = parity == 0 ? historyB[id.xy] : historyA[id.xy];
     if (centre.z <= 0) {
