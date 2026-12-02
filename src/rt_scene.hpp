@@ -117,6 +117,9 @@ struct SkinLayout {
     std::uint32_t weightOffset = 0;
     std::uint32_t indexOffset = 0;
     std::uint32_t weightCount = 3;  // FLOAT1 to FLOAT4 in the vertex; the shader reads float4, the missing ones as 0
+    // Four bytes instead, as the shader sees them: D3DCOLOR gives x = R, y = G, z = B, bytes 2, 1, 0 in memory
+    // (FEAR's characters); UBYTE4N bytes 0, 1, 2. Both over 255
+    enum class Packed : std::uint8_t { None, Color, Ubyte4n } packed = Packed::None;
     bool valid = false;
 };
 
@@ -304,13 +307,21 @@ inline bool ExtractSkinned(const Store& store, const Instance& instance, const f
             if (done[local]) continue;
             done[local] = true;
             const std::size_t vertex = std::size_t(instance.streamOffset) + std::size_t(std::int64_t(instance.baseVertex) + index) * instance.stride;
-            const std::uint32_t weightCount = std::min(instance.skin.weightCount, 3u); // SkinPoint uses x, y, z
+            const auto packed = instance.skin.packed;
+            const std::uint32_t weightCount = packed != SkinLayout::Packed::None ? 1u : std::min(instance.skin.weightCount, 3u); // SkinPoint uses x, y, z
             if (vertex + need > vertexCopy->bytes.size() || instance.skin.weightOffset + weightCount * 4 > need ||
                 instance.skin.indexOffset + 4 > need)
                 return false;
             float weights[3]{};
             std::uint8_t which[4];
-            std::memcpy(weights, vertexCopy->bytes.data() + vertex + instance.skin.weightOffset, weightCount * 4);
+            if (packed == SkinLayout::Packed::None) {
+                std::memcpy(weights, vertexCopy->bytes.data() + vertex + instance.skin.weightOffset, weightCount * 4);
+            } else {
+                std::uint8_t bytes[4];
+                std::memcpy(bytes, vertexCopy->bytes.data() + vertex + instance.skin.weightOffset, sizeof(bytes));
+                const bool color = packed == SkinLayout::Packed::Color;
+                for (unsigned b = 0; b < 3; ++b) weights[b] = bytes[color ? 2 - b : b] / 255.0f;
+            }
             std::memcpy(which, vertexCopy->bytes.data() + vertex + instance.skin.indexOffset, sizeof(which));
             const float* p = &positions[local * 3];
             const float point[4] = {p[0], p[1], p[2], 1.0f};

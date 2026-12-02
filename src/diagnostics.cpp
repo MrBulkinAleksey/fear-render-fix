@@ -6202,6 +6202,14 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
                     instance.skin.weightCount = std::uint32_t(element.Type - D3DDECLTYPE_FLOAT1 + 1);
                     weights = true;
                 }
+                // FEAR's characters pack their weights as D3DCOLOR (stage=rt-skin-reject weight_type=4)
+                if (element.Usage == D3DDECLUSAGE_BLENDWEIGHT && element.UsageIndex == 0 && element.Stream == 0 &&
+                    (element.Type == D3DDECLTYPE_D3DCOLOR || element.Type == D3DDECLTYPE_UBYTE4N)) {
+                    instance.skin.weightOffset = element.Offset;
+                    instance.skin.packed = element.Type == D3DDECLTYPE_D3DCOLOR ? rt_scene::SkinLayout::Packed::Color
+                                                                                : rt_scene::SkinLayout::Packed::Ubyte4n;
+                    weights = true;
+                }
                 if (element.Usage == D3DDECLUSAGE_BLENDINDICES && element.UsageIndex == 0 && element.Stream == 0 &&
                     (element.Type == D3DDECLTYPE_D3DCOLOR || element.Type == D3DDECLTYPE_UBYTE4)) {
                     instance.skin.indexOffset = element.Offset;
