@@ -947,7 +947,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
             ray.Origin = origin;
             ray.Direction = reflect(forward, shading);
             ray.TMin = 2;
-            ray.TMax = 1200;
+            ray.TMax = 4000; // as the screen reflection's ray (1200 left a room's far wall out)
             float hit = -1;
             float3 reflection = 0;
             const float cosine = dot(ray.Direction, shading);

@@ -866,7 +866,9 @@ void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source,
     const float gbuffer[4] = {1, screenReflectionBlur, 0, 0};
     bind(9, traced, D3DTEXF_POINT);
     // Both passes must agree on the radiance encoding. The trace stores HDR hits when the composite blends in DXR.
-    const float settings[4] = {screenReflectionStrength, 850, traced ? 1.0f : 0.0f, screenReflectionFullRoughness};
+    // A ray up to 4000 units (its confidence fading over the last 30 %): at 850, fading from 600, a partition missed the
+    // logo on the room's far wall that Sikkmod's native reflection, bound only by the screen, shows
+    const float settings[4] = {screenReflectionStrength, 4000, traced ? 1.0f : 0.0f, screenReflectionFullRoughness};
     IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 13);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbuffer, 1);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 15, settings, 1);
