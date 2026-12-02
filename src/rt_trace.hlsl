@@ -208,10 +208,10 @@ struct HitSurface
     float2 barycentrics;
 };
 
-float TraceNearest(RayDesc ray, bool readHit, bool readMaterial, out HitSurface surface)
+float TraceNearest(RayDesc ray, bool readHit, bool readMaterial, out HitSurface surface, uint mask = 0xff)
 {
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    query.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
     uint tests = 0;
     while (query.Proceed()) {
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
@@ -247,17 +247,17 @@ float TraceNearest(RayDesc ray, bool readHit, bool readMaterial, out HitSurface 
     return query.CommittedRayT();
 }
 
-float TraceNearest(RayDesc ray)
+float TraceLampDepth(RayDesc ray, uint index)
 {
     HitSurface unused;
-    return TraceNearest(ray, false, false, unused);
+    return TraceNearest(ray, false, false, unused, 1u << index);
 }
 
 // Any hit's distance (not the nearest), or -1
-float TraceAny(RayDesc ray)
+float TraceAny(RayDesc ray, uint mask = 0xff)
 {
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    query.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
     uint tests = 0;
     while (query.Proceed()) {
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
@@ -479,7 +479,7 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
         shadow.Direction = toLight / distance;
         shadow.TMin = 0;
         shadow.TMax = max(0, distance - 20);
-        if (TraceAny(shadow) < 0) {
+        if (TraceAny(shadow, 1u << min(best[selected], 7u)) < 0) {
             result += colors[selected];
             if (++contributors == 2) break;
         }
@@ -809,7 +809,7 @@ void ShadowMaps(uint3 id : SV_DispatchThreadID)
         ray.TMin = 20;
         ray.TMax = rcp(light.inverseRadius);
         if (ray.TMax <= ray.TMin) continue;
-        const float t = TraceNearest(ray);
+        const float t = TraceLampDepth(ray, i);
         if (t >= 0) radialDepth[i] = saturate(t * light.inverseRadius);
     }
     gameLampShadows[id.xy] = radialDepth;

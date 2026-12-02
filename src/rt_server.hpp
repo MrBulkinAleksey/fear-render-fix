@@ -438,6 +438,7 @@ public:
         const std::uint32_t count = std::min<std::uint32_t>(header.instanceCount, std::uint32_t(rt_link::MaxInstances));
         std::array<std::uint32_t, rt_link::MaxInstances> tlasIndices;
         const auto emitterCount = std::min(header.emitterCount, rt_link::MaxEmitters);
+        std::array<unsigned, FixtureLights> fixtureCounts{};
         UINT placed = 0;
         for (std::uint32_t i = 0; i < count; ++i) {
             const auto found = blas_.find(records[i].geometry);
@@ -449,7 +450,7 @@ public:
             desc.InstanceID = found->second.alphaIndex;
             desc.InstanceContributionToHitGroupIndex = found->second.surface |
                 ((records[i].flags & rt_link::LevelInstance) ? rt_link::LevelHit : 0u);
-            desc.InstanceMask = 0xff;
+            desc.InstanceMask = LampInstanceMask(found->second, records[i], header, fixtureCounts);
             desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
             desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
             if (emitterCount && found->second.emissiveSlot) tlasIndices[i] = placed;
@@ -503,6 +504,11 @@ public:
             log_("Ray tracing over %u payloads: %u bottom levels built (%zu in all, %.1f MB, %llu triangles), %u instances in the "
                 "last top level, CPU %.3f ms per payload on average, %.3f at most", statsPayloads_, statsBuilt_, blas_.size(),
                 double(blasBytes_) / 1048576.0, (unsigned long long)triangles_, placed, statsMs_ / statsPayloads_, statsMaxMs_);
+            for (unsigned i = 0; i < std::min(header.shadowLightCount, rt_link::ShadowLights); ++i) {
+                const auto& light = header.lights[i];
+                log_("Lamp shadow (%g,%g,%g) channel %u: excluded %u fixture meshes",
+                    light.position[0], light.position[1], light.position[2], i, fixtureCounts[i]);
+            }
             statsPayloads_ = statsBuilt_ = 0;
             statsMs_ = statsMaxMs_ = 0;
         }
@@ -770,6 +776,7 @@ private:
 
     struct Bottom {
         ComPtr<ID3D12Resource> result;
+        float center[3]{}, extent[3]{}; // local bounds of a rigid mesh
         bool dynamic = false;   // a character's pose, rebuilt each payload
         std::uint32_t alphaIndex = 0; // its alpha table entry plus one, 0 solid
         std::uint32_t normalBase = 0; // first packed triangle normal plus one
@@ -778,6 +785,46 @@ private:
         std::uint32_t texcoords = 0;
         std::uint32_t emissiveSlot = 0;
     };
+
+    // Seven light-specific visibility bits plus bit 7, which keeps the fixture visible to other rays.
+    static constexpr unsigned FixtureLights = 7;
+    static_assert(rt_link::ShadowLights <= FixtureLights);
+    static unsigned LampInstanceMask(const Bottom& mesh, const rt_link::InstanceRecord& instance,
+        const rt_link::Header& header, std::array<unsigned, FixtureLights>& counts)
+    {
+        if (mesh.dynamic || mesh.alphaIndex || (!mesh.emissiveSlot && (instance.flags & rt_link::LevelInstance)))
+            return 0xff;
+        float center[3], extent[3];
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto& row = instance.objectToWorld[i];
+            center[i] = row[3];
+            extent[i] = 0;
+            for (unsigned j = 0; j < 3; ++j) {
+                center[i] += row[j] * mesh.center[j];
+                extent[i] += std::abs(row[j]) * mesh.extent[j];
+            }
+        }
+        // The FEAR light is a point inside or just above its fixture. A broad shade can be hit at
+        // a grazing angle well beyond the ray's 20-unit start bias. Limit the exclusion to compact
+        // meshes at the source, so a nearby wall or a fence still casts into the light's atlas.
+        if (std::max({extent[0], extent[1], extent[2]}) > 96.0f) return 0xff;
+        unsigned mask = 0xff;
+        for (unsigned i = 0; i < std::min(header.lightCount, FixtureLights); ++i) {
+            const auto& light = header.lights[i];
+            float boxDistance2 = 0, centerDistance2 = 0;
+            for (unsigned axis = 0; axis < 3; ++axis) {
+                const float offset = center[axis] - light.position[axis];
+                const float outside = std::max(0.0f, std::abs(offset) - extent[axis]);
+                boxDistance2 += outside * outside;
+                centerDistance2 += offset * offset;
+            }
+            if (boxDistance2 <= 16 * 16 && (mesh.emissiveSlot || centerDistance2 <= 20 * 20)) {
+                mask &= ~(1u << i);
+                ++counts[i];
+            }
+        }
+        return mask;
+    }
 
     static constexpr std::size_t NormalBytes = 8u << 20;
     ComPtr<ID3D12Resource> surfaceNormals_;
@@ -1082,6 +1129,19 @@ private:
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
         device_->GetRaytracingAccelerationStructurePrebuildInfo(&build.Inputs, &prebuild);
         Bottom bottom;
+        if (!dynamic && !alphaIndex && record.vertexCount) {
+            const auto* positions = reinterpret_cast<const float*>(data);
+            for (unsigned axis = 0; axis < 3; ++axis) {
+                float low = positions[axis], high = low;
+                for (unsigned vertex = 1; vertex < record.vertexCount; ++vertex) {
+                    const float value = positions[3 * vertex + axis];
+                    low = std::min(low, value);
+                    high = std::max(high, value);
+                }
+                bottom.center[axis] = (high + low) * 0.5f;
+                bottom.extent[axis] = (high - low) * 0.5f;
+            }
+        }
         if (!dynamic && surfaceCount_ < MaxSurfaces) {
             bottom.normalBase = AddNormals(record, data);
             bottom.triangles = record.triangleCount;
