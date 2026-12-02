@@ -5075,6 +5075,7 @@ struct RtLink {
     unsigned skinNoWorld = 0, skinNoBones = 0, skinExtract = 0, skinBudget = 0, skinSent = 0, skinReused = 0, skinFar = 0;
     std::uint64_t skinPayload = 0;
     std::unordered_map<std::uint64_t, std::uint64_t> skinPoses; // dynamic key: the payload its pose last went in
+    std::unordered_map<std::uint64_t, rt_scene::SkinnedMesh> skinMeshes; // a piece's unposed mesh, by its geometry key
     std::vector<std::uint32_t> freeLightSlots;
     std::uint32_t nextLightSlot = 1, lightGeneration = 0;
     unsigned engineGeneration = 0, engineEpoch = 0;
@@ -5749,6 +5750,7 @@ void RtWritePayload()
         ++rtLink.epochs;
         rtLink.sent.clear();
         rtLink.skinPoses.clear();
+        rtLink.skinMeshes.clear();
         rtLink.level.clear();
         rtLink.alphaTextures.clear();
         rtLink.textures.clear();
@@ -5883,10 +5885,21 @@ void RtWritePayload()
                 ++rtLink.skinNoBones;
                 continue;
             }
-            if (!rt_scene::ExtractSkinned(store, instance, bones, rtLink.positions, rtLink.indices)) {
+            auto& mesh = rtLink.skinMeshes[key];
+            if (!mesh.valid && !mesh.indices.empty()) { // built before and failed: not again this epoch
                 ++rtLink.skinExtract;
                 continue;
             }
+            if (!mesh.valid && !rt_scene::BuildSkinnedMesh(store, instance, mesh)) {
+                mesh.indices.assign(1, 0);
+                ++rtLink.skinExtract;
+                continue;
+            }
+            if (!rt_scene::PoseSkinned(mesh, bones, instance.boneRegisters, rtLink.positions)) {
+                ++rtLink.skinExtract;
+                continue;
+            }
+            rtLink.indices = mesh.indices;
             const auto vertexCount = std::uint32_t(rtLink.positions.size() / 3);
             const auto triangleCount = std::uint32_t(rtLink.indices.size() / 3);
             const auto bytes = rt_link::RecordBytes(vertexCount, triangleCount);

@@ -413,6 +413,7 @@ public:
 
         const unsigned slot = slot_;
         slot_ = (slot_ + 1) % Slots;
+        currentSlot_ = slot;
         if (slotValues_[slot]) WaitFor(slotValues_[slot]);
         Check(allocators_[slot]->Reset(), "Reset command allocator");
         Check(list_->Reset(allocators_[slot].Get(), nullptr), "Reset command list");
@@ -446,12 +447,7 @@ public:
             if (!record.vertexCount || !record.triangleCount || offset + bytes > geometryBytes) break;
             if (dynamic) {
                 // A character's pose of this payload: the last one goes once the GPU is past this payload
-                if (const auto found = blas_.find(record.key); found != blas_.end()) {
-                    pending_.push_back({std::move(found->second.result), 0});
-                    blas_.erase(found);
-                }
-                BuildBottom(record, geometry + offset + sizeof(record), true, 0);
-                if (const auto pose = blas_.find(record.key); pose != blas_.end()) pose->second.lastPose = payloadSerial_;
+                BuildPose(record, geometry + offset + sizeof(record));
                 ++rebuilt;
             } else if (!blas_.contains(record.key)) {
                 const std::uint32_t alphaIndex = alpha ? AddAlpha(geometry + uvAt, record.triangleCount, alphaRecord) : 0;
@@ -465,6 +461,14 @@ public:
         for (auto it = blas_.begin(); it != blas_.end();) {
             if (it->second.dynamic && payloadSerial_ - it->second.lastPose > 6) {
                 pending_.push_back({std::move(it->second.result), 0});
+                if (const auto pose = poseSurfaces_.find(it->first); pose != poseSurfaces_.end()) {
+                    // Keeps its surface and texture coordinates for when the character comes back
+                    for (auto* old : {&pose->second.result, &pose->second.scratch})
+                        if (*old) pending_.push_back({std::move(*old), 0});
+                    for (auto& old : pose->second.uploads)
+                        if (old) pending_.push_back({std::move(old), 0});
+                    pose->second.builtVertices = pose->second.builtTriangles = 0;
+                }
                 it = blas_.erase(it);
             } else {
                 ++it;
@@ -860,9 +864,16 @@ private:
 
     std::uint64_t payloadSerial_ = 0;
     // A character pose's surface (texture and coordinates, which do not change with the pose), kept across its rebuilds
+    // Its buffers too: the bottom level is built once and then updated in place (a refit) while the vertex and triangle
+    // counts stay, from an upload buffer per payload slot. Creating the upload, result and scratch buffers for every
+    // pose took the helper from under 1 to 33 ms a payload with a few bodies in view
     struct PoseSurface {
         std::uint32_t surface = 0, texcoords = 0, triangles = 0;
+        ComPtr<ID3D12Resource> result, scratch;
+        std::array<ComPtr<ID3D12Resource>, 3> uploads; // one per payload slot (Slots)
+        std::uint32_t builtVertices = 0, builtTriangles = 0;
     };
+    unsigned currentSlot_ = 0;
     std::unordered_map<std::uint64_t, PoseSurface> poseSurfaces_;
     struct Bottom {
         ComPtr<ID3D12Resource> result;
@@ -1200,6 +1211,81 @@ private:
         return resource;
     }
 
+    // A character's pose: its key's bottom level updated in place when the counts match the last build, else built anew
+    void BuildPose(const rt_link::GeometryRecord& record, const std::uint8_t* data)
+    {
+        static_assert(Slots == 3);
+        const UINT64 positionBytes = UINT64(record.vertexCount) * 12;
+        const UINT64 indexBytes = UINT64(record.triangleCount) * 12;
+        auto& pose = poseSurfaces_[record.key];
+        const bool refit = pose.result && pose.builtVertices == record.vertexCount && pose.builtTriangles == record.triangleCount;
+        if (!refit) {
+            for (auto* old : {&pose.result, &pose.scratch})
+                if (*old) pending_.push_back({std::move(*old), 0});
+            for (auto& old : pose.uploads)
+                if (old) pending_.push_back({std::move(old), 0});
+        }
+        auto& upload = pose.uploads[currentSlot_];
+        if (!upload) upload = Buffer(D3D12_HEAP_TYPE_UPLOAD, positionBytes + indexBytes, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+        void* mapped = nullptr;
+        const D3D12_RANGE none{0, 0};
+        Check(upload->Map(0, &none, &mapped), "Map pose");
+        std::memcpy(mapped, data, positionBytes + indexBytes);
+        upload->Unmap(0, nullptr);
+
+        D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
+        geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+        geometry.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+        geometry.Triangles.VertexBuffer.StartAddress = upload->GetGPUVirtualAddress();
+        geometry.Triangles.VertexBuffer.StrideInBytes = 12;
+        geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+        geometry.Triangles.VertexCount = record.vertexCount;
+        geometry.Triangles.IndexBuffer = upload->GetGPUVirtualAddress() + positionBytes;
+        geometry.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+        geometry.Triangles.IndexCount = record.triangleCount * 3;
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+        build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+        build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+        build.Inputs.NumDescs = 1;
+        build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+        build.Inputs.pGeometryDescs = &geometry;
+        if (!refit) {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
+            device_->GetRaytracingAccelerationStructurePrebuildInfo(&build.Inputs, &prebuild);
+            pose.result = Buffer(D3D12_HEAP_TYPE_DEFAULT, prebuild.ResultDataMaxSizeInBytes,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true);
+            pose.result->SetName(L"Ray tracing bottom level (character)");
+            pose.scratch = Buffer(D3D12_HEAP_TYPE_DEFAULT,
+                std::max(prebuild.ScratchDataSizeInBytes, prebuild.UpdateScratchDataSizeInBytes), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+            pose.builtVertices = record.vertexCount;
+            pose.builtTriangles = record.triangleCount;
+        } else {
+            build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+            build.SourceAccelerationStructureData = pose.result->GetGPUVirtualAddress();
+        }
+        build.DestAccelerationStructureData = pose.result->GetGPUVirtualAddress();
+        build.ScratchAccelerationStructureData = pose.scratch->GetGPUVirtualAddress();
+        list_->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+
+        // No triangle normals (they follow the pose): such hits get the texture and the ambient, not the lamps
+        if (!pose.surface && surfaceCount_ < MaxSurfaces) pose.surface = ++surfaceCount_;
+        if (pose.surface && pose.triangles != record.triangleCount) {
+            pose.triangles = record.triangleCount;
+            pose.texcoords = 0;
+            const std::uint32_t surface[]{0, 0, 0, 0};
+            StageMaterial((pose.surface - 1) * 16, surface, sizeof(surface));
+        }
+        Bottom bottom;
+        bottom.result = pose.result;
+        bottom.dynamic = true;
+        bottom.lastPose = payloadSerial_;
+        bottom.surface = pose.surface;
+        bottom.triangles = record.triangleCount;
+        bottom.texcoords = pose.texcoords;
+        blas_.insert_or_assign(record.key, std::move(bottom));
+    }
+
     void BuildBottom(const rt_link::GeometryRecord& record, const std::uint8_t* data, bool dynamic, std::uint32_t alphaIndex)
     {
         const UINT64 positionBytes = UINT64(record.vertexCount) * 12;
@@ -1245,20 +1331,6 @@ private:
                 bottom.center[axis] = (high + low) * 0.5f;
                 bottom.extent[axis] = (high - low) * 0.5f;
             }
-        }
-        if (dynamic) {
-            // No triangle normals (they follow the pose): such hits get the texture and the ambient, not the lamps
-            auto& pose = poseSurfaces_[record.key];
-            if (!pose.surface && surfaceCount_ < MaxSurfaces) pose.surface = ++surfaceCount_;
-            if (pose.surface && pose.triangles != record.triangleCount) {
-                pose.triangles = record.triangleCount;
-                pose.texcoords = 0;
-                const std::uint32_t surface[]{0, 0, 0, 0};
-                StageMaterial((pose.surface - 1) * 16, surface, sizeof(surface));
-            }
-            bottom.surface = pose.surface;
-            bottom.triangles = record.triangleCount;
-            bottom.texcoords = pose.texcoords;
         }
         if (!dynamic && surfaceCount_ < MaxSurfaces) {
             bottom.normalBase = AddNormals(record, data);

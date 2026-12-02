@@ -279,21 +279,35 @@ inline bool Extract(const Store& store, const Instance& instance, std::vector<fl
     });
 }
 
-// A skinned instance's triangles as Extract gives them, each vertex moved by its bones as Sikkmod's SkinPoint does:
-// the weighted sum of three bones' 3x4 rows applied to it, in object space before mObjectToClip
-inline bool ExtractSkinned(const Store& store, const Instance& instance, const float (*bones)[4], std::vector<float>& positions,
-    std::vector<std::uint32_t>& indices)
+// A skinned piece's unposed triangles as Extract gives them, with each vertex's three weights and bones read once: a
+// pose is then only the bones applied (PoseSkinned). Built every pose from the buffers, the walks over the indices and
+// a remap the size of the whole character buffer cost tens of milliseconds a frame with a few bodies in view
+struct SkinnedMesh {
+    std::vector<float> bind;          // three a vertex, in Extract's order
+    std::vector<float> weights;       // three a vertex
+    std::vector<std::uint8_t> bones;  // three a vertex
+    std::vector<std::uint32_t> indices;
+    bool valid = false;
+};
+
+inline bool BuildSkinnedMesh(const Store& store, const Instance& instance, SkinnedMesh& mesh)
 {
-    if (!bones || !instance.skin.valid || instance.boneRegisters < 3) return false;
-    if (!Extract(store, instance, positions, indices)) return false;
-    const std::uint32_t boneCount = instance.boneRegisters / 3;
+    mesh = {};
+    if (!instance.skin.valid) return false;
+    if (!Extract(store, instance, mesh.bind, mesh.indices)) return false;
+    const std::size_t vertices = mesh.bind.size() / 3;
+    mesh.weights.assign(vertices * 3, 0.0f);
+    mesh.bones.assign(vertices * 3, 0);
     // Extract keeps the vertices in the order the triangles first use them: walk the indices again to find each one's source
-    return store.WithBoth(instance.indexBuffer, instance.vertexBuffer, [&](const BufferCopy* indexCopy, const BufferCopy* vertexCopy) {
+    mesh.valid = store.WithBoth(instance.indexBuffer, instance.vertexBuffer, [&](const BufferCopy* indexCopy, const BufferCopy* vertexCopy) {
         if (!indexCopy || !vertexCopy) return false;
         const std::uint64_t first = std::uint64_t(instance.startIndex) * indexCopy->indexSize;
         const std::uint64_t count = std::uint64_t(instance.triangleCount) * 3;
         const std::size_t need = std::size_t(instance.stride);
-        std::vector<bool> done(positions.size() / 3, false);
+        const auto packed = instance.skin.packed;
+        const std::uint32_t weightCount = packed != SkinLayout::Packed::None ? 1u : std::min(instance.skin.weightCount, 3u); // SkinPoint uses x, y, z
+        if (instance.skin.weightOffset + weightCount * 4 > need || instance.skin.indexOffset + 4 > need) return false;
+        std::vector<bool> done(vertices, false);
         for (std::uint64_t i = 0; i < count; ++i) {
             std::uint32_t index = 0;
             if (indexCopy->indexSize == 2) {
@@ -303,17 +317,12 @@ inline bool ExtractSkinned(const Store& store, const Instance& instance, const f
             } else {
                 std::memcpy(&index, indexCopy->bytes.data() + first + i * 4, 4);
             }
-            const std::uint32_t local = indices[i];
+            const std::uint32_t local = mesh.indices[i];
             if (done[local]) continue;
             done[local] = true;
             const std::size_t vertex = std::size_t(instance.streamOffset) + std::size_t(std::int64_t(instance.baseVertex) + index) * instance.stride;
-            const auto packed = instance.skin.packed;
-            const std::uint32_t weightCount = packed != SkinLayout::Packed::None ? 1u : std::min(instance.skin.weightCount, 3u); // SkinPoint uses x, y, z
-            if (vertex + need > vertexCopy->bytes.size() || instance.skin.weightOffset + weightCount * 4 > need ||
-                instance.skin.indexOffset + 4 > need)
-                return false;
-            float weights[3]{};
-            std::uint8_t which[4];
+            if (vertex + need > vertexCopy->bytes.size()) return false;
+            float* weights = &mesh.weights[std::size_t(local) * 3];
             if (packed == SkinLayout::Packed::None) {
                 std::memcpy(weights, vertexCopy->bytes.data() + vertex + instance.skin.weightOffset, weightCount * 4);
             } else {
@@ -322,21 +331,40 @@ inline bool ExtractSkinned(const Store& store, const Instance& instance, const f
                 const bool color = packed == SkinLayout::Packed::Color;
                 for (unsigned b = 0; b < 3; ++b) weights[b] = bytes[color ? 2 - b : b] / 255.0f;
             }
-            std::memcpy(which, vertexCopy->bytes.data() + vertex + instance.skin.indexOffset, sizeof(which));
-            const float* p = &positions[local * 3];
-            const float point[4] = {p[0], p[1], p[2], 1.0f};
-            float result[3] = {0, 0, 0};
-            for (unsigned b = 0; b < 3; ++b) {
-                if (weights[b] == 0) continue; // an unused influence may name any bone
-                if (which[b] >= boneCount || !std::isfinite(weights[b])) return false;
-                const float (*bone)[4] = bones + which[b] * 3;
-                for (unsigned r = 0; r < 3; ++r)
-                    result[r] += weights[b] * (bone[r][0] * point[0] + bone[r][1] * point[1] + bone[r][2] * point[2] + bone[r][3]);
-            }
-            std::memcpy(&positions[local * 3], result, sizeof(result));
+            std::memcpy(&mesh.bones[std::size_t(local) * 3], vertexCopy->bytes.data() + vertex + instance.skin.indexOffset, 3);
+            for (unsigned b = 0; b < 3; ++b)
+                if (!std::isfinite(weights[b])) return false;
         }
         return true;
     });
+    return mesh.valid;
+}
+
+// The bones applied as Sikkmod's SkinPoint does: the weighted sum of three bones' 3x4 rows applied to each vertex, in
+// object space before mObjectToClip
+inline bool PoseSkinned(const SkinnedMesh& mesh, const float (*bones)[4], std::uint32_t boneRegisters, std::vector<float>& positions)
+{
+    if (!mesh.valid || !bones || boneRegisters < 3) return false;
+    const std::uint32_t boneCount = boneRegisters / 3;
+    const std::size_t vertices = mesh.bind.size() / 3;
+    positions.resize(mesh.bind.size());
+    for (std::size_t v = 0; v < vertices; ++v) {
+        const float* p = &mesh.bind[v * 3];
+        float result[3] = {0, 0, 0};
+        for (unsigned b = 0; b < 3; ++b) {
+            const float weight = mesh.weights[v * 3 + b];
+            if (weight == 0) continue; // an unused influence may name any bone
+            const std::uint8_t which = mesh.bones[v * 3 + b];
+            if (which >= boneCount) return false;
+            const float (*bone)[4] = bones + which * 3;
+            for (unsigned r = 0; r < 3; ++r)
+                result[r] += weight * (bone[r][0] * p[0] + bone[r][1] * p[1] + bone[r][2] * p[2] + bone[r][3]);
+        }
+        positions[v * 3] = result[0];
+        positions[v * 3 + 1] = result[1];
+        positions[v * 3 + 2] = result[2];
+    }
+    return true;
 }
 
 // The texture coordinates of an instance's triangles, three float2 a triangle in the order Extract gives its triangles
