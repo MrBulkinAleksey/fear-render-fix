@@ -91,6 +91,10 @@ inline std::atomic<int> rtBounceStatus = -1;
 inline std::atomic<int> rtReflectionsRequest = -1, rtReflectionsStatus = -1;
 inline std::atomic<int> rtLampShadowsRequest = -1, rtLampShadowsStatus = -1;
 inline std::atomic<int> rtLampLightRequest = -1, rtLampLightStatus = -1;
+// gbuffer-probe X Y [X Y ...]: the G-buffer (normal, albedo, specular with gloss) at up to eight render pixels, read
+// back at the next frame's end and logged as stage=gbuffer-probe lines; (x + 1) << 32 | (y + 1) a point, 0 none
+inline std::array<std::atomic<std::uint64_t>, 8> gbufferProbePoints{};
+inline std::atomic<bool> gbufferProbeRequest = false;
 // rt-characters on|off: characters and bodies in the traced scene (each pose skinned and rebuilt)
 inline std::atomic<int> rtCharactersRequest = -1, rtCharactersStatus = -1;
 // The level lamps the registry keeps (rt-lights in the log), and rt-light-scan's state (light_scan.hpp)
@@ -583,6 +587,29 @@ inline void Serve(SOCKET client)
         } else if (command == "rt-lamp-light on" || command == "rt-lamp-light off") {
             rtLampLightRequest.store(command.ends_with(" on"), std::memory_order_relaxed);
             SendStatus(client, true);
+        } else if (command.starts_with("gbuffer-probe ")) {
+            std::string_view rest = command.substr(sizeof("gbuffer-probe ") - 1);
+            std::array<unsigned, 16> values{};
+            std::size_t count = 0;
+            bool valid = true;
+            while (!rest.empty() && valid) {
+                const auto space = rest.find(' ');
+                const auto word = rest.substr(0, space);
+                if (!word.empty()) {
+                    valid = count < values.size() && ParseUnsigned(word, values[count]) && values[count] < 16384;
+                    ++count;
+                }
+                rest = space == std::string_view::npos ? std::string_view{} : rest.substr(space + 1);
+            }
+            if (!valid || count == 0 || count % 2) {
+                Error(client, "expected gbuffer-probe X Y [X Y ...], up to eight render pixels");
+            } else {
+                for (std::size_t i = 0; i < gbufferProbePoints.size(); ++i)
+                    gbufferProbePoints[i].store(2 * i + 1 < count ? (std::uint64_t(values[2 * i] + 1) << 32) | (values[2 * i + 1] + 1) : 0,
+                        std::memory_order_relaxed);
+                gbufferProbeRequest.store(true, std::memory_order_release);
+                SendStatus(client, true);
+            }
         } else if (command == "rt-characters on" || command == "rt-characters off") {
             rtCharactersRequest.store(command.ends_with(" on"), std::memory_order_relaxed);
             SendStatus(client, true);

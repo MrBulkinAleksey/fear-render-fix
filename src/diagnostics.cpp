@@ -4179,10 +4179,59 @@ void LiveBeforePresent(IDirect3DDevice9* device)
     if (live.sceneCopied && !live.evaluated && ScenePostProcessing()) LiveSceneEnd(device);
 }
 
+// gbuffer-probe: the G-buffer at the asked render pixels, read back once (a copy of each target, not for every frame)
+void ProbeGBuffer(IDirect3DDevice9* device)
+{
+    if (!live_server::gbufferProbeRequest.exchange(false, std::memory_order_acquire)) return;
+    auto& g = gbufferTargets;
+    if (g.device != device || !g.written) {
+        Log("status stage=gbuffer-probe result=no-gbuffer written=%d specular=%d", g.written, g.specularWritten);
+        return;
+    }
+    std::array<std::array<DWORD, 3>, 8> texels{};
+    std::array<bool, 3> read{};
+    for (unsigned target = 0; target < 3; ++target) {
+        if (!g.surfaces[target]) continue;
+        D3DSURFACE_DESC desc{};
+        IDirect3DSurface9* copy = nullptr;
+        if (FAILED(IDirect3DSurface9_GetDesc(g.surfaces[target], &desc)) ||
+            FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(device, desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &copy, nullptr)))
+            continue;
+        D3DLOCKED_RECT locked{};
+        if (SUCCEEDED(original.GetRenderTargetData(device, g.surfaces[target], copy)) &&
+            SUCCEEDED(IDirect3DSurface9_LockRect(copy, &locked, nullptr, D3DLOCK_READONLY))) {
+            for (unsigned i = 0; i < texels.size(); ++i) {
+                const auto point = live_server::gbufferProbePoints[i].load(std::memory_order_relaxed);
+                if (!point) continue;
+                const UINT x = std::min(UINT(point >> 32) - 1, desc.Width - 1), y = std::min(UINT(point & 0xffffffffu) - 1, desc.Height - 1);
+                texels[i][target] = reinterpret_cast<const DWORD*>(static_cast<const char*>(locked.pBits) + std::size_t(y) * locked.Pitch)[x];
+            }
+            IDirect3DSurface9_UnlockRect(copy);
+            read[target] = true;
+        }
+        IDirect3DSurface9_Release(copy);
+    }
+    for (unsigned i = 0; i < texels.size(); ++i) {
+        const auto point = live_server::gbufferProbePoints[i].load(std::memory_order_relaxed);
+        if (!point) continue;
+        const DWORD specular = texels[i][2];
+        const float gloss = float(specular >> 24) / 255.0f;
+        // scene_radiance.hlsli MaterialRoughness
+        const float roughness = 0.94f + (0.10f - 0.94f) * gloss;
+        Log("status stage=gbuffer-probe x=%u y=%u normal=%08lX albedo=%08lX specular=%08lX read=%d%d%d specular_srgb=%d gloss=%.3f "
+            "roughness=%.3f full_res=%d blur=%.2f", unsigned(point >> 32) - 1, unsigned(point & 0xffffffffu) - 1,
+            static_cast<unsigned long>(texels[i][0]), static_cast<unsigned long>(texels[i][1]), static_cast<unsigned long>(specular),
+            read[0], read[1], read[2], g.specularSrgb, gloss, roughness, roughness < screenReflectionFullRoughness, screenReflectionBlur);
+    }
+}
+
 void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* nativeColor,
     FrameDiffuse& diffuse, bool diffuseOnly)
 {
-    if (!diffuseOnly) live.evaluated = true;
+    if (!diffuseOnly) {
+        live.evaluated = true;
+        ProbeGBuffer(device);
+    }
     if (!live.packedDepth || !live.cameraSeen) {
         if (!diffuseOnly) ++(live.packedDepth ? live.noCamera : live.noDepth);
         live.reset = true;
