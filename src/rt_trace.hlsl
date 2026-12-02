@@ -312,7 +312,9 @@ float LightAt(float3 world, float3 eye, bool reflection, float spread, out float
     const float tolerance = reflection ? max(2, 0.01 * expected) : 0.03 * expected + 4;
     if (!valid || abs(length(seen - eye) - expected) > tolerance) return 0;
     light = SceneLight(at, reflection);
-    const float radius = min(10.0, spread * length(worldToClip[1].xyz) * renderSize.y / clip.w);
+    // A reflection's hit at least a pixel either way: one trace texel covers two
+    const float radius = reflection ? clamp(spread * length(worldToClip[1].xyz) * renderSize.y / clip.w, 1.0, 10.0) :
+        min(10.0, spread * length(worldToClip[1].xyz) * renderSize.y / clip.w);
     [branch] if (radius >= 0.75) {
         float3 sum = light * 2;
         float weight = 2;
@@ -953,9 +955,10 @@ void Trace(uint3 id : SV_DispatchThreadID)
             const float cosine = dot(ray.Direction, shading);
             // No masking term: the composite's Fresnel and roughness fade already stand for it, as they do for SSR
             // The hit's light is averaged over the full lobe's width there, as SSR averages its hit
-            // The hit's light at the hit, not averaged over the lobe: the screen reflection no longer blurs by roughness
-            // ([Lighting] ScreenReflectionsBlur 0, as Sikkmod's), and next to it the floor filled in by DXR was a smear
-            if (cosine > 0 && dot(ray.Direction, normal) > 0) reflection = HitRadiance(ray, eye, true, 0, hit);
+            // The hit's light over a third of the lobe's width (LightAt keeps at least a pixel either way): the full width
+            // smeared the floor next to the sharp screen reflection, none left each half-size texel's hit snapping between
+            // screen pixels with FSR's shift, a noise the history took long to settle
+            if (cosine > 0 && dot(ray.Direction, normal) > 0) reflection = HitRadiance(ray, eye, true, rough * rough * 0.07 * 0.3, hit);
             reflectionRaw[id.xy] = float4(reflection, viewDepth);
             reflectionGuide[id.xy] = float4(PackNormal(shading), hit, rough);
         }
@@ -1224,7 +1227,8 @@ void ResolveReflection(uint2 coord, float3 position)
                     }
                 }
                 if (total > 0.2) {
-                    blend = lerp(0.3, 0.1, saturate(guide.w * 2));
+                    // Half to a quarter of this frame: at 0.3 to 0.1 a rough surface's noise took ten frames to settle
+                    blend = lerp(0.5, 0.25, saturate(guide.w * 2));
                     history /= total;
                     previousColor = history.rgb;
                     color.a = lerp(history.a, color.a, blend);
