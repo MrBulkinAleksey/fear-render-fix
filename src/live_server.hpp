@@ -63,6 +63,7 @@ inline std::array<float, 4> detailGloss{};
 inline std::atomic<bool> detailGlossReady = false;
 // Strengths in thousandths, -1 for no request
 inline std::atomic<int> indirectStrengthRequest = -1;
+inline std::atomic<int> rtBounceStrengthRequest = -1; // rt-bounce-strength 0-16, in thousandths
 inline std::atomic<int> occlusionStrengthRequest = -1;
 inline std::atomic<int> occlusionRadiusRequest = -1;
 inline std::atomic<int> occlusionThinRequest = -1;
@@ -601,6 +602,17 @@ inline void Serve(SOCKET client)
                 SendStatus(client, true);
             } else {
                 Error(client, "a ray setting is still waiting for the next frame");
+            }
+        } else if (command.starts_with("rt-bounce-strength ")) {
+            // The DXR bounce's own strength, 0 to 16 ([RayTracing] BounceStrength)
+            const auto text = std::string(command.substr(19));
+            char* end = nullptr;
+            const double value = std::strtod(text.c_str(), &end);
+            if (text.empty() || *end || !(value >= 0) || value > 16.0) {
+                Error(client, "expected a strength from 0 to 16");
+            } else {
+                rtBounceStrengthRequest.store(int(value * 1000 + 0.5), std::memory_order_relaxed);
+                SendStatus(client, true);
             }
         } else if (command.starts_with("indirect-strength ") || command.starts_with("occlusion-strength ")) {
             // A strength from 0 to 16 for the indirect light, 0 to 1 for the occlusion

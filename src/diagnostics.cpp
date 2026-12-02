@@ -326,6 +326,9 @@ float skinScatterStrength = 1.0f; // skin_scatter.hlsl: 0 off, 1 the full scatte
 float skinScatterWidth = 1.5f;    // how far red light travels under skin, in game units (100 = 1 m)
 bool skinScatterMask = false;     // debug view: skin in red, the rest dimmed
 float indirectLightStrength = 8.0f;
+// [RayTracing] BounceStrength: the DXR bounce's in the composite. It is HDR light matched to the screen's brightness,
+// so near 1 is the physical amount; [Lighting] IndirectLight stays for the much dimmer screen-space bounce
+float rtBounceStrength = 2.0f;
 // The indirect light's trace: rays marched through the depth (IndirectRayTrace) or taps around the pixel (IndirectTrace)
 bool indirectRays = true;
 float indirectRayLength = 300.0f;    // game units (100 = 1 m)
@@ -1088,6 +1091,10 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         gbufferFlag[2] = tracedBounce ? 1.0f : 0.0f;
         gbufferFlag[3] = traced ? 1.0f : 0.0f;
         IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbufferFlag, 1);
+        if (tracedBounce) {
+            const float settings[4] = {constants[2][0], indirectLightStrength > 0 ? rtBounceStrength : 0.0f, constants[2][2], constants[2][3]};
+            IDirect3DDevice9_SetPixelShaderConstantF(device, 2, settings, 1);
+        }
         original.SetTexture(device, 3, tracedBounce ? reinterpret_cast<IDirect3DBaseTexture9*>(tracedBounce) :
             bounce ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[written]) : nullptr);
         original.SetTexture(device, 5, traced ? reinterpret_cast<IDirect3DBaseTexture9*>(traced) :
@@ -4438,6 +4445,10 @@ void EndLightingFrame()
         Log("status stage=detail-textures tune colour=%.4f-%.4f bumps=%.4f-%.4f on_detailed=%.2f albedo=%.2f grain_bumps=%.2f tiling=%.1f",
             t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
     }
+    if (const int milli = live_server::rtBounceStrengthRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
+        rtBounceStrength = milli / 1000.0f;
+        Log("status stage=rt-bounce strength=%.3f", rtBounceStrength);
+    }
     if (const int milli = live_server::indirectStrengthRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
         indirectLightStrength = milli / 1000.0f;
         Log("status stage=indirect-light strength=%.3f", indirectLightStrength);
@@ -6320,6 +6331,10 @@ DWORD WINAPI Initialize(void* self)
             const float value = std::wcstof(radius, nullptr);
             if (std::isfinite(value)) rtLightRadius = std::clamp(value, 0.0f, 100000.0f);
             light_scan::autoScan = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LightScan", 0, path) != 0;
+            GetPrivateProfileStringW(L"RayTracing", L"BounceStrength", L"2", radius, 32, path);
+            const float strength = std::wcstof(radius, nullptr);
+            if (std::isfinite(strength)) rtBounceStrength = std::clamp(strength, 0.0f, 16.0f);
+            Log("status stage=rt-bounce strength=%.3f", rtBounceStrength);
             Log("status stage=rt-light-settings radius=%.0f light_scan=%d", rtLightRadius, light_scan::autoScan ? 1 : 0);
         }
         Log("status stage=rt-settings enabled=%d ambient_occlusion=%d bounce=%d reflections=%d lamp_shadows=%d lamp_light=%d "
