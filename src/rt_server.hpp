@@ -267,24 +267,46 @@ public:
             }
             reflectionRadianceValid_ = true;
         }
+        // GPU time of each pass (TimingMarks around them), read back TimingRing calls later and logged every 600
+        const unsigned timingCall = timingCall_++ % TimingRing;
+        ReadTiming(timingCall);
+        unsigned reached = 0;
+        const auto mark = [&] {
+            if (timing_) list->EndQuery(timing_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, timingCall * TimingMarks + reached);
+            ++reached;
+        };
+        const auto finishTiming = [&] {
+            if (!timing_) return;
+            while (reached < TimingMarks) mark();
+            list->ResolveQueryData(timing_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, timingCall * TimingMarks, TimingMarks,
+                timingReadback_.Get(), UINT64(timingCall) * TimingMarks * 8);
+            timingIssued_[timingCall] = true;
+            timingMain_[timingCall] = settings.reflection != 0;
+        };
+        mark();
         if (gameShadows) {
             list->SetPipelineState(shadowMaps_.Get());
             list->Dispatch((rt_link::ShadowWidth + 7) / 8, (rt_link::ShadowHeight + 7) / 8, 1);
         }
+        mark();
         const UINT groupsX = (traceWidth + 7) / 8, groupsY = (traceHeight + 7) / 8;
         if (!settings.view && !settings.occlusion && !settings.bounce && !settings.reflection) {
+            finishTiming();
             return true;
         }
         list->SetPipelineState(trace_.Get());
         list->Dispatch(groupsX, groupsY, 1);
         if (settings.view == 3) {
+            finishTiming();
             return true;
         }
         Barrier(list);
+        mark();
         list->SetPipelineState(temporal_.Get());
         list->Dispatch(groupsX, groupsY, 1);
         Barrier(list);
         if (settings.lampLight) ReportWorldLight(list);
+        mark();
         if (settings.bounce) {
             // The bounce's a-trous passes (rt_trace.hlsl Atrous), each with its own constants; Spatial runs with the
             // last pass's, whose non-zero step tells it the bounce is filtered
@@ -299,11 +321,13 @@ public:
             }
         }
         // Spatial also filters the reflection into the game's copy
+        mark();
         if (settings.occlusion || settings.bounce || (settings.reflection && (constants.writeGame & 4))) {
             list->SetPipelineState(spatial_.Get());
             list->Dispatch(groupsX, groupsY, 1);
             Barrier(list);
         }
+        finishTiming();
         if (settings.occlusion || settings.bounce) lastDiffuseFrame_ = settings.frame;
         if (settings.reflection) lastReflectionFrame_ = settings.frame;
         parity_ = constants.parity ^ 1;
@@ -312,6 +336,47 @@ public:
 
     // The world light match (rt_trace.hlsl UpdateGains) of a frame or two before, read back while the GPU copies the
     // newest, logged every 300 traced frames
+    // A call's pass times once its timestamps are surely back (TimingRing calls later), summed by whether the call
+    // traced reflections (the frame's main call) or only the diffuse light
+    void ReadTiming(unsigned call)
+    {
+        const bool mainCall = timingMain_[call];
+        if (!timing_ && !timingTried_) {
+            timingTried_ = true;
+            D3D12_QUERY_HEAP_DESC queries{};
+            queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+            queries.Count = TimingRing * TimingMarks;
+            if (SUCCEEDED(queue_->GetTimestampFrequency(&timingFrequency_)) && timingFrequency_ &&
+                SUCCEEDED(device_->CreateQueryHeap(&queries, IID_PPV_ARGS(timing_.GetAddressOf()))))
+                timingReadback_ = Buffer(D3D12_HEAP_TYPE_READBACK, UINT64(TimingRing) * TimingMarks * 8, D3D12_RESOURCE_STATE_COPY_DEST, false);
+            if (!timingReadback_) timing_.Reset();
+        }
+        if (!timing_ || !timingIssued_[call]) return;
+        timingIssued_[call] = false;
+        const D3D12_RANGE range{SIZE_T(call) * TimingMarks * 8, SIZE_T(call + 1) * TimingMarks * 8};
+        void* mapped = nullptr;
+        if (FAILED(timingReadback_->Map(0, &range, &mapped)) || !mapped) return;
+        std::uint64_t ticks[TimingMarks];
+        std::memcpy(ticks, static_cast<const std::uint8_t*>(mapped) + range.Begin, sizeof(ticks));
+        const D3D12_RANGE none{0, 0};
+        timingReadback_->Unmap(0, &none);
+        auto& sums = timingSums_[mainCall ? 0 : 1];
+        for (unsigned i = 0; i + 1 < TimingMarks; ++i)
+            if (ticks[i + 1] >= ticks[i]) sums[i] += double(ticks[i + 1] - ticks[i]) * 1000.0 / double(timingFrequency_);
+        ++timingCalls_[mainCall ? 0 : 1];
+        if (timingCalls_[0] + timingCalls_[1] < 600) return;
+        for (unsigned kind = 0; kind < 2; ++kind) {
+            if (!timingCalls_[kind]) continue;
+            const double n = timingCalls_[kind];
+            const auto& sum = timingSums_[kind];
+            log_("Ray tracing GPU by pass over %u %s calls: lamp shadow maps %.3f ms, trace %.3f, temporal %.3f, a-trous %.3f, "
+                "spatial %.3f", timingCalls_[kind], kind == 0 ? "main" : "diffuse-only", sum[0] / n, sum[1] / n, sum[2] / n,
+                sum[3] / n, sum[4] / n);
+        }
+        timingCalls_ = {};
+        timingSums_ = {};
+    }
+
     void ReportWorldLight(ID3D12GraphicsCommandList* list)
     {
         if (gainReport_ && ++gainFrames_ % 300 == 0) {
@@ -863,6 +928,17 @@ private:
     ID3D12Resource* reflectionSourceView_ = nullptr;
 
     std::uint64_t payloadSerial_ = 0;
+    // Pass timing: marks before the lamp shadow maps, the trace, the temporal pass, the a-trous passes, the spatial
+    // pass and after it
+    static constexpr unsigned TimingMarks = 6, TimingRing = 8;
+    ComPtr<ID3D12QueryHeap> timing_;
+    ComPtr<ID3D12Resource> timingReadback_;
+    UINT64 timingFrequency_ = 0;
+    bool timingTried_ = false;
+    unsigned timingCall_ = 0;
+    std::array<bool, TimingRing> timingIssued_{}, timingMain_{};
+    std::array<std::array<double, TimingMarks - 1>, 2> timingSums_{};
+    std::array<unsigned, 2> timingCalls_{};
     // A character pose's surface (texture and coordinates, which do not change with the pose), kept across its rebuilds
     // Its buffers too: the bottom level is built once and then updated in place (a refit) while the vertex and triangle
     // counts stay, from an upload buffer per payload slot. Creating the upload, result and scratch buffers for every
