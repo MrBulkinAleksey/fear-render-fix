@@ -3,6 +3,15 @@ set -eu
 cd "$(dirname "$0")"
 mkdir -p build dist
 
+# The Windows SDK job supplies this ps_3_0 binary to the cross-build. With fxc on PATH it can be produced directly.
+if [ -n "${FEAR_INDIRECT_PSO:-}" ]; then
+    indirect_pso=$FEAR_INDIRECT_PSO
+else
+    indirect_pso=build/IndirectLight.pso
+    fxc /nologo /T ps_3_0 /E IndirectLight /O3 /Fo "$indirect_pso" src/indirect_light.hlsl
+fi
+python3 tools/embed_pixel_shader.py "$indirect_pso" build/indirect_composite_bytecode.hpp IndirectLightPixelShader
+
 # Vulkan headers for the DXVK bridge, pinned to the Vulkan-Headers v1.4.357 release archive
 python3 - <<'PY'
 import hashlib
@@ -61,7 +70,7 @@ echo "$stamp" > build/external/.stamp
 
 uv run --with ziglang==0.17.1 python -m ziglang c++ \
     -target x86-windows-gnu -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Wno-unused-command-line-argument -Ibuild/include $EXTERNAL_INCLUDES -shared src/diagnostics.cpp $objects \
+    -Wno-unused-command-line-argument -Ibuild -Ibuild/include $EXTERNAL_INCLUDES -shared src/diagnostics.cpp $objects \
     -luser32 -lws2_32 -o build/FEAR.RenderDiagnostics.asi
 
 python3 - <<'PY'

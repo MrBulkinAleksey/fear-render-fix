@@ -351,7 +351,8 @@ inline Patched Link(std::span<const DWORD> source, int diffuse, int normal, int 
     const std::size_t literalCount = std::size(material_snippets::BicubicLiterals) + std::size(material_snippets::SpecularAntialiasLiterals);
     if (freeConstants.size() < 4 + literalCount) return {};
     const DWORD tiles = freeConstants[0], bumps = freeConstants[1], size = freeConstants[2], antialias = freeConstants[3];
-    DWORD sampler = 14;
+    // s14 and s15 are bound by the lamp visibility pass that follows this material patch.
+    DWORD sampler = 13;
     while (sampler > 0 && samplers[sampler]) --sampler;
     if (samplers[sampler]) return {};
 

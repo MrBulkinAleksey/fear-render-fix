@@ -246,7 +246,7 @@ public:
             constexpr UINT rows = (RadianceSide + RadianceSweepFrames - 1) / RadianceSweepFrames;
             const LONG top = LONG((radianceSweep_++ % RadianceSweepFrames) * rows);
             const LONG bottom = std::min(top + LONG(rows), LONG(RadianceSide));
-            // The same band of both tables (the game's own colour for the bounce, the lit scene for reflections)
+            // The same band of both tables (diffuse observations and filtered reflection hits)
             const D3D12_RECT bands[2] = {{0, top, LONG(RadianceSide), bottom},
                 {0, top + LONG(RadianceSide), LONG(RadianceSide), bottom + LONG(RadianceSide)}};
             if (clearRadiance || top < bottom) {

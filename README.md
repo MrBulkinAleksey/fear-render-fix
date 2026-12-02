@@ -20,7 +20,7 @@ Each BMP is top-down and stores unmodified BGRA bytes. Shader variants can omit 
 
 ## Build and package
 
-The **Build Windows package** GitHub Actions workflow runs `sh build.sh` on branch pushes, pull requests and manual runs. Download `FEAR.RenderDiagnostics.zip` from the run's **Artifacts** section.
+The **Build Windows package** GitHub Actions workflow runs `sh build.sh` on branch pushes, pull requests and manual runs. The Windows SDK runner compiles the DX9 lighting composite with fxc and passes its bytecode to the ASI build. For a cross-build, set `FEAR_INDIRECT_PSO` to that compiled `IndirectLight` ps_3_0 binary, or supply `fxc` on PATH. Download `FEAR.RenderDiagnostics.zip` from the run's **Artifacts** section.
 
 ## MCP tools
 

@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   build:
+    needs: fsr-replay
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -41,8 +42,11 @@ jobs:
           restore-keys: build-${{ runner.os }}-zig-0.17.1-
 
       - name: Build and check the package
+        env:
+          INDIRECT_PSO_BASE64: ${{ needs.fsr-replay.outputs.indirect-pso }}
         run: |
-          sh build.sh
+          echo "$INDIRECT_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/IndirectLight.pso"
+          FEAR_INDIRECT_PSO="$RUNNER_TEMP/IndirectLight.pso" sh build.sh
           python3 -m zipfile -t dist/FEAR.RenderDiagnostics.zip
 
       - name: Upload the Windows package
@@ -53,6 +57,8 @@ jobs:
           if-no-files-found: error
 
   fsr-replay:
+    outputs:
+      indirect-pso: ${{ steps.compile.outputs.indirect-pso }}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -61,13 +67,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build the 64-bit FSR replay
+      - name: Compile the DX9 lighting composite and build the 64-bit FSR replay
+        id: compile
         shell: pwsh
         run: |
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$vs) { throw 'MSVC toolchain unavailable' }
           & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          fxc /nologo /T ps_3_0 /E IndirectLight /O3 /Fo "$env:RUNNER_TEMP/IndirectLight.pso" src/indirect_light.hlsl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $shader = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:RUNNER_TEMP/IndirectLight.pso"))
+          "indirect-pso=$shader" >> $env:GITHUB_OUTPUT
           python build_fsr_replay.py
 
       - name: Upload the FSR replay

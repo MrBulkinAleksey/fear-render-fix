@@ -15,11 +15,11 @@
 // history whose distance from the last eye disagrees (newly seen places, moving things) is dropped.
 // Spatial: a 5x5 blur of the histories that keeps to surfaces of about the same distance; also into the game's copies
 // with the view depth (.a, 0 where there is no surface), which the game's indirect light upsamples.
-// Reflections (wantReflection): one ray a texel over half the material's GGX lobe (bounded VNDF, R2 sequence), the
-// hit's light read from the lit scene as SSR reads it and averaged over the full lobe's width there; Temporal resolves
+// Reflections (wantReflection): one mirror ray per texel with a roughness-dependent hit footprint, the
+// hit's light read from the same native scene copy as SSR and averaged over the full lobe's width there; Temporal resolves
 // them into their own history (near-mirrors followed by their mirror image, the history clamped to this frame's
 // spread, lone bright samples cut, misses only lowering the coverage), Spatial blurs them a little by roughness into
-// the game's copy. The radiance cache keeps two tables: the game's own colour for the bounce, the lit scene for these.
+// the game's copy. The cache keeps filtered reflection hits separate from diffuse observations.
 // ShadowMaps: radial depth of up to four lamps into a 3x2 cube atlas, a lamp a channel, for the lamps' own shaders.
 // Show: the occlusion (views 1, 2), the bounce (view 4) or the reflections (view 5) over the left half (or all) of
 // FSR's output.
@@ -267,13 +267,11 @@ float TraceAny(RayDesc ray)
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : -1;
 }
 
-// The light the game shows at a pixel. Reflections read the lit scene, the image SSR reads, so the two agree where
-// they meet; the bounce reads the game's own colour before our lighting, which would otherwise feed back into itself.
-float3 SceneLight(int2 at, bool reflection)
+// SSR traces the native color copy when a DXR reflection is available. Use the same input here so
+// neither pre-HUD effects nor the previous reflection can feed back through a bright reflected hit.
+float3 SceneLight(int2 at)
 {
-    float3 color;
-    [branch] if (useNativeColor && !reflection) color = nativeColor[at].bgr;
-    else color = sceneColor[at].rgb;
+    const float3 color = useNativeColor ? nativeColor[at].bgr : sceneColor[at].rgb;
     return color * color;
 }
 
@@ -295,7 +293,7 @@ float LightAt(float3 world, float3 eye, bool reflection, float spread, out float
     const float expected = length(world - eye);
     const float tolerance = reflection ? max(2, 0.01 * expected) : 0.03 * expected + 4;
     if (!valid || abs(length(seen - eye) - expected) > tolerance) return 0;
-    light = SceneLight(at, reflection);
+    light = SceneLight(at);
     const float radius = reflection ? min(10.0, spread * length(worldToClip[1].xyz) * renderSize.y / clip.w) : 0;
     [branch] if (radius >= 0.75) {
         float3 sum = light * 2;
@@ -307,7 +305,7 @@ float LightAt(float3 world, float3 eye, bool reflection, float spread, out float
             bool tapValid;
             const float3 tapSeen = WorldAt(tap, tapValid);
             const float w = tapValid ? saturate(1 - abs(length(tapSeen - eye) - expected) / max(4, 0.015 * expected)) : 0;
-            sum += SceneLight(tap, true) * w;
+            sum += SceneLight(tap) * w;
             weight += w;
         }
         light = sum / weight;
@@ -324,7 +322,7 @@ uint RadianceKey(int3 cell, HitSurface surface)
         Hash(surface.slot * 65537u + surface.primitive + (surface.frontFace ? 0x9e3779b9u : 0u)));
 }
 
-// Two tables one above the other: 0 the game's own colour (the bounce), 1 the lit scene (reflections)
+// Reflection hits may store a roughness-filtered observation. Keep those out of the diffuse cache.
 uint2 RadianceTexel(uint key, uint table)
 {
     return uint2(key & 1023u, ((key >> 10) & 1023u) + table * 1024u);
@@ -614,30 +612,7 @@ float3 ReflectionNormal(int2 pixel, float3 geometric)
     return dot(shading, geometric) > 0.15 ? shading : geometric;
 }
 
-// Sample the visible GGX normals over a spherical cap (Dupuy and Benyoub 2023), the cap bounded so that no sample
-// leaves below the surface's horizon where it could not reflect anything (Eto and Tokuyoshi 2023)
-float3 GlossyDirection(float3 forward, float3 normal, float alpha, float2 samplePoint)
-{
-    const float3 seed = abs(normal.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
-    const float3 tangent = normalize(cross(seed, normal));
-    const float3 bitangent = cross(normal, tangent);
-    const float3 view = -float3(dot(forward, tangent), dot(forward, bitangent), dot(forward, normal));
-    const float3 viewStd = normalize(float3(view.xy * alpha, view.z));
-    const float phi = 6.2831853 * samplePoint.x;
-    const float a = saturate(alpha);
-    const float s = 1 + length(view.xy);
-    const float a2 = a * a, s2 = s * s;
-    const float k = (1 - a2) * s2 / (s2 + a2 * view.z * view.z);
-    const float b = view.z > 0 ? k * viewStd.z : viewStd.z;
-    const float z = (1 - samplePoint.y) * (1 + b) - b;
-    const float sinTheta = sqrt(saturate(1 - z * z));
-    const float3 halfStd = viewStd + float3(sinTheta * cos(phi), sinTheta * sin(phi), z);
-    const float3 local = normalize(float3(halfStd.xy * alpha, max(1e-6, halfStd.z)));
-    return reflect(forward, local.x * tangent + local.y * bitangent + local.z * normal);
-}
-
-// A low-discrepancy point (Roberts' R2 sequence), rotated per texel so that neighbours differ: successive frames cover
-// the square evenly instead of clumping as independent random points do
+// R2 sequence with a per-texel rotation.
 float2 Sequence(uint index, float2 rotation)
 {
     return frac(rotation + float(index & 0xffffu) * float2(0.7548776662, 0.5698402910));
@@ -731,8 +706,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 surface = onScene ? eye + forward * hit : position;
     if (observeRadiance && primary.level && abs(hit - distance) <= max(2, 0.01 * distance)) {
         const uint key = RadianceKey(int3(round(surface / 6)), primary);
-        StoreRadiance(key, SceneLight(pixel, false), 0);
-        StoreRadiance(key, SceneLight(pixel, true), 1);
+        StoreRadiance(key, SceneLight(pixel), 0);
+        StoreRadiance(key, SceneLight(pixel), 1);
     }
 
     const float3 tangentSeed = abs(normal.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
@@ -753,15 +728,10 @@ void Trace(uint3 id : SV_DispatchThreadID)
         reflectionGuide[id.xy] = 0;
         if (reflective) {
             const float rough = reflectionNormalMode ? MaterialRoughness(spec.a) : 0;
-            // The lobe is sampled at half the material's roughness: one ray a texel over the full lobe of FEAR's mostly
-            // rough materials scattered every frame (glitter that never settled) and averaged reflections away; the
-            // spatial pass widens the result by the full roughness instead.
-            const float alpha = 0.25 * rough * rough;
-            uint reflectedState = Hash(state ^ 0x6ab3f923u);
-            const float2 rotation = float2(Random(reflectedState), Random(reflectedState));
+            // Match the SSR ray at the seam. Roughness changes the hit footprint and receiver filter.
             RayDesc ray;
             ray.Origin = origin;
-            ray.Direction = rough > 0 ? GlossyDirection(forward, shading, alpha, Sequence(frame, rotation)) : reflect(forward, shading);
+            ray.Direction = reflect(forward, shading);
             ray.TMin = 2;
             ray.TMax = 1200;
             float hit = -1;
@@ -1002,7 +972,7 @@ void ResolveReflection(uint2 coord, float3 position)
 }
 
 // The resolved reflection into the game's copy, blurred within the same receiver (depth, normal, roughness) the wider
-// the rougher, since the rays were traced over half the lobe; .a the receiver's view depth, 0 where there is none.
+// the rougher; .a the receiver's view depth, 0 where there is none.
 void FilterReflection(uint2 coord)
 {
     const float4 centre = parity == 0 ? reflectionHistoryB[coord] : reflectionHistoryA[coord];
@@ -1099,7 +1069,9 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         const bool fresh = bounceBlend >= 1;
         const Neighbourhood around = GatherNeighbourhood(id.xy, bounce.a, false, 0, bounce.rgb, fresh);
         const float historyLimit = max(around.limit * 2, RadiancePeak(around.mean + 4 * around.sigma));
-        blendedBounce = lerp(LimitRadiance(previousBounce, historyLimit), LimitRadiance(bounce.rgb, around.limit), bounceBlend);
+        const float3 limitedBounce = LimitRadiance(bounce.rgb, around.limit);
+        const float3 estimate = fresh && around.count >= 3 ? LimitRadiance(around.mean, around.limit) : limitedBounce;
+        blendedBounce = lerp(LimitRadiance(previousBounce, historyLimit), estimate, bounceBlend);
     }
     const float4 bounceResult = float4(blendedBounce, 0);
     if (parity == 0) {

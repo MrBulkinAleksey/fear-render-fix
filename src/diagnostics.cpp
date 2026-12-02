@@ -27,6 +27,7 @@
 #include "fsr_live_input.hpp"
 #include "fsr_live_launch.hpp"
 #include "indirect_light_bytecode.hpp"
+#include "indirect_composite_bytecode.hpp"
 #include "material_filtering.hpp"
 #include "object_motion.hpp"
 #include "reflection_filter.hpp"
@@ -173,8 +174,8 @@ bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
 std::vector<rt_link::Light> rtFrameLights;
 std::array<rt_link::Light, rt_link::ShadowLights> rtShadowLights{};
 unsigned rtShadowLightCount = 0;
-fsr_live::Matrix rtReflectionPreviousCamera{};
-std::array<float, 2> rtReflectionPreviousJitter{};
+fsr_live::Matrix rtLightingPreviousCamera{};
+std::array<float, 2> rtLightingPreviousJitter{};
 IDirect3DTexture9* RtOcclusionForFrame(IDirect3DDevice9* device);
 IDirect3DTexture9* RtBounceForFrame(IDirect3DDevice9* device);
 IDirect3DTexture9* RtReflectionForFrame(IDirect3DDevice9* device);
@@ -997,7 +998,8 @@ bool PrepareIndirect(IDirect3DDevice9* device, UINT width, UINT height)
 
 // Trace and accumulate at half resolution, then add the bounce to the scene, which stays bound with its depth buffer
 void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* depth,
-    const float (&constants)[14][4], IDirect3DTexture9* objectMotion, bool bounce, bool occlusion)
+    const float (&constants)[14][4], IDirect3DTexture9* objectMotion, bool bounce, bool occlusion,
+    const fsr_live::Matrix& clipToWorld, const float (&currentJitter)[2])
 {
     IDirect3DSurface9* target = nullptr;
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
@@ -1078,8 +1080,16 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     if (SUCCEEDED(result) && occlusion && !traced) result = effect(3, 3);
     if (SUCCEEDED(result)) {
         // An effect that is off reads nothing: its strength is 0 in the constants
-        if (tracedBounce) {
-            gbufferFlag[2] = 1;
+        if (tracedBounce || traced) {
+            const auto previous = fsr_live::Multiply(rtLightingPreviousCamera, clipToWorld);
+            float rows[4][4];
+            for (unsigned i = 0; i < 4; ++i)
+                for (unsigned j = 0; j < 4; ++j) rows[i][j] = static_cast<float>(previous[i][j]);
+            const float jitter[4] = {rtLightingPreviousJitter[0], rtLightingPreviousJitter[1], currentJitter[0], currentJitter[1]};
+            IDirect3DDevice9_SetPixelShaderConstantF(device, 16, rows[0], 4);
+            IDirect3DDevice9_SetPixelShaderConstantF(device, 20, jitter, 1);
+            gbufferFlag[2] = tracedBounce ? 1.0f : 0.0f;
+            gbufferFlag[3] = traced ? 1.0f : 0.0f;
             IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbufferFlag, 1);
         }
         original.SetTexture(device, 3, tracedBounce ? reinterpret_cast<IDirect3DBaseTexture9*>(tracedBounce) :
@@ -3080,8 +3090,9 @@ void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source, IDi
         }
         for (unsigned j = 0; j < 3; ++j) viewAxes[2][j] = static_cast<float>(w[j] / std::sqrt(forwardSquared));
         const bool historyValid = indirectLighting && indirect.historyValid && indirectPreviousValid;
+        const auto clipToWorld = fsr_live::Inverse(camera.viewProjection);
         const auto reproject = historyValid ?
-            fsr_live::Multiply(indirectPreviousViewProjection, fsr_live::Inverse(camera.viewProjection)) : fsr_live::Matrix{};
+            fsr_live::Multiply(indirectPreviousViewProjection, clipToWorld) : fsr_live::Matrix{};
         const UINT halfWidth = (live.width + 1) / 2, halfHeight = (live.height + 1) / 2;
         // Moving objects reproject by their own motion where the depth pass wrote it this frame
         IDirect3DTexture9* objectMotion = motion.written && motion.texture && motion.width == live.width &&
@@ -3100,7 +3111,7 @@ void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source, IDi
         for (unsigned row = 0; row < 4; ++row)
             for (unsigned col = 0; col < 4; ++col) constants[4 + row][col] = static_cast<float>(reproject[row][col]);
         if (indirectLighting) {
-            ApplyIndirectPasses(device, source, depth, constants, objectMotion, indirectLightEnabled, occlusionEnabled);
+            ApplyIndirectPasses(device, source, depth, constants, objectMotion, indirectLightEnabled, occlusionEnabled, clipToWorld, live.jitterPixels);
             indirectPreviousViewProjection = camera.viewProjection;
             indirectPreviousValid = true;
             indirectAppliedThisFrame = true;
@@ -3108,12 +3119,12 @@ void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source, IDi
         if (reflections && !(indirectLighting && skinScatterMask && gbufferTargets.skinnedDraws)) {
             if (RtReflectionToApply(halfWidth, halfHeight)) {
                 // Reproject the current receiver into the frame that produced the DXR texture.
-                const auto previous = fsr_live::Multiply(rtReflectionPreviousCamera, fsr_live::Inverse(camera.viewProjection));
+                const auto previous = fsr_live::Multiply(rtLightingPreviousCamera, clipToWorld);
                 for (unsigned row = 0; row < 4; ++row)
                     for (unsigned col = 0; col < 4; ++col)
                         constants[4 + row][col] = static_cast<float>(previous[row][col]);
-                constants[8][0] = rtReflectionPreviousJitter[0];
-                constants[8][1] = rtReflectionPreviousJitter[1];
+                constants[8][0] = rtLightingPreviousJitter[0];
+                constants[8][1] = rtLightingPreviousJitter[1];
                 constants[8][2] = live.jitterPixels[0];
                 constants[8][3] = live.jitterPixels[1];
             }
@@ -3660,7 +3671,12 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
 
     HRESULT result = S_OK;
     if (atlas) {
-        if (auto* patched = lampShadowShaders.Get(device, pixel, metadata.hash, result)) {
+        auto* patched = lampShadowShaders.Get(device, pixel, metadata.hash, result);
+        if (captureBackBuffer)
+            Log("lamp-shadow-material shader=0x%016llX channel=%u linked=%d world=%.1f,%.1f,%.1f",
+                static_cast<unsigned long long>(metadata.hash), channel, patched != nullptr,
+                light.world[0], light.world[1], light.world[2]);
+        if (patched) {
             auto constants = contactConstants;
             constants[0][2] *= 255.0f / 256.0f;
             constants[5] = {inverseRadius[0], float(channel), float(rt_link::ShadowFaceSize), 1.0f};
@@ -5568,12 +5584,12 @@ void RtCopied(bool occlusion, bool bounce, bool reflection, bool shadows)
     rtOcclusion.copies = occlusion ? rtOcclusion.copies + 1 : 0;
     rtBounceCopy.copies = bounce ? rtBounceCopy.copies + 1 : 0;
     rtReflectionCopy.copies = reflection ? rtReflectionCopy.copies + 1 : 0;
-    if (reflection) {
+    if (reflection || occlusion || bounce) {
         try {
-            rtReflectionPreviousCamera = fsr_live::RecoverCamera(live.camera).viewProjection;
-            rtReflectionPreviousJitter = {live.jitterPixels[0], live.jitterPixels[1]};
+            rtLightingPreviousCamera = fsr_live::RecoverCamera(live.camera).viewProjection;
+            rtLightingPreviousJitter = {live.jitterPixels[0], live.jitterPixels[1]};
         } catch (const std::runtime_error&) {
-            rtReflectionCopy.copies = 0;
+            rtReflectionCopy.copies = rtOcclusion.copies = rtBounceCopy.copies = 0;
         }
     }
     rtShadowCopy.copies = shadows ? rtShadowCopy.copies + 1 : 0;
