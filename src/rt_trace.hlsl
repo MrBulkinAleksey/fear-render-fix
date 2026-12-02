@@ -1258,11 +1258,13 @@ void FilterReflection(uint2 coord)
     }
     const float4 guide = reflectionGuide[coord];
     const float3 normal = UnpackNormal(guide.xy);
-    const float spread = 0.5 + 1.5 * guide.w; // texels; the hits themselves are already averaged over the lobe
+    // texels; the hits themselves are already averaged over the lobe, as SSR's are. Wider and from roughness 0.1 it
+    // blurred a second time: a brushed partition's reflection of chairs came out a smear next to the raw trace
+    const float spread = 0.5 + 0.75 * guide.w;
     const float tolerance = max(3, 0.015 * depthC);
     float3 sum = centre.rgb;
     float weight = 1;
-    [branch] if (guide.w >= 0.1) {
+    [branch] if (guide.w >= 0.25) {
         [unroll] for (int y = -2; y <= 2; ++y) {
             [unroll] for (int x = -2; x <= 2; ++x) {
                 if (x == 0 && y == 0) continue;
