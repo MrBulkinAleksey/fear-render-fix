@@ -996,6 +996,49 @@ float3 CubeDirection(uint face, float2 uv)
     return float3(-uv.x, -uv.y, -1);
 }
 
+// The lamp shadow atlas in blocks of 8x8 texels (one ShadowMaps group), per lamp: the frame (plus one) in which a
+// visible surface in the lamp's reach looked along a direction in the block or one around it. ShadowMaps traces only
+// those: tracing every texel of four lamps' cubes (25 million rays) took 7.4 ms of a 14.5 ms frame on a 7600 XT.
+// After the registry slots and the world light sums in lampState (rt_server.hpp ShadowMaskOffset)
+static const uint ShadowMaskOffset = GainReport + 128;
+
+uint ShadowBlock(uint2 block)
+{
+    return block.y * (3 * shadowFaceSize / 8) + block.x;
+}
+
+[numthreads(8, 8, 1)]
+void MarkShadows(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= traceSize)) return;
+    bool valid;
+    const float3 world = WorldAt(PixelOf(id.xy), valid);
+    if (!valid) return;
+    const int blocksPerFace = int(shadowFaceSize / 8);
+    [loop]
+    for (uint i = 0; i < shadowLightCount; ++i) {
+        const PointLight light = lights[i];
+        const float3 offset = world - light.position;
+        const float distance = length(offset);
+        if (distance < 1 || distance * light.inverseRadius >= 1) continue;
+        uint face;
+        float2 uv;
+        CubeCoordinates(offset, face, uv);
+        const int2 block = clamp(int2(uv * blocksPerFace), 0, blocksPerFace - 1);
+        const int2 tile = int2(face % 3, face / 3) * blocksPerFace;
+        // A half-size pixel stands for four, and the game filters the shadow: the blocks around too, within the face
+        [unroll]
+        for (int y = -1; y <= 1; ++y) {
+            [unroll]
+            for (int x = -1; x <= 1; ++x) {
+                const int2 around = block + int2(x, y);
+                if (any(around < 0) || any(around >= blocksPerFace)) continue;
+                lampState.Store(ShadowMaskOffset + (ShadowBlock(uint2(tile + around)) * 4 + i) * 4, frame + 1);
+            }
+        }
+    }
+}
+
 [numthreads(8, 8, 1)]
 void ShadowMaps(uint3 id : SV_DispatchThreadID)
 {
@@ -1003,9 +1046,18 @@ void ShadowMaps(uint3 id : SV_DispatchThreadID)
     const uint2 tile = id.xy / shadowFaceSize;
     const float2 uv = (float2(id.xy % shadowFaceSize) + 0.5) * (2.0 / shadowFaceSize) - 1;
     const float3 direction = normalize(CubeDirection(tile.x + 3 * tile.y, uv));
-    float4 radialDepth = 1;
+    // Where this frame's screen does not look the last trace stays (a lamp's channel may hold another lamp's there,
+    // but nothing reads it this frame)
+    float4 radialDepth = gameLampShadows[id.xy];
+    const uint block = ShadowBlock(id.xy / 8);
     [loop]
-    for (uint i = 0; i < shadowLightCount; ++i) {
+    for (uint i = 0; i < 4; ++i) {
+        if (i >= shadowLightCount) {
+            radialDepth[i] = 1;
+            continue;
+        }
+        if (lampState.Load(ShadowMaskOffset + (block * 4 + i) * 4) != frame + 1) continue;
+        radialDepth[i] = 1;
         const PointLight light = lights[i];
         RayDesc ray;
         ray.Origin = light.position;

@@ -284,12 +284,16 @@ public:
             timingMain_[timingCall] = settings.reflection != 0;
         };
         mark();
+        const UINT groupsX = (traceWidth + 7) / 8, groupsY = (traceHeight + 7) / 8;
         if (gameShadows) {
+            // Only the atlas blocks this frame's visible surfaces look along (rt_trace.hlsl MarkShadows)
+            list->SetPipelineState(markShadows_.Get());
+            list->Dispatch(groupsX, groupsY, 1);
+            Barrier(list);
             list->SetPipelineState(shadowMaps_.Get());
             list->Dispatch((rt_link::ShadowWidth + 7) / 8, (rt_link::ShadowHeight + 7) / 8, 1);
         }
         mark();
-        const UINT groupsX = (traceWidth + 7) / 8, groupsY = (traceHeight + 7) / 8;
         if (!settings.view && !settings.occlusion && !settings.bounce && !settings.reflection) {
             finishTiming();
             return true;
@@ -687,7 +691,11 @@ private:
     // then the last frame's copy of both, which is read back for the log
     static_assert(rt_link::LightSlots == 1024);
     static constexpr UINT64 GainReportOffset = rt_link::LightSlots * 16 + 128, GainReportBytes = 128;
-    static constexpr UINT64 LampStateBytes = GainReportOffset + GainReportBytes;
+    // then the lamp shadow atlas's block mask (rt_trace.hlsl MarkShadows): a frame number per 8x8 block and lamp
+    static constexpr UINT64 ShadowMaskOffset = GainReportOffset + GainReportBytes;
+    static constexpr UINT64 ShadowMaskBytes = UINT64(rt_link::ShadowWidth / 8) * (rt_link::ShadowHeight / 8) * rt_link::ShadowLights * 4;
+    static_assert(rt_link::ShadowLights == 4 && rt_link::ShadowFaceSize % 8 == 0);
+    static constexpr UINT64 LampStateBytes = ShadowMaskOffset + ShadowMaskBytes;
     static constexpr unsigned ConstantStride = (sizeof(TraceConstants) + 255) & ~255u;
     static constexpr unsigned ConstantEntries = 64;
     static constexpr unsigned RadianceSide = 1024; // one table's side, as rt_trace.hlsl's world-space radiance cache
@@ -743,6 +751,8 @@ private:
         Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(atrous_.GetAddressOf())), "Create the a-trous pipeline");
         pipeline.CS = {RtShowShader, sizeof(RtShowShader)};
         Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(show_.GetAddressOf())), "Create the show pipeline");
+        pipeline.CS = {RtMarkShadowsShader, sizeof(RtMarkShadowsShader)};
+        Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(markShadows_.GetAddressOf())), "Create the shadow mask pipeline");
         pipeline.CS = {RtShadowMapsShader, sizeof(RtShadowMapsShader)};
         Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(shadowMaps_.GetAddressOf())), "Create the lamp shadow pipeline");
 
@@ -892,7 +902,7 @@ private:
     }
 
     ComPtr<ID3D12RootSignature> root_;
-    ComPtr<ID3D12PipelineState> trace_, temporal_, spatial_, show_, shadowMaps_, atrous_;
+    ComPtr<ID3D12PipelineState> trace_, temporal_, spatial_, show_, shadowMaps_, atrous_, markShadows_;
     ComPtr<ID3D12DescriptorHeap> heap_;
     ComPtr<ID3D12DescriptorHeap> radianceClearHeap_;
     UINT descriptorSize_ = 0;

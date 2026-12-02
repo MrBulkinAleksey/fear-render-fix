@@ -58,7 +58,7 @@ def main() -> None:
     if not dxc:
         raise FileNotFoundError("dxc.exe from the Windows SDK is not on PATH")
     traced = []
-    for entry in ("Trace", "Temporal", "Atrous", "Spatial", "Show", "ShadowMaps"):
+    for entry in ("Trace", "Temporal", "Atrous", "Spatial", "Show", "MarkShadows", "ShadowMaps"):
         header = output / f"rt_{entry}.h"
         subprocess.run([dxc, "-nologo", "-T", "cs_6_5", "-E", entry, "-O3", "-WX", "-Vn", f"Rt{entry}Shader",
                         "-Fh", str(header), str(repo / "src/rt_trace.hlsl")], check=True)
