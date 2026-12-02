@@ -509,7 +509,8 @@ float Luma(float3 color)
 // rest after the ambient's share. Per table (0 the bounce, 1 reflections, HitRadiance's table) 64 bytes of this
 // frame's sums, then a copy of the last frame's for the helper's log:
 //   0 screen (lit), 4 rebuilt (lit), 8 screen (unlit), 12 albedo (unlit), 16 gain, 20 ambient, 24 lit samples,
-//   28 unlit samples, 32 off-screen hits rebuilt (one in sixteen), 36 of them black, 40 albedo (lit)
+//   28 unlit samples, 32 off-screen hits rebuilt (one in sixteen), 36 of them black, 40 albedo (lit), and of the
+//   sampled hits: 44 all, 48 on screen, 52 with a diffuse map, 56 with a surface normal, 60 emissive
 static const uint GainReport = GainOffset + 128;
 
 float WorldGain(uint table)
@@ -559,10 +560,14 @@ void UpdateGains()
         }
         lampState.Store4(GainReport + table * 64, first);
         lampState.Store4(GainReport + table * 64 + 16, uint4(asuint(gain), asuint(ambient), counts.x, counts.y));
-        lampState.Store4(GainReport + table * 64 + 32, uint4(counts.z, counts.w, albedoLit, 0));
+        const uint4 hits = lampState.Load4(at + 44);
+        const uint emissiveHits = lampState.Load(at + 60);
+        lampState.Store4(GainReport + table * 64 + 32, uint4(counts.z, counts.w, albedoLit, hits.x));
+        lampState.Store4(GainReport + table * 64 + 48, uint4(hits.y, hits.z, hits.w, emissiveHits));
         lampState.Store4(at, uint4(0, 0, 0, 0));
         lampState.Store4(at + 16, uint4(asuint(gain), asuint(ambient), 0, 0));
         lampState.Store4(at + 32, uint4(0, 0, 0, 0));
+        lampState.Store4(at + 48, uint4(0, 0, 0, 0));
     }
 }
 
@@ -687,6 +692,15 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     // One hit in sixteen: on screen it also rebuilds its light from the world, to match the two (WorldGain); off
     // screen it is counted, and counted black where even the matched light leaves it so
     const bool sampled = wantLampLight != 0 && (Hash(asuint(world.x) ^ Hash(asuint(world.y) ^ Hash(asuint(world.z) + frame))) & 15) == 0;
+    if (sampled) {
+        uint unused;
+        const uint at = GainOffset + table * 64;
+        lampState.InterlockedAdd(at + 44, 1, unused);
+        if (visible >= 0.6) lampState.InterlockedAdd(at + 48, 1, unused);
+        if (diffuse) lampState.InterlockedAdd(at + 52, 1, unused);
+        if (dot(surface.normal, surface.normal) > 0.5) lampState.InterlockedAdd(at + 56, 1, unused);
+        if (emissive) lampState.InterlockedAdd(at + 60, 1, unused);
+    }
     if (sampled && visible >= 0.6 && diffuse && !emissive) {
         float3 albedo;
         const float3 rebuilt = RebuiltLight(surface, world, uv, reflection, albedo);

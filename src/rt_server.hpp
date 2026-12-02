@@ -321,9 +321,10 @@ public:
                 std::memcpy(&gain, &words[4], 4);
                 std::memcpy(&ambient, &words[5], 4);
                 log_("Ray tracing world light %s: gain %.3f ambient %.4f; lit samples %u (screen %.1f, rebuilt %.1f, albedo %.1f), "
-                    "unlit %u (screen %.1f, albedo %.1f); off-screen hits %u, black %u", names[table], gain, ambient, words[6],
+                    "unlit %u (screen %.1f, albedo %.1f); off-screen hits %u, black %u; sampled hits %u: on screen %u, "
+                    "diffuse map %u, normal %u, emissive %u", names[table], gain, ambient, words[6],
                     words[0] / 1024.0, words[1] / 1024.0, words[10] / 1024.0, words[7], words[2] / 1024.0, words[3] / 1024.0,
-                    words[8], words[9]);
+                    words[8], words[9], words[11], words[12], words[13], words[14], words[15]);
             }
         }
         D3D12_RESOURCE_BARRIER barrier{};
@@ -550,6 +551,10 @@ public:
             log_("Ray tracing over %u payloads: %u bottom levels built (%zu in all, %.1f MB, %llu triangles), %u instances in the "
                 "last top level, CPU %.3f ms per payload on average, %.3f at most", statsPayloads_, statsBuilt_, blas_.size(),
                 double(blasBytes_) / 1048576.0, (unsigned long long)triangles_, placed, statsMs_ / statsPayloads_, statsMaxMs_);
+            log_("Ray tracing materials so far: %u received, %u applied; dropped: %u without their geometry, %u without a known "
+                "texture, %u on a dynamic geometry, %u with another triangle count, %u past the texture coordinate space; "
+                "%zu textures known", materialStats_[0], materialStats_[6], materialStats_[1], materialStats_[2],
+                materialStats_[3], materialStats_[4], materialStats_[5], textureSlots_.size());
             for (unsigned i = 0; i < std::min(header.shadowLightCount, rt_link::ShadowLights); ++i) {
                 const auto& light = header.lights[i];
                 log_("Lamp shadow (%g,%g,%g) channel %u: excluded %u fixture meshes",
@@ -916,6 +921,8 @@ private:
     ComPtr<ID3D12Resource> materialData_;
     D3D12_RESOURCE_STATES materialState_ = D3D12_RESOURCE_STATE_COMMON;
     unsigned surfaceCount_ = 0;
+    // Material records: received, without geometry, without texture, dynamic, triangle count, no space, applied
+    std::array<unsigned, 7> materialStats_{};
     std::unordered_map<std::uint32_t, std::uint32_t> textureSlots_;
     std::array<rt_link::Emitter, rt_link::MaxEmitters> activeEmitters_{};
     std::uint32_t activeEmitterCount_ = 0;
@@ -966,9 +973,15 @@ private:
             const auto geometry = blas_.find(record.geometry);
             const auto diffuse = textureSlots_.find(record.diffuse);
             const auto emissive = textureSlots_.find(record.emissive);
+            ++materialStats_[0];
+            if (geometry == blas_.end()) ++materialStats_[1];
+            else if (diffuse == textureSlots_.end() && emissive == textureSlots_.end()) ++materialStats_[2];
+            else if (!geometry->second.surface) ++materialStats_[3];
+            else if (geometry->second.triangles != record.triangles) ++materialStats_[4];
             if (geometry != blas_.end() && (diffuse != textureSlots_.end() || emissive != textureSlots_.end())) {
                 auto& bottom = geometry->second;
                 if (bottom.surface && bottom.triangles == record.triangles) {
+                    if (!bottom.texcoords && texcoordsWritten_ + bytes > TexcoordCapacity) ++materialStats_[5];
                     if (!bottom.texcoords && texcoordsWritten_ + bytes <= TexcoordCapacity) {
                         bottom.texcoords = static_cast<std::uint32_t>(TexcoordData + texcoordsWritten_);
                         StageMaterial(bottom.texcoords, base + rt_link::MaterialsOffset + offset, bytes);
@@ -981,6 +994,7 @@ private:
                         const std::uint32_t surface[]{bottom.normalBase, bottom.texcoords,
                             diffuseSlot | (emissiveSlot << 16), record.ambient};
                         StageMaterial((bottom.surface - 1) * 16, surface, sizeof(surface));
+                        ++materialStats_[6];
                     }
                 }
             }
