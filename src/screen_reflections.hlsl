@@ -16,7 +16,7 @@ float4 Temporal : register(c3); // inverse half size in zw
 float4 PreviousProjection[4] : register(c4);
 float4 Jitter : register(c8);    // previous and current frame shifts in pixels
 float4 WorldToView[3] : register(c10);
-float4 GBuffer : register(c13);
+float4 GBuffer : register(c13); // x: the G-buffer's normals are there; y: how much roughness blurs a hit (0 sharp)
 float4 Reflection : register(c15); // strength, max ray length, DXR result from the previous frame, roughness below which a pixel traces its own ray
 
 #include "scene_view.hlsli"
@@ -50,7 +50,9 @@ float3 HitRadiance(float2 uv, float z, float distance, float roughness, bool ski
 {
     float3 sum = LinearScene(uv) * 2;
     float weight = 2;
-    float radius = min(10.0, distance * roughness * roughness * 0.07 / (z * Project.y * Frame.y));
+    // Sikkmod's native reflection does not blur by roughness: next to it, ours at full width smeared a brushed
+    // partition's reflection of the floor and the logo. GBuffer.y scales it ([Lighting] ScreenReflectionsBlur)
+    float radius = min(10.0, distance * roughness * roughness * 0.07 * GBuffer.y / (z * Project.y * Frame.y));
     if (radius < 0.75) return sum * 0.5;
     [loop]
     for (int i = 0; i < 4; ++i) {

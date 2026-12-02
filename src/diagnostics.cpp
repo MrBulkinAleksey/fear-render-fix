@@ -346,7 +346,9 @@ bool reflectionFilterEnabled = false;
 bool screenReflectionsEnabled = false;
 float screenReflectionStrength = 1.0f;
 // [Lighting] ScreenReflectionsFullRes: the roughness below which a receiver traces its own SSR ray (0: none)
-float screenReflectionFullRoughness = 0.35f;
+float screenReflectionFullRoughness = 0.6f;
+// [Lighting] ScreenReflectionsBlur: how much a receiver's roughness blurs its screen reflection (0 sharp, 1 full lobe)
+float screenReflectionBlur = 0.0f;
 reflection_filter::SceneCopy reflectionScene;
 
 using live_server::SiblingPath;
@@ -861,7 +863,7 @@ void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source,
     bind(6, gbufferTargets.textures[0], D3DTEXF_POINT, gbufferTargets.specularSrgb);
     bind(7, gbufferTargets.textures[1], D3DTEXF_POINT, gbufferTargets.specularSrgb);
     bind(8, gbufferTargets.textures[2], D3DTEXF_POINT, gbufferTargets.specularSrgb);
-    const float gbuffer[4] = {1, 0, 0, 0};
+    const float gbuffer[4] = {1, screenReflectionBlur, 0, 0};
     bind(9, traced, D3DTEXF_POINT);
     // Both passes must agree on the radiance encoding. The trace stores HDR hits when the composite blends in DXR.
     const float settings[4] = {screenReflectionStrength, 850, traced ? 1.0f : 0.0f, screenReflectionFullRoughness};
@@ -6891,7 +6893,9 @@ DWORD WINAPI Initialize(void* self)
         if (std::isfinite(skinWidth)) skinScatterWidth = std::clamp(skinWidth, 0.2f, 8.0f);
         Log("status stage=skin-scatter strength=%.2f width=%.2f", skinScatterStrength, skinScatterWidth);
         reflectionFilterEnabled = GetPrivateProfileIntW(L"Lighting", L"ReflectionFilter", 1, path) != 0;
-        GetPrivateProfileStringW(L"Lighting", L"ScreenReflectionsFullRes", L"0.35", sharpness, 32, path);
+        GetPrivateProfileStringW(L"Lighting", L"ScreenReflectionsBlur", L"0", sharpness, 32, path);
+        if (const float blur = std::wcstof(sharpness, nullptr); std::isfinite(blur)) screenReflectionBlur = std::clamp(blur, 0.0f, 1.0f);
+        GetPrivateProfileStringW(L"Lighting", L"ScreenReflectionsFullRes", L"0.6", sharpness, 32, path);
         if (const float rough = std::wcstof(sharpness, nullptr); std::isfinite(rough)) screenReflectionFullRoughness = std::clamp(rough, 0.0f, 1.0f);
         GetPrivateProfileStringW(L"Lighting", L"ScreenReflections", L"0", sharpness, 32, path);
         const float reflectionStrength = std::wcstof(sharpness, nullptr);
