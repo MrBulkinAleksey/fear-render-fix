@@ -214,26 +214,38 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
             }
             // Just come into view (off the last frame's edge, or behind what stood in front of it there): the last
             // trace has nothing here and the surface showed black until this frame's trace arrived. The nearest of
-            // its texels at this depth, mostly the same surface further on, stand in meanwhile
+            // its texels at this depth, mostly the same surface further on, stand in meanwhile. At a low frame rate a
+            // quick step uncovers a wide band, and a surface seen at a slant changes depth across it: the rings reach
+            // 128 texels and the depth allowed grows with them. Failing that, whatever the rings found, dimmer: a
+            // rough colour for a frame reads better than black
             if (rayWeight <= 0) {
                 const float2 centre = clamp(source, Frame.xy, 1 - Frame.xy);
                 const float2 directions[8] = {float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
                     float2(0.7, 0.7), float2(-0.7, 0.7), float2(0.7, -0.7), float2(-0.7, -0.7)};
+                float3 anySum = 0;
+                float anyCount = 0;
                 [loop]
-                for (int ring = 1; ring <= 5 && rayWeight <= 0; ++ring) {
-                    const float radius = exp2(ring); // 2 to 32 trace texels
+                for (int ring = 1; ring <= 7 && rayWeight <= 0; ++ring) {
+                    const float radius = exp2(ring); // 2 to 128 trace texels
+                    const float tolerance = max(8, old.w * 0.04 * ring);
                     [unroll]
                     for (int k = 0; k < 8; ++k) {
                         const float2 tapUV = centre + directions[k] * radius * Temporal.zw;
                         if (any(tapUV <= 0) || any(tapUV >= 1)) continue;
                         const float4 sample = tex2Dlod(RayReflections, float4(tapUV, 0, 0));
-                        const float weight = sample.a > 0 ? saturate(1 - abs(sample.a - old.w) / max(8, old.w * 0.08)) : 0;
+                        if (sample.a <= 0) continue;
+                        const float weight = saturate(1 - abs(sample.a - old.w) / tolerance);
                         raySum += sample.rgb * weight;
                         rayWeight += weight;
+                        anySum += sample.rgb;
+                        anyCount += 1;
                     }
                 }
                 if (rayWeight > 0) {
                     raySum /= rayWeight;
+                    rayWeight = 1;
+                } else if (anyCount > 0) {
+                    raySum = anySum / anyCount * 0.6;
                     rayWeight = 1;
                 }
             }
