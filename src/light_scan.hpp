@@ -20,6 +20,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -279,6 +280,8 @@ inline void Run(const std::vector<Lamp>& lamps, const std::vector<Range>& exclud
     static const char* const kinds[] = {"radius", "inverse_radius", "radius_squared", "color", "color_gamma"};
     Map<std::pair<unsigned, int>, Set<unsigned>> layout;
     Map<std::pair<unsigned, int>, Vector<std::size_t>> layoutHits;
+    // Pointers into an image (a class's vtable, a static) at an offset from the position: (offset, value) -> lamps
+    Map<std::pair<int, std::uint32_t>, Set<unsigned>> imagePointers;
     Vector<float> window(Window * 2 / 4);
     for (std::size_t h = 0; h < hits.size(); ++h) {
         const auto& hit = hits[h];
@@ -294,6 +297,12 @@ inline void Run(const std::vector<Lamp>& lamps, const std::vector<Range>& exclud
             const int offset = int(w * 4) - int(Window);
             if (offset >= 0 && offset < 12) continue; // the position itself
             const float value = window[w];
+            std::uint32_t word;
+            std::memcpy(&word, &window[w], 4);
+            if (word >= 0x10000 && !(word & 3)) {
+                const auto region = RegionOf(regions, word);
+                if (region != unsigned(-1) && regions[region].type == MEM_IMAGE) imagePointers[{offset, word}].insert(hit.lamp);
+            }
             for (unsigned k = 0; k < 3; ++k)
                 if (std::abs(value - targets[k]) <= std::abs(targets[k]) * 0.005f) {
                     layout[{k, offset}].insert(hit.lamp);
@@ -317,6 +326,85 @@ inline void Run(const std::vector<Lamp>& lamps, const std::vector<Range>& exclud
     for (std::size_t i = 0; i < std::min<std::size_t>(ranked.size(), 24); ++i)
         log("status stage=light-scan-layout field=%s offset=%d lamps=%zu hits=%zu", kinds[ranked[i].second.first],
             ranked[i].second.second, ranked[i].first, layoutHits[ranked[i].second].size());
+
+    // A class: the same image pointer at the same offset from the position for many lamps. Every object in memory with
+    // that pointer there is listed with its position and radius, the ones the registry knows matched: the engine's
+    // whole set of lamps of the level, drawn or not
+    Vector<std::pair<std::size_t, std::pair<int, std::uint32_t>>> classes;
+    for (const auto& [key, lampSet] : imagePointers)
+        if (lampSet.size() >= std::max<std::size_t>(3, lamps.size() / 4)) classes.push_back({lampSet.size(), key});
+    std::sort(classes.begin(), classes.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (std::size_t i = 0; i < std::min<std::size_t>(classes.size(), 12); ++i) {
+        const auto region = RegionOf(regions, classes[i].second.second);
+        log("status stage=light-scan-image-pointer offset=%d value=0x%08X where=%s lamps=%zu", classes[i].second.first,
+            unsigned(classes[i].second.second), Where(regions, classes[i].second.second, region).c_str(), classes[i].first);
+    }
+    for (std::size_t pick = 0; pick < std::min<std::size_t>(classes.size(), 3); ++pick) {
+        const int offset = classes[pick].second.first;
+        const std::uint32_t value = classes[pick].second.second;
+        Vector<std::uintptr_t> objects; // their position's address
+        Walk(regions, [&](std::uintptr_t base, const std::uint32_t* words, std::size_t count, std::size_t, unsigned) {
+            for (std::size_t i = 0; i < count && objects.size() < 4096; ++i)
+                if (words[i] == value && !excluded(base + i * 4)) objects.push_back(std::uintptr_t(std::intptr_t(base + i * 4) - offset));
+        });
+        // The radius's offset from the position, found on the objects the registry knows
+        Map<int, unsigned> radiusOffsets;
+        Vector<int> lampOf(objects.size(), -1);
+        Vector<std::array<float, 3>> positions(objects.size());
+        unsigned valid = 0;
+        Set<unsigned> lampsMatched;
+        for (std::size_t o = 0; o < objects.size(); ++o) {
+            float position[3];
+            if (objects[o] < Window || !Read(objects[o], position, sizeof(position)) || !std::isfinite(position[0]) ||
+                !std::isfinite(position[1]) || !std::isfinite(position[2]) ||
+                std::max({std::abs(position[0]), std::abs(position[1]), std::abs(position[2])}) > 1e6f) continue;
+            ++valid;
+            positions[o] = {position[0], position[1], position[2]};
+            for (unsigned l = 0; l < lamps.size(); ++l)
+                if (std::abs(lamps[l].position[0] - position[0]) <= Tolerance && std::abs(lamps[l].position[1] - position[1]) <= Tolerance &&
+                    std::abs(lamps[l].position[2] - position[2]) <= Tolerance) {
+                    lampOf[o] = int(l);
+                    lampsMatched.insert(l);
+                    if (!Read(objects[o] - Window, window.data(), Window * 2)) break;
+                    for (std::size_t w = 0; w < window.size(); ++w)
+                        if (std::abs(window[w] - lamps[l].radius) <= lamps[l].radius * 0.005f) ++radiusOffsets[int(w * 4) - int(Window)];
+                    break;
+                }
+        }
+        int radiusOffset = 0;
+        unsigned radiusVotes = 0;
+        for (const auto& [at, votes] : radiusOffsets)
+            if (votes > radiusVotes) {
+                radiusVotes = votes;
+                radiusOffset = at;
+            }
+        log("status stage=light-scan-class offset=%d value=0x%08X objects=%zu valid=%u lamps_matched=%zu of=%zu radius_offset=%d "
+            "radius_votes=%u", offset, unsigned(value), objects.size(), valid, lampsMatched.size(), lamps.size(), radiusOffset, radiusVotes);
+        unsigned listed = 0, dumped = 0;
+        for (std::size_t o = 0; o < objects.size() && listed < 300; ++o) {
+            if (positions[o][0] == 0 && positions[o][1] == 0 && positions[o][2] == 0 && lampOf[o] < 0) continue;
+            float radius = 0;
+            if (radiusVotes) Read(std::uintptr_t(std::intptr_t(objects[o]) + radiusOffset), &radius, 4);
+            const auto region = RegionOf(regions, objects[o]);
+            log("status stage=light-scan-class-object class=%zu address=0x%08X position=%.2f,%.2f,%.2f radius=%.2f lamp=%d where=%s", pick,
+                unsigned(objects[o]), positions[o][0], positions[o][1], positions[o][2], radius, lampOf[o],
+                region == unsigned(-1) ? "?" : Where(regions, objects[o], region).c_str());
+            ++listed;
+            // A few whole objects around the position, for reading the other fields by eye
+            if (dumped < 4) {
+                std::uint32_t raw[96];
+                if (Read(objects[o] - 0x100, raw, sizeof(raw))) {
+                    for (unsigned part = 0; part < 2; ++part) {
+                        char line[48 * 9 + 1];
+                        for (unsigned w = 0; w < 48; ++w) std::snprintf(line + w * 9, 10, "%08X ", raw[part * 48 + w]);
+                        log("status stage=light-scan-class-dump class=%zu address=0x%08X from=0x%08X words=%s", pick, unsigned(objects[o]),
+                            unsigned(objects[o] - 0x100 + part * 192), line);
+                    }
+                    ++dumped;
+                }
+            }
+        }
+    }
 
     // The candidates: the hits with the best radius field (else every hit)
     Vector<std::size_t> candidates;
@@ -365,8 +453,12 @@ inline void Run(const std::vector<Lamp>& lamps, const std::vector<Range>& exclud
             // Windows are 1 KB wide: a pointer can land in a few overlapping ones
             for (unsigned back = 0; back < 4 && at != targets.begin(); ++back) {
                 --at;
-                if (value <= at->end && references.size() < MaxReferences && !excluded(base + i * 4))
-                    references.push_back({base + i * 4, at->hit, hits[at->hit].address - value});
+                const auto location = base + i * 4;
+                // An object's pointers into itself (an empty list's links) hold nothing
+                const auto own = hits[at->hit].address;
+                if (value <= at->end && references.size() < MaxReferences && !excluded(location) &&
+                    (location + Window < own || location > own + Window))
+                    references.push_back({location, at->hit, own - value});
             }
         }
     });
@@ -492,6 +584,8 @@ inline DWORD WINAPI Thread(LPVOID parameter)
         failed = true;
         job->log("error stage=light-scan-failed");
     }
+    // The lamps' positions must not stay in freed memory for the next search to find
+    std::fill(job->lamps.begin(), job->lamps.end(), Lamp{});
     delete job;
     state.store(failed ? 3 : 2, std::memory_order_relaxed);
     return 0;
