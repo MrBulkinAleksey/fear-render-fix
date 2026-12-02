@@ -3642,6 +3642,25 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
     unsigned channel = 0;
     if (atlas) {
         for (; channel < rtShadowLightCount && !SameRayTracedLight(rtShadowLights[channel], light.world, inverseRadius[0]); ++channel) {}
+        // The shadows were traced for the last frame's lamps: a swinging lamp moved on since (tens of units a frame at
+        // 17 fps), missed the 1-unit match and lost its shadow except at the slow ends of the swing. Then the nearest
+        // of the same radius within 96 units, a frame behind
+        if (channel == rtShadowLightCount) {
+            float best = 96.0f * 96.0f;
+            for (unsigned i = 0; i < rtShadowLightCount; ++i) {
+                const auto& candidate = rtShadowLights[i];
+                if (std::abs(candidate.inverseRadius - inverseRadius[0]) > inverseRadius[0] * 0.01f) continue;
+                float distance = 0;
+                for (unsigned axis = 0; axis < 3; ++axis) {
+                    const float offset = candidate.position[axis] - light.world[axis];
+                    distance += offset * offset;
+                }
+                if (distance < best) {
+                    best = distance;
+                    channel = i;
+                }
+            }
+        }
         if (channel == rtShadowLightCount) atlas = nullptr;
     }
     if (!depth || (!atlas && (!contactEnabled || live.sceneCopied))) return;
