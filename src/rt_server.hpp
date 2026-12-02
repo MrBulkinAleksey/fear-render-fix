@@ -284,6 +284,19 @@ public:
         list->Dispatch(groupsX, groupsY, 1);
         Barrier(list);
         if (settings.lampLight) ReportWorldLight(list);
+        if (settings.bounce) {
+            // The bounce's a-trous passes (rt_trace.hlsl Atrous), each with its own constants; Spatial runs with the
+            // last pass's, whose non-zero step tells it the bounce is filtered
+            auto filter = constants;
+            for (std::uint32_t pass = 0; pass < 4; ++pass) {
+                filter.atrousStep = 1u << pass;
+                filter.atrousPass = pass;
+                Bind(list, filter);
+                list->SetPipelineState(atrous_.Get());
+                list->Dispatch(groupsX, groupsY, 1);
+                Barrier(list);
+            }
+        }
         // Spatial also filters the reflection into the game's copy
         if (settings.occlusion || settings.bounce || (settings.reflection && (constants.writeGame & 4))) {
             list->SetPipelineState(spatial_.Get());
@@ -584,7 +597,8 @@ private:
         rt_link::Light lights[rt_link::MaxLights];
         rt_link::Emitter emitters[rt_link::MaxEmitters];
         float previousJitter[2];
-        float padding[2];
+        std::uint32_t atrousStep;
+        std::uint32_t atrousPass;
     };
     static_assert(offsetof(TraceConstants, lights) == 20 * 16);
     static_assert(rt_link::MaxLights == 48 && rt_link::ShadowLights == 4); // rt_trace.hlsl's cbuffer and atlas channels
@@ -647,6 +661,8 @@ private:
         Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(temporal_.GetAddressOf())), "Create the temporal pipeline");
         pipeline.CS = {RtSpatialShader, sizeof(RtSpatialShader)};
         Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(spatial_.GetAddressOf())), "Create the spatial pipeline");
+        pipeline.CS = {RtAtrousShader, sizeof(RtAtrousShader)};
+        Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(atrous_.GetAddressOf())), "Create the a-trous pipeline");
         pipeline.CS = {RtShowShader, sizeof(RtShowShader)};
         Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(show_.GetAddressOf())), "Create the show pipeline");
         pipeline.CS = {RtShadowMapsShader, sizeof(RtShadowMapsShader)};
@@ -796,7 +812,7 @@ private:
     }
 
     ComPtr<ID3D12RootSignature> root_;
-    ComPtr<ID3D12PipelineState> trace_, temporal_, spatial_, show_, shadowMaps_;
+    ComPtr<ID3D12PipelineState> trace_, temporal_, spatial_, show_, shadowMaps_, atrous_;
     ComPtr<ID3D12DescriptorHeap> heap_;
     ComPtr<ID3D12DescriptorHeap> radianceClearHeap_;
     UINT descriptorSize_ = 0;

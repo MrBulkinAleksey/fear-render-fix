@@ -82,6 +82,8 @@ cbuffer Constants : register(b0)
     PointLight lights[48];
     Emitter emitters[32];
     float2 previousJitter;
+    uint atrousStep;    // Atrous: this pass's tap spacing in trace texels (1, 2, 4, 8); after the passes, non-zero
+    uint atrousPass;    // Atrous: 0-3, which buffers it reads and writes
 };
 
 RaytracingAccelerationStructure scene : register(t0);
@@ -774,6 +776,14 @@ float3 ReflectionNormal(int2 pixel, float3 geometric)
     return dot(shading, geometric) > 0.15 ? shading : geometric;
 }
 
+// Interleaved gradient noise (Jimenez 2014), moved along each frame: neighbouring texels get evenly spread values, so
+// the rays' error is fine grained instead of the clumps white noise gives, which the filters remove far better
+float GradientNoise(float2 pixel, uint offset)
+{
+    pixel += 5.588238 * float(offset & 63u);
+    return frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
+}
+
 // R2 sequence with a per-texel rotation.
 float2 Sequence(uint index, float2 rotation)
 {
@@ -913,7 +923,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     }
     if (wantOcclusion == 0 && wantBounce == 0) return;
     float occluded = 0;
-    const float2 occlusionRotation = float2(Random(rotationState), Random(rotationState));
+    const float2 occlusionRotation = float2(GradientNoise(float2(id.xy), frame), GradientNoise(float2(id.yx) + 37, frame + 17));
     for (uint i = 0; i < rays; ++i) {
         RayDesc ray;
         ray.Origin = origin;
@@ -928,7 +938,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     float3 bounce = 0;
     if (wantBounce != 0) {
         const uint hemisphereRays = bounceRays > 1 && emitterCount > 0 ? bounceRays - 1 : bounceRays;
-        const float2 bounceRotation = float2(Random(rotationState), Random(rotationState));
+        const float2 bounceRotation = float2(GradientNoise(float2(id.xy) + 71, frame + 29), GradientNoise(float2(id.yx) + 113, frame + 43));
         for (uint i = 0; i < hemisphereRays; ++i) {
             RayDesc ray;
             ray.Origin = origin;
@@ -1212,6 +1222,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
     float3 previousBounce = 0;
     float bounceBlend = 1;
     float motionResponse = 0;
+    float previousMoment = 0;
     float frames = 1;
     if (historyValid != 0 && valid) {
         // Where this surface was in the last frame's trace texels
@@ -1223,7 +1234,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
             const int2 base = int2(floor(texel));
             const float2 f = texel - base;
             const float expected = length(position - previousEye);
-            float weight = 0, sum = 0, count = 0;
+            float weight = 0, sum = 0, count = 0, momentSum = 0;
             float3 bounceSum = 0;
             [unroll] for (int i = 0; i < 4; ++i) {
                 const int2 offset = int2(i & 1, i >> 1);
@@ -1236,6 +1247,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                 weight += w;
                 sum += w * history.x;
                 count += w * history.z;
+                momentSum += w * history.w;
                 if (keepBounce) bounceSum += w * ReadBounce(tap);
             }
             if (weight > 0.25) {
@@ -1247,13 +1259,14 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                     const float2 traceMotion = displacement * float2(traceSize) / float2(renderSize);
                     motionResponse = smoothstep(0.5, 4.0, length(traceMotion));
                     previousBounce = bounceSum / weight;
+                    previousMoment = momentSum / weight;
                     bounceBlend = 1 / min(frames * 2, 32);
                 }
             }
         }
     }
-    const float4 result = float4(blended, distance, valid ? frames : 0, 0);
     float3 blendedBounce = 0;
+    float moment = 0, variance = 0;
     if (keepBounce) {
         // Relative to the neighbours, so the dark is covered too (the dots of a turn were bounce rays of a place just
         // come into view, too dim for a fixed threshold). The history only loses what stands far above this frame's
@@ -1276,8 +1289,17 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         bounceBlend = lerp(bounceBlend, max(bounceBlend, 0.25), response);
         const float3 estimate = lerp(limitedBounce, LimitRadiance(around.mean, around.limit), max(bootstrap, response));
         blendedBounce = lerp(LimitRadiance(previousBounce, historyLimit), estimate, bounceBlend);
+        // The bounce's brightness spread for Atrous: from its moments over the frames (second moment in the
+        // occlusion history's .w), and where the history is short from this frame's neighbours
+        const float sampleLuma = Luma(estimate);
+        moment = lerp(previousMoment, sampleLuma * sampleLuma, bounceBlend);
+        const float mean = Luma(blendedBounce);
+        variance = max(0, moment - mean * mean);
+        const float spatial = Luma(around.sigma);
+        if (frames < 4) variance = max(variance, spatial * spatial * (4 / frames));
     }
-    const float4 bounceResult = float4(blendedBounce, 0);
+    const float4 result = float4(blended, distance, valid ? frames : 0, moment);
+    const float4 bounceResult = float4(blendedBounce, variance);
     if (parity == 0) {
         historyB[id.xy] = result;
         bounceB[id.xy] = bounceResult;
@@ -1285,6 +1307,72 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         historyA[id.xy] = result;
         bounceA[id.xy] = bounceResult;
     }
+}
+
+// Atrous: the bounce filtered as SVGF does (Schied et al. 2017), four passes with taps 1, 2, 4 and 8 trace texels apart
+// on a 5x5 B3 spline. A neighbour counts by its distance from the eye (the same surface) and by how far its brightness
+// is from the texel's, measured in the texel's own spread: where the frames have settled (small spread) edges and
+// detail stay, where they have not (a place just come into view, the dots of a turn) the passes blur wide. The spread
+// goes along (weights squared). Pass 0 reads this frame's history and writes bounceRaw, 1 writes the history buffer
+// this frame read (free until the next frame), 2 bounceRaw, 3 that buffer again, where Spatial takes it.
+float4 AtrousRead(int2 texel, uint iteration)
+{
+    texel = clamp(texel, int2(0, 0), int2(traceSize) - 1);
+    if (iteration == 0) return parity == 0 ? bounceB[texel] : bounceA[texel];
+    if (iteration == 2) return parity == 0 ? bounceA[texel] : bounceB[texel];
+    return bounceRaw[texel];
+}
+
+void AtrousWrite(uint2 texel, uint iteration, float4 value)
+{
+    if (iteration == 0 || iteration == 2) bounceRaw[texel] = value;
+    else if (parity == 0) bounceA[texel] = value;
+    else bounceB[texel] = value;
+}
+
+[numthreads(8, 8, 1)]
+void Atrous(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= traceSize) || wantBounce == 0) return;
+    const uint iteration = atrousPass;
+    const int step = int(atrousStep);
+    const float4 centre = AtrousRead(int2(id.xy), iteration);
+    // This frame's history: .y the distance from the eye, .z the frames behind it
+    const float4 guide = parity == 0 ? historyB[id.xy] : historyA[id.xy];
+    if (guide.z <= 0) {
+        AtrousWrite(id.xy, iteration, centre);
+        return;
+    }
+    // The spread around the texel, a little smoothed so one noisy estimate does not decide
+    float spread = 0, spreadWeight = 0;
+    [unroll] for (int i = 0; i < 9; ++i) {
+        const int2 offset = int2(i % 3 - 1, i / 3 - 1);
+        const float k = (offset.x == 0 ? 2.0 : 1.0) * (offset.y == 0 ? 2.0 : 1.0);
+        spread += k * AtrousRead(int2(id.xy) + offset, iteration).a;
+        spreadWeight += k;
+    }
+    const float brightness = Luma(centre.rgb);
+    const float brightnessScale = 4 * sqrt(max(spread / spreadWeight, 0)) + 1e-3;
+    // A slanted surface's distance changes with the tap's spacing
+    const float distanceScale = (0.006 * guide.y + 1) * float(step);
+    static const float kernel[3] = {0.375, 0.25, 0.0625};
+    float3 sum = 0;
+    float weight = 0, variance = 0;
+    [unroll] for (int y = -2; y <= 2; ++y) {
+        [unroll] for (int x = -2; x <= 2; ++x) {
+            const int2 tap = int2(id.xy) + int2(x, y) * step;
+            if (any(tap < 0) || any(tap >= int2(traceSize))) continue;
+            const float4 neighbourGuide = parity == 0 ? historyB[tap] : historyA[tap];
+            if (neighbourGuide.z <= 0) continue;
+            const float4 value = AtrousRead(tap, iteration);
+            const float w = kernel[abs(x)] * kernel[abs(y)] * exp(-abs(neighbourGuide.y - guide.y) / distanceScale) *
+                exp(-abs(Luma(value.rgb) - brightness) / brightnessScale);
+            sum += w * value.rgb;
+            variance += w * w * value.a;
+            weight += w;
+        }
+    }
+    AtrousWrite(id.xy, iteration, weight > 0 ? float4(sum / weight, variance / (weight * weight)) : centre);
 }
 
 [numthreads(8, 8, 1)]
@@ -1322,7 +1410,8 @@ void Spatial(uint3 id : SV_DispatchThreadID)
         }
     }
     const float result = sum / max(weight, 1e-4);
-    const float3 bounce = bounceSum / max(bounceWeight, 1e-4);
+    // After Atrous the bounce is filtered already: its last pass wrote the history buffer this frame read
+    const float3 bounce = atrousStep != 0 ? (parity == 0 ? bounceA[id.xy] : bounceB[id.xy]).rgb : bounceSum / max(bounceWeight, 1e-4);
     occlusion[id.xy] = result;
     // The bounce's result goes where Show and the game read it: this frame's raw bounce is spent by now
     bounceRaw[id.xy] = float4(bounce, 0);
