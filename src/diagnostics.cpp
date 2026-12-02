@@ -814,7 +814,7 @@ bool PrepareScreenReflections(IDirect3DDevice9* device, const D3DSURFACE_DESC& d
 }
 
 void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* depth,
-    const float (&constants)[14][4], IDirect3DTexture9* nativeColor)
+    const float (&constants)[14][4])
 {
     cas.reflectionHealthy = false;
     if (!gbufferTargets.specularWritten) return;
@@ -838,7 +838,7 @@ void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source,
         BindSceneSampler(device, stage, reinterpret_cast<IDirect3DBaseTexture9*>(texture), filter, srgb);
     };
     auto* traced = RtReflectionToApply((desc.Width + 1) / 2, (desc.Height + 1) / 2);
-    bind(0, traced && nativeColor ? nativeColor : cas.input, D3DTEXF_LINEAR);
+    bind(0, cas.input, D3DTEXF_LINEAR);
     bind(1, depth, D3DTEXF_POINT);
     bind(2, nullptr, D3DTEXF_POINT);
     bind(6, gbufferTargets.textures[0], D3DTEXF_POINT, gbufferTargets.specularSrgb);
@@ -846,13 +846,16 @@ void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source,
     bind(8, gbufferTargets.textures[2], D3DTEXF_POINT, gbufferTargets.specularSrgb);
     const float gbuffer[4] = {1, 0, 0, 0};
     bind(9, traced, D3DTEXF_POINT);
-    const float settings[4] = {screenReflectionStrength, 850, traced ? 1.0f : 0.0f, 0};
+    // Keep the SSR trace identical in both modes. Only the composite consumes the DXR texture.
+    float settings[4] = {screenReflectionStrength, 850, 0, 0};
     IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 13);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbuffer, 1);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 15, settings, 1);
     result = DrawScenePass(device, cas.reflections[0], cas.reflectionSurface, (desc.Width + 1) / 2, (desc.Height + 1) / 2);
     if (SUCCEEDED(result)) result = original.SetRenderTarget(device, 0, source);
     if (SUCCEEDED(result)) {
+        settings[2] = traced ? 1.0f : 0.0f;
+        IDirect3DDevice9_SetPixelShaderConstantF(device, 15, settings, 1);
         bind(0, cas.input, D3DTEXF_POINT);
         result = original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(cas.reflectionTrace));
         if (SUCCEEDED(result)) result = DrawScenePass(device, cas.reflections[1], source, desc.Width, desc.Height);
@@ -3059,7 +3062,7 @@ fsr_live::Matrix indirectPreviousViewProjection{};
 bool indirectPreviousValid = false;
 bool indirectAppliedThisFrame = false;
 
-void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* nativeColor)
+void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source)
 {
     const bool indirectLighting = (indirectLightEnabled || occlusionEnabled) && live.packedDepth;
     const bool reflections = (screenReflectionsEnabled || (rtReflections && LiveActive())) && gbufferTargets.specularWritten;
@@ -3128,7 +3131,7 @@ void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source, IDi
                 constants[8][2] = live.jitterPixels[0];
                 constants[8][3] = live.jitterPixels[1];
             }
-            ApplyScreenReflections(device, source, depth, constants, nativeColor);
+            ApplyScreenReflections(device, source, depth, constants);
         }
     } catch (const std::runtime_error&) {
         return;
@@ -4057,7 +4060,8 @@ void LiveSceneEnd(IDirect3DDevice9* device)
     const bool takeOver = EffectsTakeOver();
     const bool bounce = indirectLightEnabled, occlusion = occlusionEnabled;
     if (takeOver) indirectLightEnabled = occlusionEnabled = false;
-    ApplySceneLighting(device, source, nativeColor);
+    cas.reflectionHealthy = false;
+    ApplySceneLighting(device, source);
     indirectLightEnabled = bounce;
     occlusionEnabled = occlusion;
     ApplyEffects(device, source);
@@ -4160,9 +4164,10 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     IDirect3DTexture9* rtShadows = RtShadowsForFrame(device);
     auto* reflectionNormals = (rtReflection || rtView == 5) && gbufferTargets.specularWritten ? gbufferTargets.textures[0] : nullptr;
     auto* reflectionSpecular = reflectionNormals ? gbufferTargets.textures[2] : nullptr;
+    auto* reflectionSource = (rtReflection || rtView == 5) && cas.reflectionHealthy ? cas.input : nullptr;
     live.bridge->Flush();
     const bool submitted = live.bridge->SubmitFrame(source, SceneDepth(), objectMotion, target, value,
-        {rtOcclusion, rtBounced, rtReflection, rtShadows}, reflectionNormals, nativeColor, reflectionSpecular);
+        {rtOcclusion, rtBounced, rtReflection, rtShadows}, reflectionNormals, nativeColor, reflectionSpecular, reflectionSource);
     RtCopied(submitted && rtOcclusion, submitted && rtBounced, submitted && rtReflection, submitted && rtShadows);
     if (scaled) IDirect3DSurface9_Release(target);
     if (!submitted) {
@@ -4192,7 +4197,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
         (rtShadows ? fsr_link::RtLampShadowsForGame : 0) | (rtLampLight ? fsr_link::RtLampLight : 0) |
         (reflectionNormals ? fsr_link::RtReflectionNormals : 0) |
         (reflectionNormals && gbufferTargets.specularSrgb ? fsr_link::RtReflectionNormalsSrgb : 0) |
-        (nativeColor ? fsr_link::RtNativeColor : 0);
+        (nativeColor ? fsr_link::RtNativeColor : 0) | (reflectionSource ? fsr_link::RtReflectionSource : 0);
     if (!live.helper.Post(fsr_link::Command::Evaluate)) {
         LiveFail("evaluate", live.helper.failure, static_cast<long>(live.helper.error));
         return;

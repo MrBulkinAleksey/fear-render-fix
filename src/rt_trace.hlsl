@@ -73,7 +73,7 @@ cbuffer Constants : register(b0)
     uint wantOcclusion;
     uint wantLampLight;
     uint reflectionNormalMode;
-    uint useNativeColor;
+    uint colorInputs; // bit 0: native bounce input, bit 1: lit SSR input
     uint shadowLightCount;
     uint reflectionHistoryValid;
     uint emitterCount;
@@ -94,6 +94,7 @@ ByteAddressBuffer surfaceNormals : register(t6);
 Texture2D<float4> reflectionNormals : register(t7);    // bytes from the D3D9 G-buffer, BGR
 ByteAddressBuffer materialData : register(t8);
 Texture2D<float4> nativeColor : register(t9);       // D3D9 scene before our lighting and effects, BGR
+Texture2D<float4> reflectionSource : register(t11); // exact BGR input to the SSR trace
 Texture2D<float4> reflectionSpecular : register(t10); // material's specular colour and gloss, BGR and alpha
 RWTexture2D<float> occlusion : register(u0);       // the denoised occlusion
 RWTexture2D<unorm float4> outputBgra : register(u1);
@@ -267,15 +268,16 @@ float TraceAny(RayDesc ray)
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : -1;
 }
 
-// SSR traces the native color copy when a DXR reflection is available. Use the same input here so
-// neither pre-HUD effects nor the previous reflection can feed back through a bright reflected hit.
-float3 SceneLight(int2 at)
+float3 SceneLight(int2 at, bool reflection)
 {
-    const float3 color = useNativeColor ? nativeColor[at].bgr : sceneColor[at].rgb;
+    float3 color;
+    if (reflection && (colorInputs & 2u)) color = reflectionSource[at].bgr;
+    else if (colorInputs & 1u) color = nativeColor[at].bgr;
+    else color = sceneColor[at].rgb;
     return color * color;
 }
 
-// The scene's light where a world point is visible. Reflections also fade this sample at the screen edge, and with a
+// The scene's light where a world point is visible. For reflections with a
 // spread (world units across the reflected lobe at the hit) average the pixels around it as SSR does: four taps at that
 // radius in pixels (at most 10) on the same surface, the centre counted twice.
 float LightAt(float3 world, float3 eye, bool reflection, float spread, out float3 light)
@@ -293,7 +295,7 @@ float LightAt(float3 world, float3 eye, bool reflection, float spread, out float
     const float expected = length(world - eye);
     const float tolerance = reflection ? max(2, 0.01 * expected) : 0.03 * expected + 4;
     if (!valid || abs(length(seen - eye) - expected) > tolerance) return 0;
-    light = SceneLight(at);
+    light = SceneLight(at, reflection);
     const float radius = reflection ? min(10.0, spread * length(worldToClip[1].xyz) * renderSize.y / clip.w) : 0;
     [branch] if (radius >= 0.75) {
         float3 sum = light * 2;
@@ -305,13 +307,14 @@ float LightAt(float3 world, float3 eye, bool reflection, float spread, out float
             bool tapValid;
             const float3 tapSeen = WorldAt(tap, tapValid);
             const float w = tapValid ? saturate(1 - abs(length(tapSeen - eye) - expected) / max(4, 0.015 * expected)) : 0;
-            sum += SceneLight(tap) * w;
+            sum += SceneLight(tap, true) * w;
             weight += w;
         }
         light = sum / weight;
     }
-    const float2 edge = 0.5 - abs((pixel + 0.5) / renderSize - 0.5);
-    return reflection ? smoothstep(0, 0.075, min(edge.x, edge.y)) : 1;
+    // The composite already fades SSR confidence at the viewport edge. A depth-matched DXR hit
+    // there still has a measured color, including at the last visible pixel.
+    return 1;
 }
 
 // The texel indexes the low 20 bits of the key. Its 13-bit tag carries all remaining bits plus an empty sentinel,
@@ -496,7 +499,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     const uint table = reflection ? 1 : 0;
     float confidence = visible;
     float3 measured = shown * visible;
-    if (useNativeColor && surface.level) {
+    if ((colorInputs & 1u) && surface.level) {
         const float3 cellPosition = world / 6;
         const int3 cell = int3(round(cellPosition));
         const uint key = RadianceKey(cell, surface);
@@ -521,12 +524,14 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     }
     const float falloff = 1 - smoothstep(ray.TMax * 0.8, ray.TMax, hit);
     const uint emissive = surface.material.z >> 16;
+    if (reflection && confidence >= 0.999) return measured;
     if (confidence >= 0.999 && !emissive) return ExpandRadiance(measured, 0.25) * falloff;
     const uint diffuse = surface.material.z & 0xffffu;
     const float2 uv = surface.material.z ? SurfaceUv(surface) : 0;
-    const float3 emission = emissive ? ExpandRadiance(SampleMaterial(emissive, 0, uv, true), 0) : 0;
+    const float3 emitterColor = emissive ? SampleMaterial(emissive, 0, uv, true) : 0;
+    const float3 emission = reflection ? emitterColor : ExpandRadiance(emitterColor, 0);
     const float3 observed = ExpandRadiance(measured / max(confidence, 1e-4), 0.25);
-    float3 light = max(observed, emission) * confidence;
+    float3 light = reflection ? measured : max(observed, emission) * confidence;
     if (confidence < 1) {
         float3 rebuilt = 0;
         const uint ambient = reflection ? surface.material.w : 0;
@@ -539,7 +544,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
             }
             if (wantLampLight != 0) rebuilt += LampRadiance(world, surface.normal, albedo, reflection);
         }
-        light += (saturate(rebuilt) + emission) * (1 - confidence);
+        light += (reflection ? saturate(rebuilt + emission) : saturate(rebuilt) + emission) * (1 - confidence);
     }
     // Sample listed emitters explicitly. Keep the rest of the hit's radiance in the hemisphere estimator.
     if (!reflection && any(emission > 0)) {
@@ -550,7 +555,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
             break;
         }
     }
-    return light * falloff;
+    return reflection ? light : light * falloff;
 }
 
 float3 SampleEmitter(float3 origin, float3 normal, inout uint state)
@@ -685,7 +690,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     // lacks it (characters out of the scene, the weapon in hand).
     const float distance = length(position - eye);
     const float3 forward = (position - eye) / distance;
-    const bool observeRadiance = (wantReflection || wantBounce) && useNativeColor &&
+    const bool observeRadiance = (wantReflection || wantBounce) && (colorInputs & 1u) &&
         ((id.x & 1) | ((id.y & 1) << 1)) == (frame & 3);
     HitSurface primary;
     float hit;
@@ -706,8 +711,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 surface = onScene ? eye + forward * hit : position;
     if (observeRadiance && primary.level && abs(hit - distance) <= max(2, 0.01 * distance)) {
         const uint key = RadianceKey(int3(round(surface / 6)), primary);
-        StoreRadiance(key, SceneLight(pixel), 0);
-        StoreRadiance(key, SceneLight(pixel), 1);
+        StoreRadiance(key, SceneLight(pixel, false), 0);
+        StoreRadiance(key, SceneLight(pixel, true), 1);
     }
 
     const float3 tangentSeed = abs(normal.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);

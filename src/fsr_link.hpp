@@ -16,7 +16,7 @@
 namespace fsr_link {
 
 constexpr std::uint32_t Magic = 0x314b4c46; // FLK1, little endian
-constexpr std::uint32_t Version = 12;
+constexpr std::uint32_t Version = 13;
 
 enum class Command : std::uint32_t { None, Configure, Evaluate, Shutdown };
 enum class Status : std::uint32_t { Pending, Ok, Failed };
@@ -26,7 +26,7 @@ enum class Status : std::uint32_t { Pending, Ok, Failed };
 // R16G16B16A16_FLOAT. Occlusion, Bounce and Reflection are
 // half resolution with view depth in alpha. LampShadows holds four radial depth maps in a fixed-size cube atlas.
 enum Texture : unsigned {
-    Color, PackedDepth, ObjectMotion, ReflectionNormals, ReflectionSpecular, NativeColor,
+    Color, PackedDepth, ObjectMotion, ReflectionNormals, ReflectionSpecular, NativeColor, ReflectionSource,
     Output, Occlusion, Bounce, Reflection, LampShadows, TextureCount
 };
 constexpr unsigned LightingTextures = TextureCount - Occlusion;
@@ -41,6 +41,7 @@ constexpr std::uint32_t RtLampLight = 128;
 constexpr std::uint32_t RtReflectionNormals = 256;
 constexpr std::uint32_t RtReflectionNormalsSrgb = 512;
 constexpr std::uint32_t RtNativeColor = 1024;
+constexpr std::uint32_t RtReflectionSource = 2048; // SSR input after scene lighting, before reflections and effects
 
 struct Shared {
     // Written once by the game before the helper starts
@@ -84,7 +85,7 @@ struct Shared {
 // The same layout in the 32-bit plugin and the 64-bit helper
 static_assert(offsetof(Shared, fenceValue) == 56 && offsetof(Shared, camera) == 64);
 static_assert(offsetof(Shared, responseSerial) == 180 && offsetof(Shared, textureHandles) == 192);
-static_assert(offsetof(Shared, message) == 296 && offsetof(Shared, jitterX) == 552 && offsetof(Shared, objectMotion) == 560 &&
-    sizeof(Shared) == 568);
+static_assert(offsetof(Shared, message) == 304 && offsetof(Shared, jitterX) == 560 && offsetof(Shared, objectMotion) == 568 &&
+    sizeof(Shared) == 576);
 
 } // namespace fsr_link

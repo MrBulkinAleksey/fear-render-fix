@@ -111,7 +111,7 @@ public:
         std::uint32_t width, std::uint32_t height, const TraceSettings& settings, ID3D12Resource* gameOcclusion = nullptr,
         ID3D12Resource* gameBounce = nullptr, ID3D12Resource* gameReflection = nullptr, ID3D12Resource* gameShadows = nullptr,
         ID3D12Resource* reflectionNormals = nullptr, ID3D12Resource* nativeColor = nullptr,
-        ID3D12Resource* reflectionSpecular = nullptr)
+        ID3D12Resource* reflectionSpecular = nullptr, ID3D12Resource* reflectionSource = nullptr)
     {
         if (!built_ || !depth || !color || !width || !height) return false;
         const std::uint32_t traceWidth = (width + 1) / 2, traceHeight = (height + 1) / 2;
@@ -178,6 +178,11 @@ public:
             ReadView(color, DXGI_FORMAT_R8G8B8A8_UNORM, ColorRead);
             colorView_ = color;
         }
+        const bool reflectionSourceChanged = bool(reflectionSource) != bool(reflectionSourceView_);
+        if (reflectionSource != reflectionSourceView_) {
+            ReadView(reflectionSource, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionSourceRead);
+            reflectionSourceView_ = reflectionSource;
+        }
         if (nativeColor != nativeColorView_) {
             ReadView(nativeColor, DXGI_FORMAT_R8G8B8A8_UNORM, NativeColorRead);
             nativeColorView_ = nativeColor;
@@ -220,15 +225,15 @@ public:
         constants.wantOcclusion = settings.occlusion;
         constants.wantLampLight = settings.lampLight;
         constants.reflectionNormalMode = reflectionNormals && reflectionSpecular ? (settings.reflectionNormalsSrgb ? 2 : 1) : 0;
-        constants.useNativeColor = useNativeColor;
+        constants.colorInputs = (useNativeColor ? 1u : 0u) | (reflectionSource ? 2u : 0u);
         constants.shadowLightCount = settings.shadowLightCount;
-        constants.reflectionHistoryValid = settings.historyValid && reflectionKept_ && !fresh && !colorChanged;
+        constants.reflectionHistoryValid = settings.historyValid && reflectionKept_ && !fresh && !colorChanged && !reflectionSourceChanged;
         reflectionKept_ = settings.reflection && settings.view != 3;
         std::copy_n(settings.previousJitter, 2, constants.previousJitter);
         constants.emitterCount = settings.bounce ? activeEmitterCount_ : 0;
         std::copy_n(activeEmitters_.begin(), constants.emitterCount, constants.emitters);
         const bool cacheRadiance = (settings.reflection || settings.bounce) && useNativeColor;
-        const bool clearRadiance = cacheRadiance && (!reflectionRadianceValid_ || !settings.historyValid || fresh);
+        const bool clearRadiance = cacheRadiance && (!reflectionRadianceValid_ || !settings.historyValid || fresh || reflectionSourceChanged);
         std::memcpy(constants.lights, settings.lights, sizeof(constants.lights));
         for (unsigned i = 0; i < constants.lightCount; ++i) {
             auto& light = constants.lights[i];
@@ -533,7 +538,7 @@ private:
         std::uint32_t wantOcclusion;
         std::uint32_t wantLampLight;
         std::uint32_t reflectionNormalMode;
-        std::uint32_t useNativeColor;
+        std::uint32_t colorInputs;
         std::uint32_t shadowLightCount;
         std::uint32_t reflectionHistoryValid;
         std::uint32_t emitterCount;
@@ -555,11 +560,11 @@ private:
     // The table rt_trace.hlsl reads: t1 depth, t2 scene, then u0 occlusion, u1 output, u2 raw, u3 and u4 the
     // histories, u5 the game's occlusion, u6 raw bounce, u7 and u8 its histories, u9 the game's bounce
     enum Descriptor : unsigned { DepthRead, ColorRead, AlphaInfoRead, AlphaUvRead, AlphaTexelsRead, NormalRead, ReflectionNormalRead,
-        MaterialRead, NativeColorRead, ReflectionSpecularRead,
+        MaterialRead, NativeColorRead, ReflectionSpecularRead, ReflectionSourceRead,
         OcclusionWrite, OutputWrite, RawWrite, HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce,
         ReflectionRaw, GameReflection, GameShadows, ReflectionRadiance, ReflectionGuide, ReflectionHistoryA, ReflectionHistoryB,
         ReflectionGeometryA, ReflectionGeometryB, DescriptorCount };
-    static constexpr unsigned ReadDescriptors = ReflectionSpecularRead + 1;
+    static constexpr unsigned ReadDescriptors = ReflectionSourceRead + 1;
 
     void CreateTracing()
     {
@@ -612,6 +617,7 @@ private:
         ReadView(nullptr, DXGI_FORMAT_R32_FLOAT, DepthRead);
         ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ColorRead);
         ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionNormalRead);
+        ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionSourceRead);
         ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, NativeColorRead);
         ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionSpecularRead);
         WriteView(nullptr, DXGI_FORMAT_R16_FLOAT, OcclusionWrite);
@@ -760,6 +766,7 @@ private:
     ID3D12Resource* reflectionSpecularView_ = nullptr;
     ID3D12Resource* colorView_ = nullptr;
     ID3D12Resource* nativeColorView_ = nullptr;
+    ID3D12Resource* reflectionSourceView_ = nullptr;
 
     struct Bottom {
         ComPtr<ID3D12Resource> result;
