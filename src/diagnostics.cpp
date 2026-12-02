@@ -5160,7 +5160,7 @@ struct RtLink {
         rt_scene::Instance instance;
         std::uint64_t lastFrame = 0, lastPose = 0; // skin payloads it was last drawn in and its pose last sent in
         std::uint64_t lastDepthFrame = 0;          // the prop frame it was last drawn in (PropDepth's numbering)
-        double poseSum = 0;                        // its bones summed, to see it at rest
+        std::vector<float> bones;                  // its last bones, to see it at rest
         unsigned still = 0, missed = 0;
         bool posedStill = false;                   // the pose sent last was a resting one
     };
@@ -6034,12 +6034,15 @@ void RtWritePayload()
                 match = std::ptrdiff_t(bodies.size() - 1);
             }
             auto& body = bodies[std::size_t(match)];
-            // Still when the bones did not change: a dead body comes to rest; its pose then need not go again
-            double poseSum = 0;
-            for (std::uint32_t r = 0; r < instance.boneRegisters; ++r)
-                for (unsigned c = 0; c < 4; ++c) poseSum += bones[r][c];
-            body.still = std::abs(poseSum - body.poseSum) <= 1e-3 * (1 + std::abs(poseSum)) ? body.still + 1 : 0;
-            body.poseSum = poseSum;
+            // Still when no bone value changed by more than 1e-4: a dead body's ragdoll comes to rest exactly, while a
+            // living character's idle animation (breathing, a sitting enemy) moves them by more. A sum of all bones with
+            // a tolerance relative to it hid that and could take a sitting enemy for a body
+            const std::size_t boneValues = std::size_t(instance.boneRegisters) * 4;
+            bool same = body.bones.size() == boneValues;
+            for (std::size_t v = 0; v < boneValues && same; ++v) same = std::abs(bones[v / 4][v % 4] - body.bones[v]) <= 1e-4f;
+            body.still = same ? body.still + 1 : 0;
+            body.bones.resize(boneValues);
+            for (std::size_t v = 0; v < boneValues; ++v) body.bones[v] = bones[v / 4][v % 4];
             body.instance = instance;
             body.lastFrame = payload;
             body.lastDepthFrame = rtLink.propFrame + 1; // the prop frame this payload counts, the depth readback's numbering
@@ -6095,11 +6098,11 @@ void RtWritePayload()
         else moving.emplace_back(&instance, key);
     }
     rtLink.lastSkinned = skinnedSent;
-    // Bodies not drawn this payload: one at rest for a second's worth of payloads (dead) stays in its last pose, as
+    // Bodies not drawn this payload: one at rest for 90 payloads (dead) stays in its last pose, as
     // the props do, so reflections show the bodies of a fight out of view; it goes once its place is in sight but the
     // game does not draw it (taken away, gibbed). One that moved lately (a living character) goes after a few payloads
     {
-        constexpr unsigned BodyRestPayloads = 30, BodyMissFrames = 10;
+        constexpr unsigned BodyRestPayloads = 90, BodyMissFrames = 10;
         const auto& depth = propDepth;
         std::erase_if(rtLink.bodies, [&](auto& body) {
             if (body.lastFrame == payload) return false;
