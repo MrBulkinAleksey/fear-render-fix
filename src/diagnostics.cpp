@@ -5029,6 +5029,19 @@ struct RtLink {
         bool Kept() const { return !moving && frames >= 3 && lastSeen - firstSeen >= 125; }
     };
     std::vector<LevelLight> levelLights;
+    // Rigid objects that are not the level's own (chairs, crates, props): the depth pass draws them only while they
+    // are in view, so each is kept, at its last place, for as long as the level stays; one drawn again near its place
+    // follows (pushed, falling); one whose place is well in view but not drawn for PropMissFrames frames is gone
+    struct Prop {
+        rt_scene::Instance instance;
+        std::uint64_t key = 0;
+        std::uint64_t lastFrame = 0;
+        unsigned missed = 0;
+        bool nearEye = false; // drawn within 80 units of the eye (the weapon in hand): kept only while drawn
+    };
+    std::vector<Prop> props;
+    std::uint64_t propFrame = 0;
+    unsigned propsRemoved = 0;
     std::vector<std::uint32_t> freeLightSlots;
     std::uint32_t nextLightSlot = 1, lightGeneration = 0;
     std::uint64_t lightFrame = 0;
@@ -5469,6 +5482,7 @@ void RtWritePayload()
         rtLink.emissiveGeometry.clear();
         rtLink.textureCacheBytes = 0;
         rtLink.levelLights.clear();
+        rtLink.props.clear();
         rtLink.freeLightSlots.clear();
         rtLink.nextLightSlot = 1;
         for (auto& light : rtFrameLights) light.texture = 0;
@@ -5594,10 +5608,76 @@ void RtWritePayload()
         exact.objectToWorld[0][0] = exact.objectToWorld[1][1] = exact.objectToWorld[2][2] = 1;
         place(exact, key, true);
     }
-    for (const auto& [instance, key] : moving)
-        if (have(*instance, key)) {
-            QueueRtMaterial(*instance, key, store);
-            place(*instance, key);
+    // This frame's rigid objects into the kept props: in the very place (same geometry, within a unit), else following
+    // one of the same geometry drawn the frame before within 64 units, else new
+    auto& props = rtLink.props;
+    const auto frame = ++rtLink.propFrame;
+    const auto origin = [](const rt_scene::Instance& instance) {
+        return std::array<float, 3>{instance.objectToWorld[0][3], instance.objectToWorld[1][3], instance.objectToWorld[2][3]};
+    };
+    const auto distanceSquared = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
+        float sum = 0;
+        for (unsigned i = 0; i < 3; ++i) sum += (a[i] - b[i]) * (a[i] - b[i]);
+        return sum;
+    };
+    std::vector<std::ptrdiff_t> propOf(moving.size(), -1);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (std::size_t m = 0; m < moving.size(); ++m) {
+            if (propOf[m] >= 0) continue;
+            const auto& [instance, key] = moving[m];
+            const auto at = origin(*instance);
+            float best = pass == 0 ? 1.0f : 64.0f * 64.0f;
+            for (std::size_t p = 0; p < props.size(); ++p) {
+                if (props[p].key != key || props[p].lastFrame == frame || (pass == 1 && props[p].lastFrame + 1 != frame)) continue;
+                const float distance = distanceSquared(origin(props[p].instance), at);
+                if (distance <= best) {
+                    best = distance;
+                    propOf[m] = std::ptrdiff_t(p);
+                }
+            }
+            if (propOf[m] >= 0) props[std::size_t(propOf[m])].lastFrame = frame;
+        }
+    }
+    const std::array<float, 3> lastEye{float(rtLink.lastEye[0]), float(rtLink.lastEye[1]), float(rtLink.lastEye[2])};
+    for (std::size_t m = 0; m < moving.size(); ++m) {
+        const auto& [instance, key] = moving[m];
+        const bool nearEye = rtLink.lastEyeKnown && distanceSquared(origin(*instance), lastEye) < 80.0f * 80.0f;
+        if (propOf[m] < 0) {
+            if (props.size() >= 4096) continue;
+            props.push_back({*instance, key, frame, 0, nearEye});
+            continue;
+        }
+        auto& prop = props[std::size_t(propOf[m])];
+        prop.instance = *instance;
+        prop.missed = 0;
+        prop.nearEye = nearEye;
+    }
+    // A kept prop whose place is well in view (within 15 m, inside the middle of the frame) but which the game did
+    // not draw: counted, and dropped after PropMissFrames such frames
+    constexpr unsigned PropMissFrames = 10;
+    try {
+        const auto viewProjection = fsr_live::RecoverCamera(live.camera).viewProjection;
+        std::erase_if(props, [&](auto& prop) {
+            if (prop.lastFrame == frame) return false;
+            if (prop.nearEye) return true;
+            const auto at = origin(prop.instance);
+            double clip[4]{};
+            for (unsigned row = 0; row < 4; ++row)
+                clip[row] = viewProjection[row][0] * at[0] + viewProjection[row][1] * at[1] + viewProjection[row][2] * at[2] +
+                    viewProjection[row][3];
+            const bool inView = clip[3] > 50 && clip[3] < 1500 && std::abs(clip[0]) < 0.8 * clip[3] && std::abs(clip[1]) < 0.8 * clip[3];
+            if (inView && ++prop.missed >= PropMissFrames) {
+                ++rtLink.propsRemoved;
+                return true;
+            }
+            return false;
+        });
+    } catch (const std::runtime_error&) {
+    }
+    for (const auto& prop : props)
+        if (have(prop.instance, prop.key)) {
+            QueueRtMaterial(prop.instance, prop.key, store);
+            place(prop.instance, prop.key);
         }
 
     std::memcpy(rtLink.view + rt_link::GeometryOffset, rtLink.geometry.data(), rtLink.geometry.size());
@@ -6137,6 +6217,7 @@ void RtSceneEndFrame()
             })), header.emitterCount, rtLink.sentTextures.size(),
             static_cast<unsigned>(std::count_if(header.lights, header.lights + header.lightCount,
                 [](const auto& light) { return light.texture != 0; })), message);
+        Log("status stage=rt-props kept=%zu removed=%u", rtLink.props.size(), rtLink.propsRemoved);
         Log("status stage=rt-lights registry=%zu kept=%u moving=%zu sent=%u sent_drawn=%u sent_registry=%u radius=%.0f "
             "moved_ever=%u free_slots=%zu next_slot=%u",
             rtLink.levelLights.size(), rtLink.lightsKept,
