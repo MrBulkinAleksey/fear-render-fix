@@ -673,8 +673,16 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
         const float3 cellPosition = world / 6;
         const int3 cell = int3(round(cellPosition));
         const uint key = RadianceKey(cell, surface);
+        // The reflections' table keeps the light falling on a cell (the screen's colour over the hit's own albedo), not
+        // the colour: read back times the albedo where the ray lands, a reflection off screen keeps its texture. As
+        // colour, a 6-unit cell gave whole patches one flat tone and a mirror-like partition showed a smear
+        float3 albedo = 1;
+        if (reflection) {
+            const uint diffuse = surface.material.z & 0xffffu;
+            albedo = max(diffuse && surface.material.z ? SampleMaterial(diffuse, 0, SurfaceUv(surface), true) : 0.18, 0.04);
+        }
         if (visible >= 0.6) {
-            if (reflection) StoreRadiance(key, shown, table);
+            if (reflection) StoreRadiance(key, min(shown / albedo, 64.0), table);
             measured = shown;
             confidence = 1;
         } else {
@@ -691,7 +699,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
                 weight = ReadRadiance(RadianceKey(cell + neighbour, surface), table, cached) ? 0.6 : 0;
             }
             weight *= 1 - visible;
-            measured += cached * weight;
+            measured += cached * albedo * weight;
             confidence += weight;
         }
     }
