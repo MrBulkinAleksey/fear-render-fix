@@ -432,8 +432,15 @@ void CubeCoordinates(float3 direction, out uint face, out float2 uv)
 float3 ProjectedColor(PointLight light, float3 world)
 {
     if (light.type == 0) return light.color;
-    if (light.texture == 0) return 0;
     const float4 worldPosition = float4(world, 1);
+    if (light.texture == 0) {
+        // No projector image (an engine lamp the game has not drawn yet): a cube its plain colour, a spot a cone that
+        // fades over the outer quarter
+        if (light.type != 1) return light.color;
+        const float4 projected = mul(light.projection, worldPosition);
+        if (projected.w <= 1e-4 || dot(light.nearPlane, worldPosition) < 0) return 0;
+        return light.color * saturate((1 - length(projected.xy / projected.w * 2 - 1)) * 4);
+    }
     const float4 projected = mul(light.projection, worldPosition);
     if (light.type == 1) {
         if (projected.w <= 1e-4 || dot(light.nearPlane, worldPosition) < 0) return 0;

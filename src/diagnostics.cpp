@@ -5051,6 +5051,7 @@ struct RtLink {
         unsigned frames = 0;           // frames it was drawn in
         bool moving = false;
         ULONGLONG lastMoved = 0;       // when it was last followed to a new place
+        bool engine = false;           // read from the engine's lamp objects, not yet drawn by the game
         bool Kept() const { return !moving && frames >= 3 && lastSeen - firstSeen >= 125; }
     };
     std::vector<LevelLight> levelLights;
@@ -5072,6 +5073,7 @@ struct RtLink {
     unsigned skinNoWorld = 0, skinNoBones = 0, skinExtract = 0, skinBudget = 0, skinSent = 0;
     std::vector<std::uint32_t> freeLightSlots;
     std::uint32_t nextLightSlot = 1, lightGeneration = 0;
+    unsigned engineGeneration = 0, engineEpoch = 0;
     std::uint64_t lightFrame = 0;
     double lastEye[3]{};
     bool lastEyeKnown = false;
@@ -5310,6 +5312,116 @@ HANDLE RtSceneMapping()
     return rtLink.mapping;
 }
 
+// An engine lamp as the rays take one: no projector image until the game draws it (rt_trace.hlsl ProjectedColor then
+// gives a spot a soft cone and a cube its plain colour). A spot's projector maps its cone, full angles across and up,
+// onto 0 to 1 along its rotation's x and y with (0, 0, 1) its direction
+rt_link::Light EngineLight(const light_scan::EngineLamp& lamp)
+{
+    rt_link::Light light{};
+    std::copy_n(lamp.position, 3, light.position);
+    light.inverseRadius = 1.0f / lamp.radius;
+    std::copy_n(lamp.color, 3, light.color);
+    light.type = lamp.type;
+    const auto turn = [&](const std::array<float, 3>& v) {
+        const float x = lamp.rotation[0], y = lamp.rotation[1], z = lamp.rotation[2], w = lamp.rotation[3];
+        const float tx = 2 * (y * v[2] - z * v[1]), ty = 2 * (z * v[0] - x * v[2]), tz = 2 * (x * v[1] - y * v[0]);
+        return std::array<float, 3>{v[0] + w * tx + (y * tz - z * ty), v[1] + w * ty + (z * tx - x * tz), v[2] + w * tz + (x * ty - y * tx)};
+    };
+    const auto right = turn({1, 0, 0}), up = turn({0, 1, 0}), forward = turn({0, 0, 1});
+    const auto row = [&](float (&out)[4], const std::array<float, 3>& axis) {
+        out[0] = axis[0];
+        out[1] = axis[1];
+        out[2] = axis[2];
+        out[3] = -(axis[0] * lamp.position[0] + axis[1] * lamp.position[1] + axis[2] * lamp.position[2]);
+    };
+    if (lamp.type == rt_link::Spot) {
+        const float across = 0.5f / std::tan(std::clamp(lamp.cone[0], 0.1f, 3.0f) * 0.5f);
+        const float upward = 0.5f / std::tan(std::clamp(lamp.cone[1], 0.1f, 3.0f) * 0.5f);
+        std::array<float, 3> u{}, v{};
+        for (unsigned i = 0; i < 3; ++i) {
+            u[i] = across * right[i] + 0.5f * forward[i];
+            v[i] = -upward * up[i] + 0.5f * forward[i];
+        }
+        row(light.projection[0], u);
+        row(light.projection[1], v);
+        row(light.projection[2], forward);
+        row(light.projection[3], forward);
+        row(light.nearPlane, forward);
+    } else {
+        row(light.projection[0], right);
+        row(light.projection[1], up);
+        row(light.projection[2], forward);
+        light.projection[3][3] = 1;
+    }
+    return light;
+}
+
+// The engine lamp reader's latest list into the registry: a lamp the registry knows from the game's draws (same kind,
+// within 2 units, any radius: the game draws one lamp at several radii) is left to them; the others are kept lamps
+// from the start of the level, followed when they move and dropped when they go
+void SyncEngineLights(ULONGLONG now)
+{
+    auto& registry = rtLink.levelLights;
+    if (rtLink.engineEpoch != rtLink.epoch) {
+        rtLink.engineEpoch = rtLink.epoch;
+        light_scan::engine::censusWanted.store(true, std::memory_order_relaxed);
+    }
+    const unsigned generation = light_scan::engine::generation.load(std::memory_order_acquire);
+    if (generation == rtLink.engineGeneration) return;
+    rtLink.engineGeneration = generation;
+    std::vector<light_scan::EngineLamp> lamps;
+    {
+        std::lock_guard lock(light_scan::engine::mutex);
+        lamps = light_scan::engine::lamps;
+    }
+    const auto sameSpot = [](const float* a, const float* b) {
+        return std::abs(a[0] - b[0]) < 2 && std::abs(a[1] - b[1]) < 2 && std::abs(a[2] - b[2]) < 2;
+    };
+    std::vector<bool> touched(registry.size(), false);
+    for (const auto& lamp : lamps) {
+        bool drawn = false;
+        std::ptrdiff_t own = -1;
+        for (std::size_t j = 0; j < registry.size(); ++j) {
+            const auto& entry = registry[j];
+            if (entry.light.type != lamp.type || !sameSpot(entry.light.position, lamp.position)) continue;
+            if (!entry.engine) drawn = true;
+            else if (std::abs(1.0f / entry.light.inverseRadius - lamp.radius) < 1) own = std::ptrdiff_t(j);
+        }
+        if (drawn) continue;
+        auto light = EngineLight(lamp);
+        if (own >= 0) {
+            auto& entry = registry[std::size_t(own)];
+            light.slot = entry.slot;
+            light.generation = entry.generation;
+            entry.light = light;
+            entry.lastSeen = now;
+            touched[std::size_t(own)] = true;
+            continue;
+        }
+        std::uint32_t slot = 0;
+        if (!rtLink.freeLightSlots.empty()) {
+            slot = rtLink.freeLightSlots.back();
+            rtLink.freeLightSlots.pop_back();
+        } else if (rtLink.nextLightSlot <= rt_link::LightSlots) {
+            slot = rtLink.nextLightSlot++;
+        } else {
+            continue;
+        }
+        light.slot = slot;
+        light.generation = ++rtLink.lightGeneration;
+        RtLink::LevelLight entry{light, slot, light.generation, now - 1000, now, 0, 3, false};
+        entry.engine = true;
+        registry.push_back(entry);
+        touched.push_back(true);
+    }
+    // Engine lamps no longer in the list (gone with their object, or now drawn: the draws' entry has them)
+    for (std::size_t j = registry.size(); j-- > 0;) {
+        if (!registry[j].engine || touched[j]) continue;
+        rtLink.freeLightSlots.push_back(registry[j].slot);
+        registry.erase(registry.begin() + std::ptrdiff_t(j));
+    }
+}
+
 // The frame's lamps into the level registry, and the lamps for the rays into candidates: first those the game drew
 // this frame (LightDrawn), then, with LampLight, the kept lamps whose reach comes within LightRadius of the eye and the
 // moving or brief ones for a few seconds after their last draw, fading. Gives the count drawn.
@@ -5319,6 +5431,10 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
     const auto frame = ++rtLink.lightFrame;
     const ULONGLONG now = GetTickCount64();
     constexpr ULONGLONG hold = 1000, expire = 3000;
+    if (rtLampLight) {
+        light_scan::engine::Start();
+        SyncEngineLights(now);
+    }
     std::erase_if(registry, [&](const auto& entry) {
         if (entry.Kept() || now - entry.lastSeen < expire) return false;
         rtLink.freeLightSlots.push_back(entry.slot);
@@ -5407,6 +5523,7 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
         entry.lastSeen = now;
         entry.lastFrame = frame;
         ++entry.frames;
+        entry.engine = false;
         // A lamp that stopped swinging and stayed put for two seconds is kept again where it hangs
         if (entry.moving && now - entry.lastMoved >= 2000) entry.moving = false;
         candidates.push_back(light);
@@ -5435,6 +5552,17 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
         }
         candidates.push_back(light);
     }
+    // Only rt_link::MaxLights go: the drawn ones first, then the kept ones whose reach comes nearest the eye (the engine's
+    // lamps add a hundred or more over a level)
+    if (eye)
+        std::sort(candidates.begin() + std::ptrdiff_t(drawn), candidates.end(), [&](const auto& a, const auto& b) {
+            const auto reach = [&](const rt_link::Light& light) {
+                double sum = 0;
+                for (unsigned axis = 0; axis < 3; ++axis) sum += (light.position[axis] - eye[axis]) * (light.position[axis] - eye[axis]);
+                return std::sqrt(sum) - 1.0 / light.inverseRadius;
+            };
+            return reach(a) < reach(b);
+        });
     return drawn;
 }
 
@@ -6432,12 +6560,15 @@ void RtSceneEndFrame()
         Log("status stage=rt-props kept=%zu removed=%u hidden=%u depth_reads=%u depth_busy=%u", rtLink.props.size(), rtLink.propsRemoved,
             rtLink.propsHidden, propDepth.reads, propDepth.busy);
         Log("status stage=rt-lights registry=%zu kept=%u moving=%zu sent=%u sent_drawn=%u sent_registry=%u radius=%.0f "
-            "moved_ever=%u free_slots=%zu next_slot=%u",
+            "moved_ever=%u free_slots=%zu next_slot=%u engine=%zu engine_objects=%u engine_censuses=%u",
             rtLink.levelLights.size(), rtLink.lightsKept,
             static_cast<std::size_t>(std::count_if(rtLink.levelLights.begin(), rtLink.levelLights.end(),
                 [](const auto& entry) { return entry.moving; })),
             rtLink.lightsSent, rtLink.lightsDrawnSent, rtLink.lightsSent - rtLink.lightsDrawnSent, rtLightRadius,
-            rtLink.lightsMoved, rtLink.freeLightSlots.size(), rtLink.nextLightSlot);
+            rtLink.lightsMoved, rtLink.freeLightSlots.size(), rtLink.nextLightSlot,
+            static_cast<std::size_t>(std::count_if(rtLink.levelLights.begin(), rtLink.levelLights.end(),
+                [](const auto& entry) { return entry.engine; })),
+            light_scan::engine::objects.load(std::memory_order_relaxed), light_scan::engine::censuses.load(std::memory_order_relaxed));
     } else if (rtLink.failed) {
         Log("status stage=rt-link failed=1");
     }

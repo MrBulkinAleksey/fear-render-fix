@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <new>
 #include <set>
 #include <string>
@@ -81,8 +82,11 @@ using Set = std::set<K, std::less<K>, ArenaAllocator<K>>;
 template <class K, class V>
 using Map = std::map<K, V, std::less<K>, ArenaAllocator<std::pair<const K, V>>>;
 
-// The search thread's stack, also left out
+// The search thread's stack, also left out, and the engine lamp reader's
 inline std::uintptr_t scanStack = 0;
+inline std::uintptr_t engineStack = 0;
+// Whoever walks memory with the arena holds it: the search and the engine lamp reader's census
+inline std::mutex arenaMutex;
 
 struct Lamp {
     float position[3];
@@ -150,7 +154,7 @@ inline Vector<Region> Regions()
             access != PAGE_EXECUTE_READWRITE && access != PAGE_EXECUTE_WRITECOPY) continue;
         const auto allocation = reinterpret_cast<std::uintptr_t>(memory.AllocationBase);
         if ((own && allocation == own) || allocation == reinterpret_cast<std::uintptr_t>(arena.base) ||
-            (scanStack && allocation == scanStack)) continue;
+            (scanStack && allocation == scanStack) || (engineStack && allocation == engineStack)) continue;
         regions.push_back({base, memory.RegionSize, allocation, memory.Type, memory.Protect});
     }
     return regions;
@@ -607,8 +611,9 @@ inline DWORD WINAPI Thread(LPVOID parameter)
     MEMORY_BASIC_INFORMATION stack{};
     if (VirtualQuery(&stack, &stack, sizeof(stack)) == sizeof(stack))
         scanStack = reinterpret_cast<std::uintptr_t>(stack.AllocationBase);
-    arena.used = 0;
     bool failed = false;
+    std::lock_guard lock(arenaMutex);
+    arena.used = 0;
     try {
         // The job's own copies are in the search too
         job->exclude.push_back({reinterpret_cast<std::uintptr_t>(job->lamps.data()),
@@ -626,6 +631,125 @@ inline DWORD WINAPI Thread(LPVOID parameter)
     state.store(failed ? 3 : 2, std::memory_order_relaxed);
     return 0;
 }
+
+// The engine's lamps, read from its own objects (Census has the layout): found in the heap when a level starts (and
+// again when many of them are gone), their fields read every second, on a thread of their own. Lamps the game draws are
+// updated from its draws every frame; these are for the ones it does not draw (out of view), so a second is soon enough
+struct EngineLamp {
+    float position[3];
+    float radius;
+    float color[3];       // as the light shaders take it
+    std::uint32_t type;   // rt_link::LightType: 0 point, 1 spot, 2 cube
+    float rotation[4];    // x, y, z, w: (0, 0, 1) turned by it is a spot's or cube's axis
+    float cone[2];        // a spot's full angles across and up, radians
+};
+
+namespace engine {
+inline std::mutex mutex;
+inline std::vector<EngineLamp> lamps;          // under mutex
+inline std::atomic<unsigned> generation = 0;   // one up on every read
+inline std::atomic<bool> censusWanted = true;
+inline std::atomic<bool> running = false;
+inline std::atomic<unsigned> objects = 0, censuses = 0;
+
+// Type at +0x105 (1 point, 4 spot, 5 cube; 2 and 3 are never drawn as lights), position +0x20, radius +0x12C,
+// intensity +0xE4, colour bytes R, G, B at +0x38, rotation +0xA8, cone +0xF0/+0xF4. The shaders' colour is the
+// intensity times the brightest byte over 255 times each byte's share of it to the power 2.2 (within 1 % in game)
+inline bool Decode(const std::uint32_t* words, std::uint32_t vtable, EngineLamp& lamp)
+{
+    if (words[0] != vtable) return false;
+    const unsigned kind = (words[0x104 / 4] >> 8) & 0xff;
+    if (kind != 1 && kind != 4 && kind != 5) return false;
+    lamp.type = kind == 1 ? 0u : kind == 4 ? 1u : 2u;
+    for (unsigned i = 0; i < 3; ++i) lamp.position[i] = AsFloat(words[0x20 / 4 + i]);
+    lamp.radius = AsFloat(words[0x12C / 4]);
+    const float intensity = AsFloat(words[0xE4 / 4]);
+    float length = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        lamp.rotation[i] = AsFloat(words[0xA8 / 4 + i]);
+        length += lamp.rotation[i] * lamp.rotation[i];
+    }
+    lamp.cone[0] = AsFloat(words[0xF0 / 4]);
+    lamp.cone[1] = AsFloat(words[0xF4 / 4]);
+    for (float value : {lamp.position[0], lamp.position[1], lamp.position[2], lamp.radius, intensity, length, lamp.cone[0], lamp.cone[1]})
+        if (!std::isfinite(value)) return false;
+    if (lamp.radius < 1 || lamp.radius > 20000 || !(intensity > 0) || intensity > 16 || length < 0.25f) return false;
+    length = std::sqrt(length);
+    for (auto& value : lamp.rotation) value /= length;
+    const std::uint32_t packed = words[0x38 / 4];
+    const float bytes[3] = {float(packed & 0xff), float(packed >> 8 & 0xff), float(packed >> 16 & 0xff)};
+    const float brightest = std::max({bytes[0], bytes[1], bytes[2]});
+    if (brightest <= 0) return false;
+    for (unsigned i = 0; i < 3; ++i) lamp.color[i] = intensity * brightest / 255.0f * std::pow(bytes[i] / brightest, 2.2f);
+    return true;
+}
+
+inline DWORD WINAPI Thread(LPVOID)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    MEMORY_BASIC_INFORMATION stack{};
+    if (VirtualQuery(&stack, &stack, sizeof(stack)) == sizeof(stack))
+        engineStack = reinterpret_cast<std::uintptr_t>(stack.AllocationBase);
+    const auto vtable = std::uint32_t(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) + 0x14EA48);
+    std::vector<std::uintptr_t> addresses;
+    unsigned idle = 0;
+    for (;;) {
+        // Without objects (a menu, a loading screen) another census every ten seconds
+        if (censusWanted.exchange(false, std::memory_order_relaxed) || (addresses.empty() && ++idle >= 10)) {
+            idle = 0;
+            addresses.clear();
+            try {
+                std::lock_guard lock(arenaMutex);
+                arena.used = 0;
+                const auto regions = Regions();
+                Walk(regions, [&](std::uintptr_t at, const std::uint32_t* words, std::size_t count, std::size_t, unsigned r) {
+                    if (regions[r].type == MEM_IMAGE) return;
+                    for (std::size_t i = 0; i < count && addresses.size() < 4096; ++i)
+                        if (words[i] == vtable) addresses.push_back(at + i * 4);
+                });
+            } catch (...) {
+                addresses.clear();
+            }
+            censuses.fetch_add(1, std::memory_order_relaxed);
+        }
+        std::vector<EngineLamp> found;
+        std::size_t gone = 0;
+        for (const auto address : addresses) {
+            std::uint32_t words[0x140 / 4];
+            EngineLamp lamp{};
+            if (!Read(address, words, sizeof(words)) || words[0] != vtable) {
+                ++gone;
+                continue;
+            }
+            if (!Decode(words, vtable, lamp)) continue;
+            // Each lamp has two objects (a server's and a client's): one lamp
+            const bool known = std::any_of(found.begin(), found.end(), [&](const EngineLamp& other) {
+                return other.type == lamp.type && std::abs(other.radius - lamp.radius) < 1 &&
+                    std::abs(other.position[0] - lamp.position[0]) < 2 && std::abs(other.position[1] - lamp.position[1]) < 2 &&
+                    std::abs(other.position[2] - lamp.position[2]) < 2;
+            });
+            if (!known) found.push_back(lamp);
+        }
+        if (gone * 4 > addresses.size()) censusWanted.store(true, std::memory_order_relaxed);
+        objects.store(unsigned(addresses.size()), std::memory_order_relaxed);
+        {
+            std::lock_guard lock(mutex);
+            lamps.swap(found);
+        }
+        generation.fetch_add(1, std::memory_order_release);
+        Sleep(1000);
+    }
+}
+
+inline void Start()
+{
+    bool expected = false;
+    if (!running.compare_exchange_strong(expected, true)) return;
+    const HANDLE thread = CreateThread(nullptr, 0, Thread, nullptr, 0, nullptr);
+    if (thread) CloseHandle(thread);
+    else running.store(false);
+}
+} // namespace engine
 
 // False while one runs or without lamps
 inline bool Start(std::vector<Lamp> lamps, std::vector<Range> exclude, LogFunction log)
