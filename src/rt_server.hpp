@@ -528,10 +528,7 @@ public:
                 pending_.push_back({std::move(it->second.result), 0});
                 if (const auto pose = poseSurfaces_.find(it->first); pose != poseSurfaces_.end()) {
                     // Keeps its surface and texture coordinates for when the character comes back
-                    for (auto* old : {&pose->second.result, &pose->second.scratch})
-                        if (*old) pending_.push_back({std::move(*old), 0});
-                    for (auto& old : pose->second.uploads)
-                        if (old) pending_.push_back({std::move(old), 0});
+                    RetirePose(pose->second);
                     pose->second.builtVertices = pose->second.builtTriangles = 0;
                 }
                 it = blas_.erase(it);
@@ -1287,6 +1284,16 @@ private:
         return resource;
     }
 
+    // A pose's buffers to the retired list, freed once the GPU is past them (ComPtr's operator& is not an address: no
+    // loop over their addresses)
+    void RetirePose(PoseSurface& pose)
+    {
+        if (pose.result) pending_.push_back({std::move(pose.result), 0});
+        if (pose.scratch) pending_.push_back({std::move(pose.scratch), 0});
+        for (auto& upload : pose.uploads)
+            if (upload) pending_.push_back({std::move(upload), 0});
+    }
+
     // A character's pose: its key's bottom level updated in place when the counts match the last build, else built anew
     void BuildPose(const rt_link::GeometryRecord& record, const std::uint8_t* data)
     {
@@ -1296,10 +1303,7 @@ private:
         auto& pose = poseSurfaces_[record.key];
         const bool refit = pose.result && pose.builtVertices == record.vertexCount && pose.builtTriangles == record.triangleCount;
         if (!refit) {
-            for (auto* old : {&pose.result, &pose.scratch})
-                if (*old) pending_.push_back({std::move(*old), 0});
-            for (auto& old : pose.uploads)
-                if (old) pending_.push_back({std::move(old), 0});
+            RetirePose(pose);
         }
         auto& upload = pose.uploads[currentSlot_];
         if (!upload) upload = Buffer(D3D12_HEAP_TYPE_UPLOAD, positionBytes + indexBytes, D3D12_RESOURCE_STATE_GENERIC_READ, false);
