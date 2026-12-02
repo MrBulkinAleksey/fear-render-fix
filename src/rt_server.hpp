@@ -421,7 +421,7 @@ public:
         const std::size_t geometryBytes = std::min<std::size_t>(header.geometryBytes, rt_link::GeometryBytes);
         std::size_t offset = 0;
         unsigned built = 0, rebuilt = 0;
-        std::vector<std::uint64_t> dynamicSeen;
+        ++payloadSerial_;
         for (std::uint32_t i = 0; i < header.geometryCount; ++i) {
             if (offset + sizeof(rt_link::GeometryRecord) > geometryBytes) break;
             rt_link::GeometryRecord record;
@@ -450,7 +450,7 @@ public:
                     blas_.erase(found);
                 }
                 BuildBottom(record, geometry + offset + sizeof(record), true, 0);
-                dynamicSeen.push_back(record.key);
+                if (const auto pose = blas_.find(record.key); pose != blas_.end()) pose->second.lastPose = payloadSerial_;
                 ++rebuilt;
             } else if (!blas_.contains(record.key)) {
                 const std::uint32_t alphaIndex = alpha ? AddAlpha(geometry + uvAt, record.triangleCount, alphaRecord) : 0;
@@ -459,10 +459,10 @@ public:
             }
             offset += bytes;
         }
-        // Characters that did not come this time (gone from view, or no longer drawn) are dropped
-        std::sort(dynamicSeen.begin(), dynamicSeen.end());
+        // The game sends a character's pose every third payload and places it with the last pose between: one whose
+        // pose has not come for six (gone from view, or no longer drawn) is dropped
         for (auto it = blas_.begin(); it != blas_.end();) {
-            if (it->second.dynamic && !std::binary_search(dynamicSeen.begin(), dynamicSeen.end(), it->first)) {
+            if (it->second.dynamic && payloadSerial_ - it->second.lastPose > 6) {
                 pending_.push_back({std::move(it->second.result), 0});
                 it = blas_.erase(it);
             } else {
@@ -857,10 +857,12 @@ private:
     ID3D12Resource* nativeColorView_ = nullptr;
     ID3D12Resource* reflectionSourceView_ = nullptr;
 
+    std::uint64_t payloadSerial_ = 0;
     struct Bottom {
         ComPtr<ID3D12Resource> result;
         float center[3]{}, extent[3]{}; // local bounds of a rigid mesh
-        bool dynamic = false;   // a character's pose, rebuilt each payload
+        bool dynamic = false;   // a character's pose, rebuilt whenever a new one comes
+        std::uint64_t lastPose = 0; // the payload its pose last came in
         std::uint32_t alphaIndex = 0; // its alpha table entry plus one, 0 solid
         std::uint32_t normalBase = 0; // first packed triangle normal plus one
         std::uint32_t surface = 0;

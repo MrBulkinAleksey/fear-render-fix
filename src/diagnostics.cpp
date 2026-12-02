@@ -5070,7 +5070,9 @@ struct RtLink {
     std::uint64_t propFrame = 0;
     unsigned propsRemoved = 0, propsHidden = 0;
     // Characters since the last log line: why a skeletal instance was not sent, and how many were
-    unsigned skinNoWorld = 0, skinNoBones = 0, skinExtract = 0, skinBudget = 0, skinSent = 0;
+    unsigned skinNoWorld = 0, skinNoBones = 0, skinExtract = 0, skinBudget = 0, skinSent = 0, skinReused = 0, skinFar = 0;
+    std::uint64_t skinPayload = 0;
+    std::unordered_map<std::uint64_t, std::uint64_t> skinPoses; // dynamic key: the payload its pose last went in
     std::vector<std::uint32_t> freeLightSlots;
     std::uint32_t nextLightSlot = 1, lightGeneration = 0;
     unsigned engineGeneration = 0, engineEpoch = 0;
@@ -5743,6 +5745,7 @@ void RtWritePayload()
         ++rtLink.epoch;
         ++rtLink.epochs;
         rtLink.sent.clear();
+        rtLink.skinPoses.clear();
         rtLink.level.clear();
         rtLink.alphaTextures.clear();
         rtLink.textures.clear();
@@ -5835,8 +5838,12 @@ void RtWritePayload()
         rtLink.instances.push_back(record);
     };
 
-    // Characters, skinned here every frame and rebuilt by the helper every payload (the dynamic bit on their records);
+    // Characters, skinned here and rebuilt by the helper (the dynamic bit on their records) every third payload, each
+    // in its own turn, placed with the pose sent last between; only within SkinnedRadius of the eye. Every pose every
+    // payload, each a new bottom level in the helper, took the frame from 16 to 74 ms with a few bodies in view;
     // everything else of the last frame, the level's parts kept for good
+    constexpr float SkinnedRadius = 1500.0f;
+    const std::uint64_t payload = ++rtLink.skinPayload;
     std::vector<std::pair<const rt_scene::Instance*, std::uint64_t>> moving;
     std::unordered_map<std::uint64_t, unsigned> skinnedSeen;
     unsigned skinnedSent = 0;
@@ -5847,6 +5854,26 @@ void RtWritePayload()
         }
         const auto key = rt_scene::GeometryKey(instance);
         if (instance.skinned) {
+            if (rtLink.lastEyeKnown) {
+                double distance = 0;
+                for (unsigned axis = 0; axis < 3; ++axis) {
+                    const double offset = instance.objectToWorld[axis][3] - rtLink.lastEye[axis];
+                    distance += offset * offset;
+                }
+                if (distance > double(SkinnedRadius) * SkinnedRadius) {
+                    ++rtLink.skinFar;
+                    continue;
+                }
+            }
+            // Several characters share a mesh: one dynamic geometry each, told apart by their order in the frame
+            const auto occurrence = skinnedSeen[key]++;
+            const std::uint64_t dynamicKey = (key ^ (std::uint64_t(occurrence + 1) * 0x9e3779b97f4a7c15ull)) | 1;
+            auto& lastPose = rtLink.skinPoses[dynamicKey];
+            if (lastPose && payload - lastPose < 6 && (payload + dynamicKey) % 3 != 0) {
+                place(instance, dynamicKey);
+                ++rtLink.skinReused;
+                continue;
+            }
             const auto* bones = rtGather.frame.LastBones(instance);
             if (!bones) {
                 ++rtLink.skinNoBones;
@@ -5856,9 +5883,6 @@ void RtWritePayload()
                 ++rtLink.skinExtract;
                 continue;
             }
-            // Several characters share a mesh: one dynamic geometry each, told apart by their order in the frame
-            const auto occurrence = skinnedSeen[key]++;
-            const std::uint64_t dynamicKey = (key ^ (std::uint64_t(occurrence + 1) * 0x9e3779b97f4a7c15ull)) | 1;
             const auto vertexCount = std::uint32_t(rtLink.positions.size() / 3);
             const auto triangleCount = std::uint32_t(rtLink.indices.size() / 3);
             const auto bytes = rt_link::RecordBytes(vertexCount, triangleCount);
@@ -5876,6 +5900,7 @@ void RtWritePayload()
             ++geometries;
             ++skinnedSent;
             ++rtLink.skinSent;
+            lastPose = payload;
             place(instance, dynamicKey);
             continue;
         }
@@ -6519,11 +6544,15 @@ void RtSceneEndFrame()
         rtGather.notTriangleList, rtGather.noBuffers, rtGather.noMatrix);
     rtGather.depthDraws = rtGather.notTriangleList = rtGather.noBuffers = rtGather.noMatrix = 0;
     Log("status stage=rt-skinned unskinnable: no_weights=%u no_indices=%u no_bones=%u bone_count=%u bone_constants=%u; "
-        "payload: no_world=%u no_bones=%u extract_failed=%u over_budget=%u sent=%u",
+        "payload: no_world=%u no_bones=%u extract_failed=%u over_budget=%u sent=%u reused=%u far=%u",
         rtGather.skinNoWeights, rtGather.skinNoIndices, rtGather.skinNoBones, rtGather.skinBoneCount, rtGather.skinConstants,
-        rtLink.skinNoWorld, rtLink.skinNoBones, rtLink.skinExtract, rtLink.skinBudget, rtLink.skinSent);
+        rtLink.skinNoWorld, rtLink.skinNoBones, rtLink.skinExtract, rtLink.skinBudget, rtLink.skinSent, rtLink.skinReused,
+        rtLink.skinFar);
     rtGather.skinNoWeights = rtGather.skinNoIndices = rtGather.skinNoBones = rtGather.skinBoneCount = rtGather.skinConstants = 0;
     rtLink.skinNoWorld = rtLink.skinNoBones = rtLink.skinExtract = rtLink.skinBudget = rtLink.skinSent = 0;
+    rtLink.skinReused = rtLink.skinFar = 0;
+    // Poses not sent for a while are of characters gone from view
+    std::erase_if(rtLink.skinPoses, [](const auto& entry) { return rtLink.skinPayload - entry.second > 600; });
     const auto& stats = rtGather.last;
     Log("status stage=rt-scene frames=%u no_camera=%u instances=%u skinned=%u world_shader=%u world_camera=%u "
         "world_missing=%u geometries=%u usable=%u triangles=%llu usable_triangles=%llu unique_triangles=%llu "
