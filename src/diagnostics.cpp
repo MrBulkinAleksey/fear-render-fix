@@ -2613,15 +2613,38 @@ IDirect3DTexture9* SceneDepth()
 
 void LiveProbe(IDirect3DDevice9* device)
 {
-    if (live.packedDepth && !live.sceneDepthFresh && !live.sceneDepthFailed && !live.evaluated) {
+    // The copy at the first draw that reads the packed depth, while Sikkmod's own passes find it whole: not only the
+    // first ShadowBlur. A view without a shadowed lamp has none, and the scene-end passes got the texture as the end
+    // of the scene leaves it, all white: no surface for the rays, no DXR reflections (or occlusion) until a turn
+    // brought such a lamp into view
+    // The packed depth itself is found only at a ShadowBlur draw: without one yet this frame, the buffer the depth
+    // encoder was seen writing (with its decode scale) stands for it, taken once a draw reads it
+    IDirect3DTexture9* const packed = live.packedDepth ? live.packedDepth :
+        (contactDepthFallback && contactDepthFallbackScale > 0 ? contactDepthFallback : nullptr);
+    if (packed && !live.sceneDepthFresh && !live.sceneDepthFailed && !live.evaluated) {
         IDirect3DPixelShader9* shader = nullptr;
-        if (SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &shader)) && shader &&
-            LookupShader(shader).hash == shader_bytecode::SikkmodShadowBlur)
-            CopySceneDepth(device);
+        if (SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &shader)) && shader) {
+            const auto& metadata = LookupShader(shader);
+            bool reads = live.packedDepth && metadata.hash == shader_bytecode::SikkmodShadowBlur;
+            if (!reads && metadata.depthSampler >= 0) {
+                IDirect3DBaseTexture9* bound = nullptr;
+                if (SUCCEEDED(IDirect3DDevice9_GetTexture(device, DWORD(metadata.depthSampler), &bound)) && bound) {
+                    reads = bound == reinterpret_cast<IDirect3DBaseTexture9*>(packed);
+                    IDirect3DBaseTexture9_Release(bound);
+                }
+            }
+            if (reads && !live.packedDepth) {
+                IDirect3DTexture9_AddRef(packed);
+                live.packedDepth = packed;
+                live.clipDepthScale = contactDepthFallbackScale;
+                contactConstantsReady = false;
+            }
+            if (reads) CopySceneDepth(device);
+        }
     }
     const bool wantsInputs = LiveActive() || indirectLightEnabled || occlusionEnabled || contactEnabled || screenReflectionsEnabled;
     const bool wantsCamera = wantsInputs && !live.cameraSeen;
-    const bool wantsFallback = (contactEnabled || screenReflectionsEnabled || rtReflections || rtLampShadows) &&
+    const bool wantsFallback = (contactEnabled || screenReflectionsEnabled || rtEnabled) &&
         !live.packedDepth && !contactDepthFallback;
     const bool wantsDepth = wantsInputs && !live.packedDepth;
     if (live.evaluated || (!wantsCamera && !wantsDepth) || !LiveBackBuffer(device)) return;
