@@ -721,7 +721,9 @@ private:
         device_->CreateUnorderedAccessView(lampState_.Get(), nullptr, &lampView, Cpu(LampState));
         gainReadback_ = Buffer(D3D12_HEAP_TYPE_READBACK, GainReportBytes, D3D12_RESOURCE_STATE_COPY_DEST, false);
         const D3D12_RANGE whole{0, SIZE_T(GainReportBytes)};
-        Check(gainReadback_->Map(0, &whole, reinterpret_cast<void**>(&gainReport_)), "Map the world light report");
+        void* mapped = nullptr;
+        Check(gainReadback_->Map(0, &whole, &mapped), "Map the world light report");
+        gainReport_ = static_cast<const std::uint32_t*>(mapped);
 
         // The constants' ring, mapped for good
         constants_ = Buffer(D3D12_HEAP_TYPE_UPLOAD, ConstantEntries * ConstantStride, D3D12_RESOURCE_STATE_GENERIC_READ, false);
