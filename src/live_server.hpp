@@ -16,6 +16,8 @@
 #include <initializer_list>
 #include <string_view>
 
+#include "light_scan.hpp"
+
 namespace live_server {
 
 enum class CaptureState { Idle, Queued, QueuedReplay, Capturing };
@@ -88,6 +90,8 @@ inline std::atomic<int> rtBounceStatus = -1;
 inline std::atomic<int> rtReflectionsRequest = -1, rtReflectionsStatus = -1;
 inline std::atomic<int> rtLampShadowsRequest = -1, rtLampShadowsStatus = -1;
 inline std::atomic<int> rtLampLightRequest = -1, rtLampLightStatus = -1;
+// The level lamps the registry keeps (rt-lights in the log), and rt-light-scan's state (light_scan.hpp)
+inline std::atomic<unsigned> rtLightsKept = 0;
 // indirect-ray: length, thickness, feedback; read by the render thread once ready
 inline std::array<float, 3> indirectRayTune{};
 inline std::atomic<bool> indirectRayTuneReady = false;
@@ -315,14 +319,16 @@ inline void SendStatus(SOCKET client, bool accepted, bool includeClouds = false)
     char effectFields[96]{};
     std::snprintf(effectFields, sizeof(effectFields), ",\"effects\":\"%s\",\"effects_after_upscale\":\"%s\",\"effect_passes\":%u",
         effectStates[effects & 3], effectStates[(effects >> 2) & 3], effects >> 4);
-    char json[1200];
+    static const char* const scanStates[4] = {"never", "running", "done", "failed"};
+    char json[1400];
     const int bytes = std::snprintf(json, sizeof(json),
         "{\"process_id\":%u,\"capture_state\":\"%s\",\"capture_id\":%u,\"snapshots\":%u,"
         "\"accepted\":%s,\"last_frame_ms\":%lld,\"image_base\":\"0x%08X\",\"image_size\":%u,\"fsr\":\"%s\","
         "\"contact_shadows\":%s,\"contact_shadow_draws\":%u,\"contact_shadow_lights\":%u,\"contact_shadow_light\":%s,"
         "\"indirect_light\":%s,\"reflection_filter\":%s,\"ambient_occlusion\":%s,\"temporal_noise\":%s,"
         "\"object_motion\":%s,\"detail_textures\":%s,\"screen_reflections\":%s,\"indirect_rays\":%s,\"rt_view\":%d,"
-        "\"rt_ao\":%d,\"rt_bounce\":%d,\"rt_reflections\":%d,\"rt_lamp_shadows\":%d,\"rt_lamp_light\":%d%s%s}",
+        "\"rt_ao\":%d,\"rt_bounce\":%d,\"rt_reflections\":%d,\"rt_lamp_shadows\":%d,\"rt_lamp_light\":%d,"
+        "\"rt_lights_kept\":%u,\"rt_light_scan\":\"%s\"%s%s}",
         unsigned(GetCurrentProcessId()), phase, unsigned(capture >> 32), unsigned(capture), accepted ? "true" : "false",
         tick ? static_cast<long long>(GetTickCount() - tick) : -1ll,
         static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(imageBase)), imageSize,
@@ -333,7 +339,8 @@ inline void SendStatus(SOCKET client, bool accepted, bool includeClouds = false)
         lighting & 64 ? "true" : "false", lighting & 128 ? "true" : "false", rtViewStatus.load(std::memory_order_relaxed),
         rtAoStatus.load(std::memory_order_relaxed), rtBounceStatus.load(std::memory_order_relaxed),
         rtReflectionsStatus.load(std::memory_order_relaxed), rtLampShadowsStatus.load(std::memory_order_relaxed),
-        rtLampLightStatus.load(std::memory_order_relaxed), effectFields, cloudFields);
+        rtLampLightStatus.load(std::memory_order_relaxed), rtLightsKept.load(std::memory_order_relaxed),
+        scanStates[std::clamp(light_scan::state.load(std::memory_order_relaxed), 0, 3)], effectFields, cloudFields);
     if (bytes > 0 && bytes < int(sizeof(json)) && SendHeader(client, static_cast<DWORD>(bytes))) {
         Send(client, json, static_cast<DWORD>(bytes));
     }
@@ -564,6 +571,10 @@ inline void Serve(SOCKET client)
             SendStatus(client, true);
         } else if (command == "rt-lamp-shadows on" || command == "rt-lamp-shadows off") {
             rtLampShadowsRequest.store(command.ends_with(" on"), std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command == "rt-light-scan") {
+            // The memory search for the engine's lamp list, with the registry's kept lamps; results in the log
+            light_scan::requested.store(true, std::memory_order_relaxed);
             SendStatus(client, true);
         } else if (command == "rt-lamp-light on" || command == "rt-lamp-light off") {
             rtLampLightRequest.store(command.ends_with(" on"), std::memory_order_relaxed);

@@ -557,9 +557,13 @@ private:
         float padding[2];
     };
     static_assert(offsetof(TraceConstants, lights) == 20 * 16);
-    static_assert(rt_link::MaxLights == 12 && rt_link::ShadowLights == 4); // rt_trace.hlsl's cbuffer and atlas channels
-    static_assert(rt_link::MaxEmitters == 32 && offsetof(TraceConstants, emitters) == 20 * 16 + 12 * 128 &&
-        offsetof(TraceConstants, previousJitter) == 20 * 16 + 12 * 128 + 32 * 48);
+    static_assert(rt_link::MaxLights == 48 && rt_link::ShadowLights == 4); // rt_trace.hlsl's cbuffer and atlas channels
+    static_assert(rt_link::MaxEmitters == 32 && offsetof(TraceConstants, emitters) == 20 * 16 + 48 * 128 &&
+        offsetof(TraceConstants, previousJitter) == 20 * 16 + 48 * 128 + 32 * 48);
+    // rt_trace.hlsl's lampState: 16 bytes a registry slot (generation, frames judged dark, receivers seen this frame),
+    // then the two world light gains (the bounce's, then the reflections': sums of screen and rebuilt light, the gain)
+    static_assert(rt_link::LightSlots == 1024);
+    static constexpr UINT64 LampStateBytes = rt_link::LightSlots * 16 + 2 * 16;
     static constexpr unsigned ConstantStride = (sizeof(TraceConstants) + 255) & ~255u;
     static constexpr unsigned ConstantEntries = 64;
     static constexpr unsigned RadianceSide = 1024; // one table's side, as rt_trace.hlsl's world-space radiance cache
@@ -572,7 +576,7 @@ private:
         MaterialRead, NativeColorRead, ReflectionSpecularRead, ReflectionSourceRead,
         OcclusionWrite, OutputWrite, RawWrite, HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce,
         ReflectionRaw, GameReflection, GameShadows, ReflectionRadiance, ReflectionGuide, ReflectionHistoryA, ReflectionHistoryB,
-        ReflectionGeometryA, ReflectionGeometryB, DescriptorCount };
+        ReflectionGeometryA, ReflectionGeometryB, LampState, DescriptorCount };
     static constexpr unsigned ReadDescriptors = ReflectionSourceRead + 1;
 
     void CreateTracing()
@@ -659,6 +663,14 @@ private:
         RawView(surfaceNormals_.Get(), NormalBytes, NormalRead);
         materialData_ = Buffer(D3D12_HEAP_TYPE_DEFAULT, MaterialDataBytes, D3D12_RESOURCE_STATE_COMMON, false);
         RawView(materialData_.Get(), MaterialDataBytes, MaterialRead);
+        // Zeroed at creation (a committed resource): no slot known, gains not measured yet (read as 1)
+        lampState_ = Buffer(D3D12_HEAP_TYPE_DEFAULT, LampStateBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC lampView{};
+        lampView.Format = DXGI_FORMAT_R32_TYPELESS;
+        lampView.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        lampView.Buffer.NumElements = UINT(LampStateBytes / 4);
+        lampView.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        device_->CreateUnorderedAccessView(lampState_.Get(), nullptr, &lampView, Cpu(LampState));
 
         // The constants' ring, mapped for good
         constants_ = Buffer(D3D12_HEAP_TYPE_UPLOAD, ConstantEntries * ConstantStride, D3D12_RESOURCE_STATE_GENERIC_READ, false);
@@ -757,6 +769,7 @@ private:
     ComPtr<ID3D12Resource> reflectionGuide_, reflectionHistory_[2], reflectionGeometry_[2];
     ComPtr<ID3D12Resource> constants_;
     ComPtr<ID3D12Resource> reflectionRadiance_;
+    ComPtr<ID3D12Resource> lampState_;
     bool reflectionRadianceValid_ = false;
     std::uint8_t* constantsMap_ = nullptr;
     unsigned constantEntry_ = 0;

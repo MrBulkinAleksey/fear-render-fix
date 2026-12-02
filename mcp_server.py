@@ -329,6 +329,21 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
         return live_state(live_port, f"rt-{effect.replace('_', '-')} {'on' if enabled else 'off'}")
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
+    def live_rt_light_scan() -> dict[str, Any]:
+        """Search the game's memory for the engine's own lamp list, starting from the level lamps the ray tracing has
+        kept (the status field rt_lights_kept; a few dozen give a clear answer). Runs a few seconds in the background;
+        rt_light_scan in the status turns to done, and the log's stage=light-scan-* lines give the places of the lamp
+        positions, the structure around them, the arrays or lists that hold them and their roots in the images."""
+        status = live_state(live_port)
+        if "rt_light_scan" not in status:
+            raise ToolError("The running F.E.A.R. plugin needs an update for the lamp search")
+        if status.get("rt_lamp_light", -1) < 0:
+            raise ToolError("Ray tracing is off in the game: [RayTracing] Enabled = 1 and a restart")
+        if status["rt_light_scan"] == "running":
+            raise ToolError("A lamp search is already running")
+        return live_state(live_port, "rt-light-scan")
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
     def live_set_indirect_rays(
         enabled: bool | None = None, length: float | None = None, thickness: float | None = None,
         feedback: float | None = None,

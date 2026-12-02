@@ -14,22 +14,28 @@
 namespace rt_link {
 
 constexpr std::uint32_t Magic = 0x31545246; // FRT1, little endian
-constexpr std::uint32_t Version = 9;
+constexpr std::uint32_t Version = 10;
 
-constexpr std::size_t HeaderBytes = 4096;
+constexpr std::size_t HeaderBytes = 12288;
 constexpr std::size_t MaxInstances = 16384;
 constexpr std::size_t GeometryBytes = 16u << 20;
 constexpr std::size_t TextureBytes = 4u << 20;
 constexpr std::size_t MaterialBytes = 4u << 20;
 constexpr unsigned MaxTextureSide = 256;
 constexpr unsigned MaxCubeSide = 128;
-constexpr unsigned MaxLights = 12;
+// The lamps of the level near the eye (rt_link::Light::slot): those the game drew this frame and those it drew before
+constexpr unsigned MaxLights = 48;
+// Slots of the game's level lamp registry; the helper keeps a state per slot (rt_trace.hlsl LampStateSlots)
+constexpr unsigned LightSlots = 1024;
 constexpr unsigned MaxEmitters = 32;
 constexpr unsigned ShadowLights = 4;
 constexpr unsigned ShadowFaceSize = 1024; // a fence's wire (~0.5 unit) needs ~0.1 unit a texel at 100 units
 constexpr unsigned ShadowWidth = 3 * ShadowFaceSize;
 constexpr unsigned ShadowHeight = 2 * ShadowFaceSize;
 enum LightType : std::uint32_t { Point, Spot, Cube };
+// The game drew the lamp's own lighting this frame. A lamp the game left out while surfaces in its reach are on screen
+// is taken as switched off after a few frames (rt_trace.hlsl LampDark).
+constexpr std::uint32_t LightDrawn = 1;
 constexpr std::uint32_t TextureSrgb = 0x80000000u;
 
 struct Light {
@@ -40,7 +46,9 @@ struct Light {
     float projection[4][4];     // world to the native projector's texture coordinates
     float nearPlane[4];         // the signed world-space clip distance for a spot
     std::uint32_t texture;     // zero until a projector's image is available
-    std::uint32_t padding[3];
+    std::uint32_t slot;        // the level registry's slot, one up; 0 for none
+    std::uint32_t generation;  // a new number whenever a slot is given to another lamp
+    std::uint32_t flags;       // LightDrawn
 };
 static_assert(sizeof(Light) == 128);
 

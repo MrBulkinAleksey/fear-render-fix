@@ -28,6 +28,7 @@
 #include "fsr_live_launch.hpp"
 #include "indirect_light_bytecode.hpp"
 #include "indirect_composite_bytecode.hpp"
+#include "light_scan.hpp"
 #include "material_filtering.hpp"
 #include "object_motion.hpp"
 #include "reflection_filter.hpp"
@@ -172,6 +173,8 @@ bool rtAmbientOcclusion = false; // [RayTracing] AmbientOcclusion: the traced oc
 bool rtBounce = false; // [RayTracing] Bounce: the traced bounce takes the screen-space one's place
 bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
 std::vector<rt_link::Light> rtFrameLights;
+// [RayTracing] LightRadius: kept level lamps whose reach comes this close to the eye light the rays (game units)
+float rtLightRadius = 3000.0f;
 std::array<rt_link::Light, rt_link::ShadowLights> rtShadowLights{};
 unsigned rtShadowLightCount = 0;
 fsr_live::Matrix rtLightingPreviousCamera{};
@@ -1821,6 +1824,7 @@ void RtSceneEndFrame();
 void RtSceneSampleDraw(IDirect3DDevice9* device, UINT count);
 HANDLE RtSceneMapping();
 void RtWritePayload();
+void PollLightScan();
 std::uint32_t ReadRtTexture(IDirect3DDevice9* device, DWORD sampler);
 
 HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
@@ -4567,6 +4571,7 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     setRayTracing(live_server::rtReflectionsRequest, live_server::rtReflectionsStatus, rtReflections, "rt-reflections");
     setRayTracing(live_server::rtLampShadowsRequest, live_server::rtLampShadowsStatus, rtLampShadows, "rt-lamp-shadows");
     setRayTracing(live_server::rtLampLightRequest, live_server::rtLampLightStatus, rtLampLight, "rt-lamp-light");
+    PollLightScan();
     const bool keyPressed = keyDown && !keyWasDown;
     const bool replayKeyPressed = replayKeyDown && !replayKeyWasDown;
     keyWasDown = keyDown;
@@ -4997,11 +5002,27 @@ struct RtLink {
     std::vector<std::uint8_t> texturePayload, materialPayload;
     std::uint32_t nextTexture = 0;
     std::size_t textureCacheBytes = 0;
-    struct RecentLight {
+    // The level's lamps: every light the game has drawn since the level came, by registry slot. A lamp drawn over
+    // several frames in one place is kept for as long as the level stays, so the rays light with it out of view too;
+    // one that moves (a flashlight, a swinging lamp) or was seen only briefly goes a few seconds after its last draw.
+    // Whether a kept lamp is still on, the helper judges from the screen (rt_trace.hlsl LampDark).
+    struct LevelLight {
         rt_link::Light light;
-        ULONGLONG firstSeen, lastSeen;
+        std::uint32_t slot = 0;        // one up, below rt_link::LightSlots
+        std::uint32_t generation = 0;
+        ULONGLONG firstSeen = 0, lastSeen = 0;
+        std::uint64_t lastFrame = 0;   // lightFrame of its last draw
+        unsigned frames = 0;           // frames it was drawn in
+        bool moving = false;
+        bool Kept() const { return !moving && frames >= 3 && lastSeen - firstSeen >= 125; }
     };
-    std::vector<RecentLight> recentLights;
+    std::vector<LevelLight> levelLights;
+    std::vector<std::uint32_t> freeLightSlots;
+    std::uint32_t nextLightSlot = 1, lightGeneration = 0;
+    std::uint64_t lightFrame = 0;
+    double lastEye[3]{};
+    bool lastEyeKnown = false;
+    unsigned lightsKept = 0, lightsSent = 0, lightsDrawnSent = 0, lightsMoved = 0;
     std::vector<rt_link::Light> lightCandidates;
     unsigned payloads = 0, epochs = 0, lastGeometries = 0, lastInstances = 0, deferred = 0, lastSkinned = 0;
     unsigned alphaSent = 0, alphaUnreadable = 0;
@@ -5233,43 +5254,182 @@ HANDLE RtSceneMapping()
     return rtLink.mapping;
 }
 
-void AppendRecentRtLights(std::vector<rt_link::Light>& candidates)
+// The frame's lamps into the level registry, and the lamps for the rays into candidates: first those the game drew
+// this frame (LightDrawn), then, with LampLight, the kept lamps whose reach comes within LightRadius of the eye and the
+// moving or brief ones for a few seconds after their last draw, fading. Gives the count drawn.
+std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const double* eye)
 {
-    auto& recent = rtLink.recentLights;
-    if (!rtLampLight) {
-        recent.clear();
-        return;
-    }
-
-    // Keep stable world lights when their native draws are culled. Age out lights that may have moved or switched off.
-    constexpr ULONGLONG hold = 1000, expire = 3000;
+    auto& registry = rtLink.levelLights;
+    const auto frame = ++rtLink.lightFrame;
     const ULONGLONG now = GetTickCount64();
-    std::erase_if(recent, [&](const auto& entry) { return now - entry.lastSeen >= expire; });
-    for (const auto& light : rtFrameLights) {
+    constexpr ULONGLONG hold = 1000, expire = 3000;
+    std::erase_if(registry, [&](const auto& entry) {
+        if (entry.Kept() || now - entry.lastSeen < expire) return false;
+        rtLink.freeLightSlots.push_back(entry.slot);
+        return true;
+    });
+
+    // First the lamps in the very place they were (two bulbs close together keep their own entries), then those a
+    // little further on from a lamp drawn the frame before (one moving), then new ones
+    const auto sameKind = [](const rt_link::Light& a, const rt_link::Light& b) {
+        return a.type == b.type && std::abs(a.inverseRadius - b.inverseRadius) <= b.inverseRadius * 0.01f;
+    };
+    std::vector<std::ptrdiff_t> matched(rtFrameLights.size(), -1);
+    for (std::size_t i = 0; i < rtFrameLights.size(); ++i) {
+        const auto& light = rtFrameLights[i];
         const std::array position{light.position[0], light.position[1], light.position[2]};
-        const auto found = std::find_if(recent.begin(), recent.end(), [&](const auto& entry) {
-            return entry.light.type == light.type && SameRayTracedLight(entry.light, position, light.inverseRadius);
-        });
-        if (found != recent.end()) {
-            if (now - found->lastSeen > 200 && found->lastSeen - found->firstSeen < 125) found->firstSeen = now;
-            found->lastSeen = now;
-            found->light = light;
-        } else if (recent.size() < 128) {
-            recent.push_back({light, now, now});
-        } else {
-            auto oldest = std::min_element(recent.begin(), recent.end(),
-                [](const auto& a, const auto& b) { return a.lastSeen < b.lastSeen; });
-            *oldest = {light, now, now};
+        for (std::size_t j = 0; j < registry.size(); ++j) {
+            if (registry[j].lastFrame == frame || registry[j].light.type != light.type ||
+                !SameRayTracedLight(registry[j].light, position, light.inverseRadius)) continue;
+            registry[j].lastFrame = frame;
+            matched[i] = std::ptrdiff_t(j);
+            break;
         }
     }
-    for (const auto& entry : recent) {
-        const auto age = now - entry.lastSeen;
-        if (!age || entry.lastSeen - entry.firstSeen < 125) continue;
-        auto light = entry.light;
-        const float strength = age <= hold ? 1.0f : float(expire - age) / float(expire - hold);
-        for (auto& channel : light.color) channel *= strength;
+    for (std::size_t i = 0; i < rtFrameLights.size(); ++i) {
+        if (matched[i] >= 0) continue;
+        const auto& light = rtFrameLights[i];
+        float best = 32.0f * 32.0f;
+        for (std::size_t j = 0; j < registry.size(); ++j) {
+            const auto& entry = registry[j];
+            if (entry.lastFrame + 1 != frame || !sameKind(entry.light, light)) continue;
+            float distance = 0;
+            for (unsigned axis = 0; axis < 3; ++axis) {
+                const float offset = entry.light.position[axis] - light.position[axis];
+                distance += offset * offset;
+            }
+            if (distance < best) {
+                best = distance;
+                matched[i] = std::ptrdiff_t(j);
+            }
+        }
+        if (matched[i] >= 0) {
+            auto& entry = registry[std::size_t(matched[i])];
+            entry.lastFrame = frame;
+            if (!entry.moving) ++rtLink.lightsMoved;
+            entry.moving = true;
+        }
+    }
+    for (std::size_t i = 0; i < rtFrameLights.size(); ++i) {
+        auto light = rtFrameLights[i];
+        if (matched[i] < 0) {
+            std::uint32_t slot = 0;
+            if (!rtLink.freeLightSlots.empty()) {
+                slot = rtLink.freeLightSlots.back();
+                rtLink.freeLightSlots.pop_back();
+            } else if (rtLink.nextLightSlot <= rt_link::LightSlots) {
+                slot = rtLink.nextLightSlot++;
+            } else {
+                // All slots taken: the lamp drawn longest ago gives up its own
+                const auto oldest = std::min_element(registry.begin(), registry.end(),
+                    [](const auto& a, const auto& b) { return a.lastSeen < b.lastSeen; });
+                if (oldest == registry.end() || oldest->lastFrame == frame) {
+                    light.flags = rt_link::LightDrawn;
+                    candidates.push_back(light);
+                    continue;
+                }
+                slot = oldest->slot;
+                // Keep the indices already matched pointing at their entries
+                const auto removed = std::ptrdiff_t(oldest - registry.begin());
+                registry.erase(oldest);
+                for (auto& index : matched)
+                    if (index > removed) --index;
+            }
+            rt_link::Light none{};
+            registry.push_back({none, slot, ++rtLink.lightGeneration, now, now, 0, 0, false});
+            matched[i] = std::ptrdiff_t(registry.size() - 1);
+        }
+        auto& entry = registry[std::size_t(matched[i])];
+        // A spot or cube lamp's image is read once; a later draw without it keeps the one known
+        if (!light.texture && entry.light.type == light.type) light.texture = entry.light.texture;
+        light.slot = entry.slot;
+        light.generation = entry.generation;
+        light.flags = rt_link::LightDrawn;
+        entry.light = light;
+        entry.lastSeen = now;
+        entry.lastFrame = frame;
+        ++entry.frames;
         candidates.push_back(light);
     }
+    const std::size_t drawn = candidates.size();
+
+    rtLink.lightsKept = 0;
+    for (const auto& entry : registry) {
+        if (entry.Kept()) ++rtLink.lightsKept;
+        if (!rtLampLight || !eye || entry.lastFrame == frame) continue;
+        auto light = entry.light;
+        light.flags = 0;
+        if (entry.Kept()) {
+            double distance = 0;
+            for (unsigned axis = 0; axis < 3; ++axis) {
+                const double offset = light.position[axis] - eye[axis];
+                distance += offset * offset;
+            }
+            const double reach = rtLightRadius + 1.0 / light.inverseRadius;
+            if (distance > reach * reach) continue;
+        } else {
+            const auto age = now - entry.lastSeen;
+            if (entry.lastSeen - entry.firstSeen < 125 || age >= expire) continue;
+            const float strength = age <= hold ? 1.0f : float(expire - age) / float(expire - hold);
+            for (auto& channel : light.color) channel *= strength;
+        }
+        candidates.push_back(light);
+    }
+    return drawn;
+}
+
+// The memory search for the engine's own lamp list (light_scan.hpp) with the kept lamps nearest the eye
+bool StartLightScan()
+{
+    std::vector<const RtLink::LevelLight*> kept;
+    for (const auto& entry : rtLink.levelLights)
+        if (entry.Kept()) kept.push_back(&entry);
+    if (rtLink.lastEyeKnown) {
+        const auto distance = [](const RtLink::LevelLight* entry) {
+            double sum = 0;
+            for (unsigned i = 0; i < 3; ++i) {
+                const double offset = entry->light.position[i] - rtLink.lastEye[i];
+                sum += offset * offset;
+            }
+            return sum;
+        };
+        std::sort(kept.begin(), kept.end(), [&](const auto* a, const auto* b) { return distance(a) < distance(b); });
+    }
+    if (kept.size() > 48) kept.resize(48);
+    std::vector<light_scan::Lamp> lamps;
+    for (const auto* entry : kept) {
+        light_scan::Lamp lamp{};
+        std::copy_n(entry->light.position, 3, lamp.position);
+        lamp.radius = 1.0f / entry->light.inverseRadius;
+        std::copy_n(entry->light.color, 3, lamp.color);
+        lamp.type = entry->light.type;
+        lamps.push_back(lamp);
+    }
+    // Our own copies of the lamps
+    const auto range = [](const auto& container) {
+        const auto begin = reinterpret_cast<std::uintptr_t>(container.data());
+        return light_scan::Range{begin, begin + container.capacity() * sizeof(*container.data())};
+    };
+    std::vector<light_scan::Range> exclude{range(rtLink.levelLights), range(rtFrameLights), range(rtLink.lightCandidates),
+        {reinterpret_cast<std::uintptr_t>(rtShadowLights.data()), reinterpret_cast<std::uintptr_t>(rtShadowLights.data() + rtShadowLights.size())}};
+    const auto count = lamps.size();
+    const bool started = light_scan::Start(std::move(lamps), std::move(exclude), Log);
+    Log("status stage=light-scan-request lamps=%zu started=%d", count, started ? 1 : 0);
+    return started;
+}
+
+// Once a frame: rt-light-scan from the bridge, or [RayTracing] LightScan once enough lamps are kept
+void PollLightScan()
+{
+    const bool asked = light_scan::requested.exchange(false, std::memory_order_relaxed);
+    const bool automatic = light_scan::autoScan && !light_scan::autoDone && rtLink.lightsKept >= 12;
+    if (rtEnabled && (asked || automatic)) {
+        if (automatic) light_scan::autoDone = true;
+        StartLightScan();
+    } else if (asked) {
+        Log("status stage=light-scan-request started=0 reason=ray_tracing_off");
+    }
+    live_server::rtLightsKept.store(rtLink.lightsKept, std::memory_order_relaxed);
 }
 
 // Send new geometry and the last frame's instances while the helper is between requests.
@@ -5293,7 +5453,9 @@ void RtWritePayload()
         rtLink.boundMaterials.clear();
         rtLink.emissiveGeometry.clear();
         rtLink.textureCacheBytes = 0;
-        rtLink.recentLights.clear();
+        rtLink.levelLights.clear();
+        rtLink.freeLightSlots.clear();
+        rtLink.nextLightSlot = 1;
         for (auto& light : rtFrameLights) light.texture = 0;
     }
 
@@ -5431,14 +5593,27 @@ void RtWritePayload()
     header.instanceCount = std::uint32_t(rtLink.instances.size());
     header.emitterCount = 0;
     auto& candidates = rtLink.lightCandidates;
-    candidates = rtFrameLights;
-    AppendRecentRtLights(candidates);
+    candidates.clear();
+    double eye[3]{};
+    bool haveEye = false;
+    try {
+        const auto inverse = fsr_live::Inverse(fsr_live::RecoverCamera(live.camera).viewProjection);
+        for (unsigned i = 0; i < 3; ++i) eye[i] = inverse[i][2] / inverse[3][2];
+        haveEye = std::isfinite(eye[0]) && std::isfinite(eye[1]) && std::isfinite(eye[2]);
+    } catch (const std::runtime_error&) {
+    }
+    if (haveEye) {
+        std::copy_n(eye, 3, rtLink.lastEye);
+        rtLink.lastEyeKnown = true;
+    }
+    const std::size_t drawnLights = UpdateLevelLights(candidates, haveEye ? eye : nullptr);
     header.lightCount = static_cast<std::uint32_t>(std::min<std::size_t>(candidates.size(), rt_link::MaxLights));
     header.shadowLightCount = rtLampShadows
-        ? static_cast<std::uint32_t>(std::min<std::size_t>(rtFrameLights.size(), rt_link::ShadowLights)) : 0;
-    if (header.lightCount || !rtLink.emitterCandidates.empty()) try {
-        const auto inverse = fsr_live::Inverse(fsr_live::RecoverCamera(live.camera).viewProjection);
-        const double eye[3] = {inverse[0][2] / inverse[3][2], inverse[1][2] / inverse[3][2], inverse[2][2] / inverse[3][2]};
+        ? static_cast<std::uint32_t>(std::min<std::size_t>(drawnLights, rt_link::ShadowLights)) : 0;
+    if (!haveEye) {
+        header.lightCount = 0;
+        header.shadowLightCount = 0;
+    } else if (header.lightCount || !rtLink.emitterCandidates.empty()) try {
         auto& emitters = rtLink.emitterCandidates;
         header.emitterCount = static_cast<std::uint32_t>(std::min<std::size_t>(emitters.size(), rt_link::MaxEmitters));
         const auto emitterPriority = [&](const rt_link::Emitter& emitter) {
@@ -5461,7 +5636,7 @@ void RtWritePayload()
             return std::max({0.01f, light.color[0], light.color[1], light.color[2]}) / (1 + distance);
         };
         const auto first = candidates.begin(), last = candidates.end();
-        const auto visible = first + rtFrameLights.size();
+        const auto visible = first + drawnLights;
         const auto shadowEnd = first + header.shadowLightCount;
         if (shadowEnd != first)
             std::partial_sort(first, shadowEnd, visible, [&](const auto& a, const auto& b) { return priority(a) > priority(b); });
@@ -5471,9 +5646,12 @@ void RtWritePayload()
             return priority(a) > priority(b);
         });
         std::copy_n(first, header.lightCount, header.lights);
+        rtLink.lightsSent = header.lightCount;
+        rtLink.lightsDrawnSent = 0;
         for (unsigned i = 0; i < header.lightCount; ++i) {
             auto& light = header.lights[i];
             if (light.texture && !QueueRtTexture(light.texture)) light.texture = 0;
+            if (light.flags & rt_link::LightDrawn) ++rtLink.lightsDrawnSent;
         }
     } catch (const std::runtime_error&) {
         header.lightCount = 0;
@@ -5938,6 +6116,13 @@ void RtSceneEndFrame()
             })), header.emitterCount, rtLink.sentTextures.size(),
             static_cast<unsigned>(std::count_if(header.lights, header.lights + header.lightCount,
                 [](const auto& light) { return light.texture != 0; })), message);
+        Log("status stage=rt-lights registry=%zu kept=%u moving=%zu sent=%u sent_drawn=%u sent_registry=%u radius=%.0f "
+            "moved_ever=%u free_slots=%zu next_slot=%u",
+            rtLink.levelLights.size(), rtLink.lightsKept,
+            static_cast<std::size_t>(std::count_if(rtLink.levelLights.begin(), rtLink.levelLights.end(),
+                [](const auto& entry) { return entry.moving; })),
+            rtLink.lightsSent, rtLink.lightsDrawnSent, rtLink.lightsSent - rtLink.lightsDrawnSent, rtLightRadius,
+            rtLink.lightsMoved, rtLink.freeLightSlots.size(), rtLink.nextLightSlot);
     } else if (rtLink.failed) {
         Log("status stage=rt-link failed=1");
     }
@@ -6119,6 +6304,14 @@ DWORD WINAPI Initialize(void* self)
         rtReflections = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Reflections", 0, path) != 0;
         rtLampShadows = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampShadows", 0, path) != 0;
         rtLampLight = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampLight", 0, path) != 0;
+        {
+            wchar_t radius[32]{};
+            GetPrivateProfileStringW(L"RayTracing", L"LightRadius", L"3000", radius, 32, path);
+            const float value = std::wcstof(radius, nullptr);
+            if (std::isfinite(value)) rtLightRadius = std::clamp(value, 0.0f, 100000.0f);
+            light_scan::autoScan = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LightScan", 0, path) != 0;
+            Log("status stage=rt-light-settings radius=%.0f light_scan=%d", rtLightRadius, light_scan::autoScan ? 1 : 0);
+        }
         Log("status stage=rt-settings enabled=%d ambient_occlusion=%d bounce=%d reflections=%d lamp_shadows=%d lamp_light=%d "
             "debug_view=%u toggle=Ctrl+Shift+F5",
             rtEnabled, rtAmbientOcclusion, rtBounce, rtReflections, rtLampShadows, rtLampLight, rtView);

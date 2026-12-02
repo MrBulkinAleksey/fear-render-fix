@@ -33,7 +33,9 @@ struct PointLight
     row_major float4x4 projection;
     float4 nearPlane;
     uint texture;
-    uint3 padding;
+    uint slot;       // the game's level lamp registry slot, one up (0: none)
+    uint generation; // changes when the slot is given to another lamp
+    uint flags;      // 1: the game drew this lamp's lighting this frame
 };
 
 struct Emitter
@@ -77,7 +79,7 @@ cbuffer Constants : register(b0)
     uint shadowLightCount;
     uint reflectionHistoryValid;
     uint emitterCount;
-    PointLight lights[12];
+    PointLight lights[48];
     Emitter emitters[32];
     float2 previousJitter;
 };
@@ -115,6 +117,16 @@ RWTexture2D<float4> reflectionHistoryA : register(u15); // RGB and hit coverage
 RWTexture2D<float4> reflectionHistoryB : register(u16);
 RWTexture2D<float4> reflectionGeometryA : register(u17); // receiver normal, eye depth, reflected hit distance
 RWTexture2D<float4> reflectionGeometryB : register(u18);
+// Per registry slot 16 bytes: generation, frames judged dark, receivers counted this frame. Then a world light gain for
+// reflections and one for the bounce: the screen's and the rebuilt light summed this frame, and the gain.
+RWByteAddressBuffer lampState : register(u19);
+
+static const uint LampStateSlots = 1024;    // rt_link::LightSlots
+static const uint LightDrawn = 1;           // rt_link::LightDrawn
+static const uint LampDarkFrames = 6;
+static const uint LampReceiverTexels = 12;
+static const uint GainOffset = LampStateSlots * 16;
+static const float GainScale = 1024;
 
 float3 WorldAt(int2 pixel, out bool valid)
 {
@@ -430,6 +442,91 @@ float3 ProjectedColor(PointLight light, float3 world)
     return light.color * SampleMaterial(light.texture, face, uv, false);
 }
 
+// A registry lamp the game has not drawn for LampDarkFrames frames while surfaces in its reach were on screen: switched
+// off (or never lighting anything the game shows), so the rays leave it out too until the game draws it again.
+bool LampDark(PointLight light)
+{
+    if (light.slot == 0 || light.slot > LampStateSlots || (light.flags & LightDrawn) != 0) return false;
+    const uint2 state = lampState.Load2((light.slot - 1) * 16);
+    return state.x == light.generation && state.y >= LampDarkFrames;
+}
+
+// Whether a lamp would light this point: within most of its radius, facing it, inside a spot's cone
+bool LampReaches(PointLight light, float3 world, float3 normal)
+{
+    const float3 direction = light.position - world;
+    const float distance = length(direction);
+    if (distance * light.inverseRadius >= 0.85 || dot(normal, direction) <= 0.2 * distance) return false;
+    if (light.type != 1) return true;
+    const float4 worldPosition = float4(world, 1);
+    const float4 projected = mul(light.projection, worldPosition);
+    if (projected.w <= 1e-4 || dot(light.nearPlane, worldPosition) < 0) return false;
+    const float2 uv = projected.xy / projected.w;
+    return all(uv > 0.05) && all(uv < 0.95);
+}
+
+// A visible surface within the reach of a lamp the game left out this frame: Temporal counts the lamp's frames dark
+void CountLampReceivers(float3 world, float3 normal)
+{
+    [loop]
+    for (uint i = 0; i < lightCount; ++i) {
+        const PointLight light = lights[i];
+        if (light.slot == 0 || light.slot > LampStateSlots || (light.flags & LightDrawn) != 0) continue;
+        uint unused;
+        if (LampReaches(light, world, normal)) lampState.InterlockedAdd((light.slot - 1) * 16 + 8, 1, unused);
+    }
+}
+
+// Once a frame per listed lamp, after Trace: drawn resets its dark frames, left out with receivers on screen adds one
+void UpdateLampState(uint index)
+{
+    const PointLight light = lights[index];
+    if (light.slot == 0 || light.slot > LampStateSlots) return;
+    const uint at = (light.slot - 1) * 16;
+    const uint4 state = lampState.Load4(at);
+    const bool same = state.x == light.generation;
+    uint dark = same ? state.y : 0;
+    if ((light.flags & LightDrawn) != 0) dark = 0;
+    else if (same && state.z >= LampReceiverTexels) dark = min(dark + 1, 255u);
+    lampState.Store4(at, uint4(light.generation, dark, 0, 0));
+}
+
+float Luma(float3 color)
+{
+    return dot(color, float3(0.2126, 0.7152, 0.0722));
+}
+
+// The light rebuilt from the world (texture, native ambient, lamps) scaled to what the screen shows for the same
+// surfaces: measured each frame where a hit is both on screen and rebuilt, so a hit off screen is as bright as the
+// same hit on screen. 0 the bounce, 1 reflections (HitRadiance's table).
+float WorldGain(uint table)
+{
+    const float gain = asfloat(lampState.Load(GainOffset + table * 16 + 8));
+    return gain > 0.01 && gain < 100 ? gain : 1;
+}
+
+void AddGainSample(uint table, float3 screen, float3 rebuilt)
+{
+    const float a = min(Luma(screen), 4.0), b = min(Luma(rebuilt), 4.0);
+    if (b < 0.002) return;
+    uint unused;
+    lampState.InterlockedAdd(GainOffset + table * 16, uint(a * GainScale), unused);
+    lampState.InterlockedAdd(GainOffset + table * 16 + 4, uint(b * GainScale), unused);
+}
+
+// After Trace: this frame's ratio eases the gain (5 % a frame) once enough light was summed
+void UpdateGains()
+{
+    [unroll]
+    for (uint table = 0; table < 2; ++table) {
+        const uint at = GainOffset + table * 16;
+        const uint2 sums = lampState.Load2(at);
+        float gain = WorldGain(table);
+        if (sums.y >= uint(8 * GainScale)) gain = lerp(gain, clamp(float(sums.x) / float(sums.y), 0.25, 4.0), 0.05);
+        lampState.Store4(at, uint4(0, 0, asuint(gain), 0));
+    }
+}
+
 // An occluded lamp must not use up a reflection's allowance of two contributing sources.
 float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
 {
@@ -440,6 +537,7 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
     [loop]
     for (uint i = 0; i < lightCount; ++i) {
         const PointLight light = lights[i];
+        if (LampDark(light)) continue;
         const float3 direction = light.position - world;
         const float distance = length(direction);
         const float normalized = distance * light.inverseRadius;
@@ -478,13 +576,32 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
         const float distance = length(toLight);
         shadow.Direction = toLight / distance;
         shadow.TMin = 0;
-        shadow.TMax = max(0, distance - 20);
+        // Only the first seven lamps have their fixtures left out of their rays (rt_server.hpp FixtureLights): the
+        // others stop further short of the lamp, past most of a shade around it
+        shadow.TMax = max(0, distance - (best[selected] < 7 ? 20 : 48));
         if (TraceAny(shadow, 1u << min(best[selected], 7u)) < 0) {
             result += colors[selected];
             if (++contributors == 2) break;
         }
     }
     return min(result * (albedo / 3.14159265), 1);
+}
+
+// A hit's light from the world: its diffuse map (or grey) times the native ambient (reflections) and the lamps
+float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection)
+{
+    const uint diffuse = surface.material.z & 0xffffu;
+    const uint ambient = reflection ? surface.material.w : 0;
+    if (wantLampLight == 0 && !ambient) return 0;
+    const float3 albedo = diffuse ? SampleMaterial(diffuse, 0, uv, true) : 0.18;
+    float3 rebuilt = 0;
+    if (ambient && diffuse) {
+        const float3 tint = float3(ambient & 255, (ambient >> 8) & 255, (ambient >> 16) & 255) / 255.0;
+        // Approximate the native ambient pass from the material and its own ambient colour.
+        rebuilt += albedo * DecodeSrgb(tint);
+    }
+    if (wantLampLight != 0) rebuilt += LampRadiance(world, surface.normal, albedo, reflection);
+    return rebuilt;
 }
 
 // spreadPerUnit: the reflected lobe's width a unit of hit distance (0 for the bounce)
@@ -507,7 +624,9 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
             if (reflection) StoreRadiance(key, shown, table);
             measured = shown;
             confidence = 1;
-        } else {
+        } else if (!reflection || wantLampLight == 0) {
+            // A reflection off screen is lit from the world when the lamps are known (the level's, not only the
+            // frame's): the cache holds what the screen once showed there, older and dependent on where the camera was
             float3 cached;
             float weight = ReadRadiance(key, table, cached) ? 1 : 0;
             if (weight <= 0) {
@@ -524,26 +643,20 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     }
     const float falloff = 1 - smoothstep(ray.TMax * 0.8, ray.TMax, hit);
     const uint emissive = surface.material.z >> 16;
-    if (reflection && confidence >= 0.999) return measured;
-    if (confidence >= 0.999 && !emissive) return ExpandRadiance(measured, 0.25) * falloff;
     const uint diffuse = surface.material.z & 0xffffu;
     const float2 uv = surface.material.z ? SurfaceUv(surface) : 0;
+    // One on-screen hit in sixteen also rebuilds its light from the world, to match the two (WorldGain)
+    if (wantLampLight != 0 && visible >= 0.6 && diffuse && !emissive &&
+        (Hash(asuint(world.x) ^ Hash(asuint(world.y) ^ Hash(asuint(world.z) + frame))) & 15) == 0)
+        AddGainSample(table, shown, RebuiltLight(surface, world, uv, reflection));
+    if (reflection && confidence >= 0.999) return measured;
+    if (confidence >= 0.999 && !emissive) return ExpandRadiance(measured, 0.25) * falloff;
     const float3 emitterColor = emissive ? SampleMaterial(emissive, 0, uv, true) : 0;
     const float3 emission = reflection ? emitterColor : ExpandRadiance(emitterColor, 0);
     const float3 observed = ExpandRadiance(measured / max(confidence, 1e-4), 0.25);
     float3 light = reflection ? measured : max(observed, emission) * confidence;
     if (confidence < 1) {
-        float3 rebuilt = 0;
-        const uint ambient = reflection ? surface.material.w : 0;
-        if (wantLampLight != 0 || ambient) {
-            const float3 albedo = diffuse ? SampleMaterial(diffuse, 0, uv, true) : 0.18;
-            if (ambient && diffuse) {
-                const float3 tint = float3(ambient & 255, (ambient >> 8) & 255, (ambient >> 16) & 255) / 255.0;
-                // Approximate the native ambient pass from the material and its own ambient colour.
-                rebuilt += albedo * DecodeSrgb(tint);
-            }
-            if (wantLampLight != 0) rebuilt += LampRadiance(world, surface.normal, albedo, reflection);
-        }
+        const float3 rebuilt = RebuiltLight(surface, world, uv, reflection) * WorldGain(table);
         light += (reflection ? saturate(rebuilt + emission) : saturate(rebuilt) + emission) * (1 - confidence);
     }
     // Sample listed emitters explicitly. Keep the rest of the hit's radiance in the hemisphere estimator.
@@ -721,6 +834,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 tangent = normalize(cross(tangentSeed, normal));
     const float3 bitangent = cross(normal, tangent);
     const float3 origin = surface + normal * (onScene ? bias : bias + 0.01 * distance);
+
+    // A quarter of the texels a frame look for lamps the game left out although this surface is in their reach
+    if (wantLampLight != 0 && lightCount != 0 && ((id.x + id.y * 3 + frame) & 3) == 0) CountLampReceivers(surface, normal);
 
     uint rotationState = Hash(id.x * 1973 + id.y * 9277 + 1);
     const float viewDepth = dot(worldToClip[3], float4(position, 1));
@@ -1034,6 +1150,9 @@ void FilterReflection(uint2 coord)
 [numthreads(8, 8, 1)]
 void Temporal(uint3 id : SV_DispatchThreadID)
 {
+    // Trace has finished with the lamp states and gains of this frame
+    if (wantLampLight != 0 && id.y == 0 && id.x < lightCount) UpdateLampState(id.x);
+    if (all(id.xy == 0)) UpdateGains();
     if (any(id.xy >= traceSize)) return;
     bool valid;
     const int2 currentPixel = PixelOf(id.xy);
