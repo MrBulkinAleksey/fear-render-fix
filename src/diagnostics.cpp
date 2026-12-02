@@ -5463,6 +5463,11 @@ bool StartLightScan()
         lamp.radius = 1.0f / entry->light.inverseRadius;
         std::copy_n(entry->light.color, 3, lamp.color);
         lamp.type = entry->light.type;
+        for (unsigned axis = 0; axis < 2; ++axis) {
+            const auto& row = entry->light.projection[2 + axis];
+            const float length = std::sqrt(row[0] * row[0] + row[1] * row[1] + row[2] * row[2]);
+            for (unsigned i = 0; i < 3; ++i) lamp.axes[axis][i] = length > 0 ? row[i] / length : 0.0f;
+        }
         lamps.push_back(lamp);
     }
     // Our own copies of the lamps

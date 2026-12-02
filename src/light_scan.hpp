@@ -89,6 +89,7 @@ struct Lamp {
     float radius;
     float color[3];
     std::uint32_t type;
+    float axes[2][3]; // a spot's projector rows 2 and 3 (world to texture), normalized: one of them is its direction
 };
 
 struct Range {
@@ -233,8 +234,10 @@ inline void Run(const std::vector<Lamp>& lamps, const std::vector<Range>& exclud
     log("status stage=light-scan-start lamps=%zu regions=%zu mb=%.1f", lamps.size(), regions.size(), double(total) / 1048576.0);
     for (unsigned i = 0; i < lamps.size(); ++i) {
         const auto& lamp = lamps[i];
-        log("status stage=light-scan-lamp index=%u type=%u position=%.3f,%.3f,%.3f radius=%.3f color=%.3f,%.3f,%.3f", i, lamp.type,
-            lamp.position[0], lamp.position[1], lamp.position[2], lamp.radius, lamp.color[0], lamp.color[1], lamp.color[2]);
+        log("status stage=light-scan-lamp index=%u type=%u position=%.3f,%.3f,%.3f radius=%.3f color=%.3f,%.3f,%.3f "
+            "axis2=%.3f,%.3f,%.3f axis3=%.3f,%.3f,%.3f", i, lamp.type, lamp.position[0], lamp.position[1], lamp.position[2],
+            lamp.radius, lamp.color[0], lamp.color[1], lamp.color[2], lamp.axes[0][0], lamp.axes[0][1], lamp.axes[0][2],
+            lamp.axes[1][0], lamp.axes[1][1], lamp.axes[1][2]);
     }
     const auto excluded = [&](std::uintptr_t address) {
         return std::any_of(exclude.begin(), exclude.end(), [&](const Range& range) { return address >= range.begin && address < range.end; });
@@ -559,6 +562,38 @@ inline void Run(const std::vector<Lamp>& lamps, const std::vector<Range>& exclud
         candidates.size(), references.size(), rootsFound, (unsigned long long)(GetTickCount64() - started));
 }
 
+// The lamp objects the light scan found (2026-12-02: vtable FEAR.exe+0x14EA48 at the object's start, position at +0x20,
+// radius at +0x12C, stride 0x138, a server and a client copy of each), every one in the heap, with their first 0x140
+// bytes: to tell type, on or off, colour, direction and cone apart against the registry's lamps the scan logs before
+inline void Census(LogFunction log)
+{
+    const auto started = GetTickCount64();
+    const auto exe = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    const auto vtable = std::uint32_t(exe + 0x14EA48);
+    const auto regions = Regions();
+    constexpr std::size_t MaxObjects = 512, Bytes = 0x140;
+    Vector<std::uintptr_t> objects;
+    Walk(regions, [&](std::uintptr_t at, const std::uint32_t* words, std::size_t count, std::size_t, unsigned r) {
+        if (regions[r].type == MEM_IMAGE) return;
+        for (std::size_t i = 0; i < count && objects.size() < MaxObjects; ++i)
+            if (words[i] == vtable) objects.push_back(at + i * 4);
+    });
+    log("status stage=light-census objects=%zu vtable=0x%08X ms=%llu", objects.size(), vtable,
+        (unsigned long long)(GetTickCount64() - started));
+    for (unsigned n = 0; n < objects.size(); ++n) {
+        std::uint32_t words[Bytes / 4];
+        if (!Read(objects[n], words, sizeof(words))) continue;
+        const float* position = reinterpret_cast<const float*>(words + 0x20 / 4);
+        log("status stage=light-census-object index=%u address=0x%08X position=%.3f,%.3f,%.3f radius=%.3f", n,
+            unsigned(objects[n]), position[0], position[1], position[2], AsFloat(words[0x12C / 4]));
+        for (unsigned row = 0; row < Bytes / 64; ++row) {
+            char text[16 * 9 + 1];
+            for (unsigned i = 0; i < 16; ++i) std::snprintf(text + i * 9, 10, " %08X", words[row * 16 + i]);
+            log("status stage=light-census-bytes index=%u offset=0x%03X%s", n, row * 64, text);
+        }
+    }
+}
+
 struct Job {
     std::vector<Lamp> lamps;
     std::vector<Range> exclude;
@@ -579,6 +614,7 @@ inline DWORD WINAPI Thread(LPVOID parameter)
         job->exclude.push_back({reinterpret_cast<std::uintptr_t>(job->lamps.data()),
             reinterpret_cast<std::uintptr_t>(job->lamps.data() + job->lamps.size())});
         job->exclude.push_back({reinterpret_cast<std::uintptr_t>(job), reinterpret_cast<std::uintptr_t>(job + 1)});
+        Census(job->log);
         Run(job->lamps, job->exclude, job->log);
     } catch (...) {
         failed = true;
