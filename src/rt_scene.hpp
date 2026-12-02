@@ -116,6 +116,7 @@ struct PositionLayout {
 struct SkinLayout {
     std::uint32_t weightOffset = 0;
     std::uint32_t indexOffset = 0;
+    std::uint32_t weightCount = 3;  // FLOAT1 to FLOAT4 in the vertex; the shader reads float4, the missing ones as 0
     bool valid = false;
 };
 
@@ -303,16 +304,19 @@ inline bool ExtractSkinned(const Store& store, const Instance& instance, const f
             if (done[local]) continue;
             done[local] = true;
             const std::size_t vertex = std::size_t(instance.streamOffset) + std::size_t(std::int64_t(instance.baseVertex) + index) * instance.stride;
-            if (vertex + need > vertexCopy->bytes.size() || instance.skin.weightOffset + 12 > need || instance.skin.indexOffset + 4 > need)
+            const std::uint32_t weightCount = std::min(instance.skin.weightCount, 3u); // SkinPoint uses x, y, z
+            if (vertex + need > vertexCopy->bytes.size() || instance.skin.weightOffset + weightCount * 4 > need ||
+                instance.skin.indexOffset + 4 > need)
                 return false;
-            float weights[3];
+            float weights[3]{};
             std::uint8_t which[4];
-            std::memcpy(weights, vertexCopy->bytes.data() + vertex + instance.skin.weightOffset, sizeof(weights));
+            std::memcpy(weights, vertexCopy->bytes.data() + vertex + instance.skin.weightOffset, weightCount * 4);
             std::memcpy(which, vertexCopy->bytes.data() + vertex + instance.skin.indexOffset, sizeof(which));
             const float* p = &positions[local * 3];
             const float point[4] = {p[0], p[1], p[2], 1.0f};
             float result[3] = {0, 0, 0};
             for (unsigned b = 0; b < 3; ++b) {
+                if (weights[b] == 0) continue; // an unused influence may name any bone
                 if (which[b] >= boneCount || !std::isfinite(weights[b])) return false;
                 const float (*bone)[4] = bones + which[b] * 3;
                 for (unsigned r = 0; r < 3; ++r)

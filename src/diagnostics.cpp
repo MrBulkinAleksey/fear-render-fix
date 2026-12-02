@@ -4913,6 +4913,9 @@ struct RtGather {
     unsigned noPosition = 0;     // draws whose declaration has no float3/float4 position in stream 0
     // Depth-pass draws seen since the last log line and why some were not taken
     unsigned depthDraws = 0, notTriangleList = 0, noBuffers = 0, noMatrix = 0;
+    // Skeletal draws that could not be skinned, by the first reason; the first of them logged with its layout
+    unsigned skinNoWeights = 0, skinNoIndices = 0, skinNoBones = 0, skinBoneCount = 0, skinConstants = 0;
+    bool skinRejectLogged = false;
     // One frame every log interval: every indexed draw, to see which passes draw the level's big buffers
     struct DrawSample {
         const void* vertexBuffer;
@@ -5046,6 +5049,8 @@ struct RtLink {
     std::vector<Prop> props;
     std::uint64_t propFrame = 0;
     unsigned propsRemoved = 0, propsHidden = 0;
+    // Characters since the last log line: why a skeletal instance was not sent, and how many were
+    unsigned skinNoWorld = 0, skinNoBones = 0, skinExtract = 0, skinBudget = 0, skinSent = 0;
     std::vector<std::uint32_t> freeLightSlots;
     std::uint32_t nextLightSlot = 1, lightGeneration = 0;
     std::uint64_t lightFrame = 0;
@@ -5684,18 +5689,31 @@ void RtWritePayload()
     std::unordered_map<std::uint64_t, unsigned> skinnedSeen;
     unsigned skinnedSent = 0;
     for (const auto& instance : rtGather.frame.Last()) {
-        if (!instance.hasWorld) continue;
+        if (!instance.hasWorld) {
+            rtLink.skinNoWorld += instance.skinned;
+            continue;
+        }
         const auto key = rt_scene::GeometryKey(instance);
         if (instance.skinned) {
             const auto* bones = rtGather.frame.LastBones(instance);
-            if (!bones || !rt_scene::ExtractSkinned(store, instance, bones, rtLink.positions, rtLink.indices)) continue;
+            if (!bones) {
+                ++rtLink.skinNoBones;
+                continue;
+            }
+            if (!rt_scene::ExtractSkinned(store, instance, bones, rtLink.positions, rtLink.indices)) {
+                ++rtLink.skinExtract;
+                continue;
+            }
             // Several characters share a mesh: one dynamic geometry each, told apart by their order in the frame
             const auto occurrence = skinnedSeen[key]++;
             const std::uint64_t dynamicKey = (key ^ (std::uint64_t(occurrence + 1) * 0x9e3779b97f4a7c15ull)) | 1;
             const auto vertexCount = std::uint32_t(rtLink.positions.size() / 3);
             const auto triangleCount = std::uint32_t(rtLink.indices.size() / 3);
             const auto bytes = rt_link::RecordBytes(vertexCount, triangleCount);
-            if (rtLink.geometry.size() + bytes > Budget || triangleCount >= rt_link::DynamicGeometry) continue;
+            if (rtLink.geometry.size() + bytes > Budget || triangleCount >= rt_link::DynamicGeometry) {
+                ++rtLink.skinBudget;
+                continue;
+            }
             const auto at = rtLink.geometry.size();
             rtLink.geometry.resize(at + bytes, 0);
             const rt_link::GeometryRecord record{dynamicKey, vertexCount, triangleCount | rt_link::DynamicGeometry};
@@ -5705,6 +5723,7 @@ void RtWritePayload()
                 rtLink.indices.data(), rtLink.indices.size() * sizeof(std::uint32_t));
             ++geometries;
             ++skinnedSent;
+            ++rtLink.skinSent;
             place(instance, dynamicKey);
             continue;
         }
@@ -6158,6 +6177,7 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
 
     IDirect3DVertexDeclaration9* declaration = nullptr;
     bool weights = false, indexed = false;
+    int weightType = -1, indexType = -1;
     if (SUCCEEDED(IDirect3DDevice9_GetVertexDeclaration(device, &declaration)) && declaration) {
         D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH + 1]{};
         UINT elementCount = MAXD3DDECLLENGTH + 1;
@@ -6174,9 +6194,12 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
                     instance.uvOffset = element.Offset;
                     instance.hasUv = true;
                 }
+                if (element.Usage == D3DDECLUSAGE_BLENDWEIGHT && element.UsageIndex == 0) weightType = element.Type;
+                if (element.Usage == D3DDECLUSAGE_BLENDINDICES && element.UsageIndex == 0) indexType = element.Type;
                 if (element.Usage == D3DDECLUSAGE_BLENDWEIGHT && element.UsageIndex == 0 && element.Stream == 0 &&
-                    (element.Type == D3DDECLTYPE_FLOAT3 || element.Type == D3DDECLTYPE_FLOAT4)) {
+                    element.Type >= D3DDECLTYPE_FLOAT1 && element.Type <= D3DDECLTYPE_FLOAT4) {
                     instance.skin.weightOffset = element.Offset;
+                    instance.skin.weightCount = std::uint32_t(element.Type - D3DDECLTYPE_FLOAT1 + 1);
                     weights = true;
                 }
                 if (element.Usage == D3DDECLUSAGE_BLENDINDICES && element.UsageIndex == 0 && element.Stream == 0 &&
@@ -6250,6 +6273,16 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     if (skinnable) {
         instance.skin.valid = true;
         instance.boneRegisters = std::uint32_t(vertexMetadata.boneRegisters);
+    } else if (instance.skinned) {
+        const int bonesAt = vertexMetadata.bones, boneRegisters = vertexMetadata.boneRegisters;
+        ++(!weights ? rtGather.skinNoWeights : !indexed ? rtGather.skinNoIndices : bonesAt < 0 ? rtGather.skinNoBones :
+            (boneRegisters < 3 || boneRegisters > 96 || boneRegisters % 3) ? rtGather.skinBoneCount : rtGather.skinConstants);
+        if (!rtGather.skinRejectLogged) {
+            rtGather.skinRejectLogged = true;
+            Log("status stage=rt-skin-reject weight_type=%d index_type=%d bones_register=%d bone_registers=%d scale_register=%d "
+                "vertex_shader=0x%016llX", weightType, indexType, bonesAt, boneRegisters, scaleRegister,
+                static_cast<unsigned long long>(vertexMetadata.hash));
+        }
     }
     rtGather.frame.Add(instance, skinnable ? bones : nullptr);
 }
@@ -6325,6 +6358,12 @@ void RtSceneEndFrame()
     Log("status stage=rt-scene-draws depth_pass=%u not_triangle_list=%u no_buffers=%u no_matrix=%u", rtGather.depthDraws,
         rtGather.notTriangleList, rtGather.noBuffers, rtGather.noMatrix);
     rtGather.depthDraws = rtGather.notTriangleList = rtGather.noBuffers = rtGather.noMatrix = 0;
+    Log("status stage=rt-skinned unskinnable: no_weights=%u no_indices=%u no_bones=%u bone_count=%u bone_constants=%u; "
+        "payload: no_world=%u no_bones=%u extract_failed=%u over_budget=%u sent=%u",
+        rtGather.skinNoWeights, rtGather.skinNoIndices, rtGather.skinNoBones, rtGather.skinBoneCount, rtGather.skinConstants,
+        rtLink.skinNoWorld, rtLink.skinNoBones, rtLink.skinExtract, rtLink.skinBudget, rtLink.skinSent);
+    rtGather.skinNoWeights = rtGather.skinNoIndices = rtGather.skinNoBones = rtGather.skinBoneCount = rtGather.skinConstants = 0;
+    rtLink.skinNoWorld = rtLink.skinNoBones = rtLink.skinExtract = rtLink.skinBudget = rtLink.skinSent = 0;
     const auto& stats = rtGather.last;
     Log("status stage=rt-scene frames=%u no_camera=%u instances=%u skinned=%u world_shader=%u world_camera=%u "
         "world_missing=%u geometries=%u usable=%u triangles=%llu usable_triangles=%llu unique_triangles=%llu "
