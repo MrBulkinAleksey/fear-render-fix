@@ -14,7 +14,7 @@
 namespace rt_link {
 
 constexpr std::uint32_t Magic = 0x31545246; // FRT1, little endian
-constexpr std::uint32_t Version = 8;
+constexpr std::uint32_t Version = 9;
 
 constexpr std::size_t HeaderBytes = 4096;
 constexpr std::size_t MaxInstances = 16384;
@@ -26,7 +26,7 @@ constexpr unsigned MaxCubeSide = 128;
 constexpr unsigned MaxLights = 12;
 constexpr unsigned MaxEmitters = 32;
 constexpr unsigned ShadowLights = 4;
-constexpr unsigned ShadowFaceSize = 256;
+constexpr unsigned ShadowFaceSize = 1024; // a fence's wire (~0.5 unit) needs ~0.1 unit a texel at 100 units
 constexpr unsigned ShadowWidth = 3 * ShadowFaceSize;
 constexpr unsigned ShadowHeight = 2 * ShadowFaceSize;
 enum LightType : std::uint32_t { Point, Spot, Cube };
@@ -104,7 +104,7 @@ static_assert(sizeof(AlphaRecord) == 12);
 
 constexpr std::uint32_t DynamicGeometry = 0x80000000u;
 constexpr std::uint32_t AlphaGeometry = 0x80000000u;
-constexpr std::uint32_t MaxAlphaSide = 512;
+constexpr std::uint32_t MaxAlphaSide = 1024;
 
 constexpr std::size_t AlphaWords(std::uint32_t width, std::uint32_t height)
 {

@@ -245,10 +245,13 @@ public:
             // a few frames.
             constexpr UINT rows = (RadianceSide + RadianceSweepFrames - 1) / RadianceSweepFrames;
             const LONG top = LONG((radianceSweep_++ % RadianceSweepFrames) * rows);
-            const D3D12_RECT band{0, top, LONG(RadianceSide), std::min(top + LONG(rows), LONG(RadianceSide))};
-            if (clearRadiance || band.top < band.bottom) {
+            const LONG bottom = std::min(top + LONG(rows), LONG(RadianceSide));
+            // The same band of both tables (the game's own colour for the bounce, the lit scene for reflections)
+            const D3D12_RECT bands[2] = {{0, top, LONG(RadianceSide), bottom},
+                {0, top + LONG(RadianceSide), LONG(RadianceSide), bottom + LONG(RadianceSide)}};
+            if (clearRadiance || top < bottom) {
                 list->ClearUnorderedAccessViewUint(gpu, radianceClearHeap_->GetCPUDescriptorHandleForHeapStart(),
-                    reflectionRadiance_.Get(), zero, clearRadiance ? 0 : 1, clearRadiance ? nullptr : &band);
+                    reflectionRadiance_.Get(), zero, clearRadiance ? 0 : 2, clearRadiance ? nullptr : bands);
                 Barrier(list);
             }
             reflectionRadianceValid_ = true;
@@ -545,7 +548,7 @@ private:
         offsetof(TraceConstants, previousJitter) == 20 * 16 + 12 * 128 + 32 * 48);
     static constexpr unsigned ConstantStride = (sizeof(TraceConstants) + 255) & ~255u;
     static constexpr unsigned ConstantEntries = 64;
-    static constexpr unsigned RadianceSide = 1024; // matches rt_trace.hlsl's world-space radiance cache
+    static constexpr unsigned RadianceSide = 1024; // one table's side, as rt_trace.hlsl's world-space radiance cache
     static constexpr unsigned RadianceSweepFrames = 256; // every row cleared once in this many traced frames
     std::uint32_t radianceSweep_ = 0;
 
@@ -625,7 +628,7 @@ private:
         D3D12_UNORDERED_ACCESS_VIEW_DESC radianceView{};
         radianceView.Format = DXGI_FORMAT_R32_UINT;
         radianceView.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        reflectionRadiance_ = Texture(RadianceSide, RadianceSide, radianceView.Format);
+        reflectionRadiance_ = Texture(RadianceSide, 2 * RadianceSide, radianceView.Format); // two tables, one above the other
         device_->CreateUnorderedAccessView(reflectionRadiance_.Get(), nullptr, &radianceView,
             radianceClearHeap_->GetCPUDescriptorHandleForHeapStart());
         WriteView(reflectionRadiance_.Get(), radianceView.Format, ReflectionRadiance);
@@ -938,7 +941,7 @@ private:
     // The alpha tested geometries' texture coordinates and alpha texels. The uint4 table holds the first
     // texture coordinate, first texel word, texture width, and height packed with AlphaRef in the upper 16 bits.
     // The buffers are appended as geometry arrives and start over at each epoch.
-    static constexpr std::uint64_t AlphaInfoBytes = 65536ull * 16, AlphaUvBytes = 32ull << 20, AlphaTexelBytes = 32ull << 20;
+    static constexpr std::uint64_t AlphaInfoBytes = 65536ull * 16, AlphaUvBytes = 32ull << 20, AlphaTexelBytes = 128ull << 20; // up to 128 images of 1024x1024
     struct AlphaStaging {
         std::vector<std::uint32_t> infos, uvs, words;
         std::uint64_t infoStart = 0, uvStart = 0, wordStart = 0;

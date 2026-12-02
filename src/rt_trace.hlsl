@@ -15,9 +15,11 @@
 // history whose distance from the last eye disagrees (newly seen places, moving things) is dropped.
 // Spatial: a 5x5 blur of the histories that keeps to surfaces of about the same distance; also into the game's copies
 // with the view depth (.a, 0 where there is no surface), which the game's indirect light upsamples.
-// Reflections (wantReflection): one ray a texel over half the material's GGX lobe; Temporal resolves them into their
-// own history (hit distance checked only for near-mirrors, misses only lower the coverage), Spatial blurs them by
-// roughness into the game's copy.
+// Reflections (wantReflection): one ray a texel over half the material's GGX lobe (bounded VNDF, R2 sequence), the
+// hit's light read from the lit scene as SSR reads it and averaged over the full lobe's width there; Temporal resolves
+// them into their own history (near-mirrors followed by their mirror image, the history clamped to this frame's
+// spread, lone bright samples cut, misses only lowering the coverage), Spatial blurs them a little by roughness into
+// the game's copy. The radiance cache keeps two tables: the game's own colour for the bounce, the lit scene for these.
 // ShadowMaps: radial depth of up to four lamps into a 3x2 cube atlas, a lamp a channel, for the lamps' own shaders.
 // Show: the occlusion (views 1, 2), the bounce (view 4) or the reflections (view 5) over the left half (or all) of
 // FSR's output.
@@ -265,8 +267,20 @@ float TraceAny(RayDesc ray)
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : -1;
 }
 
-// The scene's light where a world point is visible. Reflections also fade this sample at the screen edge.
-float LightAt(float3 world, float3 eye, bool reflection, out float3 light)
+// The light the game shows at a pixel. Reflections read the lit scene, the image SSR reads, so the two agree where
+// they meet; the bounce reads the game's own colour before our lighting, which would otherwise feed back into itself.
+float3 SceneLight(int2 at, bool reflection)
+{
+    float3 color;
+    [branch] if (useNativeColor && !reflection) color = nativeColor[at].bgr;
+    else color = sceneColor[at].rgb;
+    return color * color;
+}
+
+// The scene's light where a world point is visible. Reflections also fade this sample at the screen edge, and with a
+// spread (world units across the reflected lobe at the hit) average the pixels around it as SSR does: four taps at that
+// radius in pixels (at most 10) on the same surface, the centre counted twice.
+float LightAt(float3 world, float3 eye, bool reflection, float spread, out float3 light)
 {
     light = 0;
     const float4 clip = mul(worldToClip, float4(world, 1));
@@ -281,10 +295,23 @@ float LightAt(float3 world, float3 eye, bool reflection, out float3 light)
     const float expected = length(world - eye);
     const float tolerance = reflection ? max(2, 0.01 * expected) : 0.03 * expected + 4;
     if (!valid || abs(length(seen - eye) - expected) > tolerance) return 0;
-    float3 color;
-    [branch] if (useNativeColor) color = nativeColor[at].bgr;
-    else color = sceneColor[at].rgb;
-    light = color * color;
+    light = SceneLight(at, reflection);
+    const float radius = reflection ? min(10.0, spread * length(worldToClip[1].xyz) * renderSize.y / clip.w) : 0;
+    [branch] if (radius >= 0.75) {
+        float3 sum = light * 2;
+        float weight = 2;
+        [unroll] for (int i = 0; i < 4; ++i) {
+            const float2 axis = i < 2 ? float2(1, 0) : float2(0, 1);
+            const int2 tap = int2(round(pixel + axis * ((i & 1) ? -radius : radius)));
+            if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
+            bool tapValid;
+            const float3 tapSeen = WorldAt(tap, tapValid);
+            const float w = tapValid ? saturate(1 - abs(length(tapSeen - eye) - expected) / max(4, 0.015 * expected)) : 0;
+            sum += SceneLight(tap, true) * w;
+            weight += w;
+        }
+        light = sum / weight;
+    }
     const float2 edge = 0.5 - abs((pixel + 0.5) / renderSize - 0.5);
     return reflection ? smoothstep(0, 0.075, min(edge.x, edge.y)) : 1;
 }
@@ -297,9 +324,10 @@ uint RadianceKey(int3 cell, HitSurface surface)
         Hash(surface.slot * 65537u + surface.primitive + (surface.frontFace ? 0x9e3779b9u : 0u)));
 }
 
-uint2 RadianceTexel(uint key)
+// Two tables one above the other: 0 the game's own colour (the bounce), 1 the lit scene (reflections)
+uint2 RadianceTexel(uint key, uint table)
 {
-    return uint2(key & 1023u, (key >> 10) & 1023u);
+    return uint2(key & 1023u, ((key >> 10) & 1023u) + table * 1024u);
 }
 
 uint RadianceTag(uint key)
@@ -307,18 +335,18 @@ uint RadianceTag(uint key)
     return 1 + (key >> 20);
 }
 
-void StoreReflectionRadiance(uint key, float3 color)
+void StoreRadiance(uint key, float3 color, uint table)
 {
     const uint3 rgb = uint3(round(sqrt(saturate(color)) * float3(63, 127, 63)));
     const uint packed = (RadianceTag(key) << 19) | (rgb.b << 13) | (rgb.g << 6) | rgb.r;
-    const uint2 at = RadianceTexel(key);
+    const uint2 at = RadianceTexel(key, table);
     uint unused;
     InterlockedExchange(reflectionRadiance[at], packed, unused);
 }
 
-bool ReadReflectionRadiance(uint key, out float3 color)
+bool ReadRadiance(uint key, uint table, out float3 color)
 {
-    const uint2 at = RadianceTexel(key);
+    const uint2 at = RadianceTexel(key, table);
     uint packed;
     InterlockedOr(reflectionRadiance[at], 0, packed);
     const float3 rgb = float3(packed & 63, (packed >> 6) & 127, (packed >> 13) & 63) / float3(63, 127, 63);
@@ -458,14 +486,16 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
     return min(result * (albedo / 3.14159265), 1);
 }
 
-float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, out float hit)
+// spreadPerUnit: the reflected lobe's width a unit of hit distance (0 for the bounce)
+float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit, out float hit)
 {
     HitSurface surface;
     hit = TraceNearest(ray, true, true, surface);
     if (hit < 0) return 0;
     const float3 world = ray.Origin + ray.Direction * hit;
     float3 shown;
-    const float visible = LightAt(world, eye, reflection, shown);
+    const float visible = LightAt(world, eye, reflection, hit * spreadPerUnit, shown);
+    const uint table = reflection ? 1 : 0;
     float confidence = visible;
     float3 measured = shown * visible;
     if (useNativeColor && surface.level) {
@@ -473,18 +503,18 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, out float hit)
         const int3 cell = int3(round(cellPosition));
         const uint key = RadianceKey(cell, surface);
         if (visible >= 0.6) {
-            if (reflection) StoreReflectionRadiance(key, shown);
+            if (reflection) StoreRadiance(key, shown, table);
             measured = shown;
             confidence = 1;
         } else {
             float3 cached;
-            float weight = ReadReflectionRadiance(key, cached) ? 1 : 0;
+            float weight = ReadRadiance(key, table, cached) ? 1 : 0;
             if (weight <= 0) {
                 const float3 offset = cellPosition - cell;
                 const float3 axis = abs(offset);
                 const int3 neighbour = axis.x >= max(axis.y, axis.z) ? int3(sign(offset.x), 0, 0) :
                     axis.y >= axis.z ? int3(0, sign(offset.y), 0) : int3(0, 0, sign(offset.z));
-                weight = ReadReflectionRadiance(RadianceKey(cell + neighbour, surface), cached) ? 0.6 : 0;
+                weight = ReadRadiance(RadianceKey(cell + neighbour, surface), table, cached) ? 0.6 : 0;
             }
             weight *= 1 - visible;
             measured += cached * weight;
@@ -584,23 +614,33 @@ float3 ReflectionNormal(int2 pixel, float3 geometric)
     return dot(shading, geometric) > 0.15 ? shading : geometric;
 }
 
-// Sample the visible GGX normals by stretching the view to the unit-roughness hemisphere (Heitz, JCGT 2018).
+// Sample the visible GGX normals over a spherical cap (Dupuy and Benyoub 2023), the cap bounded so that no sample
+// leaves below the surface's horizon where it could not reflect anything (Eto and Tokuyoshi 2023)
 float3 GlossyDirection(float3 forward, float3 normal, float alpha, float2 samplePoint)
 {
     const float3 seed = abs(normal.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
     const float3 tangent = normalize(cross(seed, normal));
     const float3 bitangent = cross(normal, tangent);
-    const float3 viewLocal = -float3(dot(forward, tangent), dot(forward, bitangent), dot(forward, normal));
-    const float3 stretched = normalize(float3(viewLocal.xy * alpha, max(1e-4, viewLocal.z)));
-    const float planar = dot(stretched.xy, stretched.xy);
-    const float3 horizontal = planar > 1e-8 ? float3(-stretched.y, stretched.x, 0) * rsqrt(planar) : float3(1, 0, 0);
-    const float3 vertical = cross(stretched, horizontal);
-    const float angle = 6.2831853 * samplePoint.y;
-    float2 disk = sqrt(samplePoint.x) * float2(cos(angle), sin(angle));
-    disk.y = lerp(sqrt(saturate(1 - disk.x * disk.x)), disk.y, 0.5 + 0.5 * stretched.z);
-    const float3 hemi = disk.x * horizontal + disk.y * vertical + sqrt(saturate(1 - dot(disk, disk))) * stretched;
-    const float3 localNormal = normalize(float3(hemi.xy * alpha, max(0, hemi.z)));
-    return reflect(forward, localNormal.x * tangent + localNormal.y * bitangent + localNormal.z * normal);
+    const float3 view = -float3(dot(forward, tangent), dot(forward, bitangent), dot(forward, normal));
+    const float3 viewStd = normalize(float3(view.xy * alpha, view.z));
+    const float phi = 6.2831853 * samplePoint.x;
+    const float a = saturate(alpha);
+    const float s = 1 + length(view.xy);
+    const float a2 = a * a, s2 = s * s;
+    const float k = (1 - a2) * s2 / (s2 + a2 * view.z * view.z);
+    const float b = view.z > 0 ? k * viewStd.z : viewStd.z;
+    const float z = (1 - samplePoint.y) * (1 + b) - b;
+    const float sinTheta = sqrt(saturate(1 - z * z));
+    const float3 halfStd = viewStd + float3(sinTheta * cos(phi), sinTheta * sin(phi), z);
+    const float3 local = normalize(float3(halfStd.xy * alpha, max(1e-6, halfStd.z)));
+    return reflect(forward, local.x * tangent + local.y * bitangent + local.z * normal);
+}
+
+// A low-discrepancy point (Roberts' R2 sequence), rotated per texel so that neighbours differ: successive frames cover
+// the square evenly instead of clumping as independent random points do
+float2 Sequence(uint index, float2 rotation)
+{
+    return frac(rotation + float(index & 0xffffu) * float2(0.7548776662, 0.5698402910));
 }
 
 float2 PackNormal(float3 normal)
@@ -690,8 +730,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const bool onScene = hit >= 0 && abs(hit - distance) < max(4.0, 0.03 * distance);
     const float3 surface = onScene ? eye + forward * hit : position;
     if (observeRadiance && primary.level && abs(hit - distance) <= max(2, 0.01 * distance)) {
-        const float3 color = nativeColor[pixel].bgr;
-        StoreReflectionRadiance(RadianceKey(int3(round(surface / 6)), primary), color * color);
+        const uint key = RadianceKey(int3(round(surface / 6)), primary);
+        StoreRadiance(key, SceneLight(pixel, false), 0);
+        StoreRadiance(key, SceneLight(pixel, true), 1);
     }
 
     const float3 tangentSeed = abs(normal.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
@@ -717,28 +758,29 @@ void Trace(uint3 id : SV_DispatchThreadID)
             // spatial pass widens the result by the full roughness instead.
             const float alpha = 0.25 * rough * rough;
             uint reflectedState = Hash(state ^ 0x6ab3f923u);
-            const float u = Random(reflectedState), v = Random(reflectedState);
+            const float2 rotation = float2(Random(reflectedState), Random(reflectedState));
             RayDesc ray;
             ray.Origin = origin;
-            ray.Direction = rough > 0 ? GlossyDirection(forward, shading, alpha, float2(u, v)) : reflect(forward, shading);
+            ray.Direction = rough > 0 ? GlossyDirection(forward, shading, alpha, Sequence(frame, rotation)) : reflect(forward, shading);
             ray.TMin = 2;
             ray.TMax = 1200;
             float hit = -1;
             float3 reflection = 0;
             const float cosine = dot(ray.Direction, shading);
             // No masking term: the composite's Fresnel and roughness fade already stand for it, as they do for SSR
-            if (cosine > 0 && dot(ray.Direction, normal) > 0) reflection = HitRadiance(ray, eye, true, hit);
+            // The hit's light is averaged over the full lobe's width there, as SSR averages its hit
+            if (cosine > 0 && dot(ray.Direction, normal) > 0) reflection = HitRadiance(ray, eye, true, rough * rough * 0.07, hit);
             reflectionRaw[id.xy] = float4(reflection, viewDepth);
             reflectionGuide[id.xy] = float4(PackNormal(shading), hit, rough);
         }
     }
     if (wantOcclusion == 0 && wantBounce == 0) return;
     float occluded = 0;
+    const float2 occlusionRotation = float2(Random(state), Random(state));
     for (uint i = 0; i < rays; ++i) {
         RayDesc ray;
         ray.Origin = origin;
-        const float u = Random(state), v = Random(state);
-        ray.Direction = Hemisphere(normal, tangent, bitangent, float2(u, v));
+        ray.Direction = Hemisphere(normal, tangent, bitangent, Sequence(frame * rays + i, occlusionRotation));
         ray.TMin = 0;
         ray.TMax = reach;
         const float t = TraceAny(ray);
@@ -749,17 +791,15 @@ void Trace(uint3 id : SV_DispatchThreadID)
     float3 bounce = 0;
     if (wantBounce != 0) {
         const uint hemisphereRays = bounceRays > 1 && emitterCount > 0 ? bounceRays - 1 : bounceRays;
-        const float rotation = Random(state);
+        const float2 bounceRotation = float2(Random(state), Random(state));
         for (uint i = 0; i < hemisphereRays; ++i) {
             RayDesc ray;
             ray.Origin = origin;
-            const float radiusSample = Random(state);
-            const float azimuthSample = frac(rotation + (i + Random(state)) / hemisphereRays);
-            ray.Direction = Hemisphere(normal, tangent, bitangent, float2(radiusSample, azimuthSample));
+            ray.Direction = Hemisphere(normal, tangent, bitangent, Sequence(frame * hemisphereRays + i, bounceRotation));
             ray.TMin = 0;
             ray.TMax = bounceReach;
             float distanceHit;
-            bounce += HitRadiance(ray, eye, false, distanceHit);
+            bounce += HitRadiance(ray, eye, false, 0, distanceHit);
         }
         bounce /= max(hemisphereRays, 1u);
         if (emitterCount > 0 && bounceRays > 0) bounce += SampleEmitter(origin, normal, state);
@@ -823,12 +863,22 @@ float3 LimitRadiance(float3 color, float limit)
     return color * min(1, limit / max(RadiancePeak(color), 1e-4));
 }
 
-// Keep coherent highlights and only limit samples that stand far above nearby samples on the same receiver.
-float NeighbourRadianceLimit(uint2 coord, float distance, bool reflection, float4 guide)
+// This frame's rays around a texel on the same receiver (depth, and for reflections normal, roughness and a hit):
+// how bright the texel itself may be, and the mean and spread for keeping the history in range
+struct Neighbourhood
+{
+    float limit;    // relative: a lone sample far above every neighbour is cut, in a dark room as much as in a lit one
+    float3 mean;    // with the texel itself, already limited
+    float3 sigma;
+    uint count;     // neighbours that passed (without the texel)
+};
+
+Neighbourhood GatherNeighbourhood(uint2 coord, float distance, bool reflection, float4 guide, float3 centre, bool fresh)
 {
     const float tolerance = max(3, 0.015 * distance);
     const float3 normal = reflection ? UnpackNormal(guide.xy) : 0;
     float brightest = 0, second = 0;
+    float3 sum = 0, squares = 0;
     uint neighbours = 0;
     [unroll]
     for (int i = 0; i < 9; ++i) {
@@ -847,8 +897,20 @@ float NeighbourRadianceLimit(uint2 coord, float distance, bool reflection, float
         const float peak = RadiancePeak(value.rgb);
         second = max(second, min(brightest, peak));
         brightest = max(brightest, peak);
+        sum += value.rgb;
+        squares += value.rgb * value.rgb;
     }
-    return neighbours >= 3 ? max(0.10, max(brightest, 3 * second) + 0.04) : 32;
+    Neighbourhood result;
+    result.count = neighbours;
+    // Without history (a place just come into view, the dots of a quick turn) the texel may not pass the second
+    // brightest neighbour; with it, twice that or the brightest, which keeps edges and real small highlights
+    result.limit = neighbours >= 3 ? max(1e-3, fresh ? second : max(brightest, 2 * second)) : 32;
+    const float3 limited = LimitRadiance(centre, result.limit);
+    sum += limited;
+    squares += limited * limited;
+    result.mean = sum / (neighbours + 1);
+    result.sigma = sqrt(max(0, squares / (neighbours + 1) - result.mean * result.mean));
+    return result;
 }
 
 void ResolveReflection(uint2 coord, float3 position)
@@ -861,8 +923,14 @@ void ResolveReflection(uint2 coord, float3 position)
         float blend = 1;
         color.a = guide.z > 0 ? 1 : 0;
         geometry = float4(guide.xy, current.a, guide.z);
+        // A near-mirror's reflection moves with the reflected object's mirror image, behind the surface along the view
+        // ray by the hit distance, not with the surface: follow that image into the last frame so that turning the
+        // camera keeps the history instead of smearing or dropping it. Rougher lobes blur the image: the surface.
+        const bool virtualImage = guide.z > 0 && guide.w < 0.2;
+        const float3 followed = virtualImage ? position + normalize(position - Eye()) * guide.z : position;
+        float total = 0;
         if (reflectionHistoryValid) {
-            const float4 previous = mul(previousWorldToClip, float4(position, 1));
+            const float4 previous = mul(previousWorldToClip, float4(followed, 1));
             if (previous.w > 0) {
                 const float2 ndc = previous.xy / previous.w;
                 const float2 pixel = (ndc * float2(0.5, -0.5) + 0.5) * renderSize + previousJitter;
@@ -871,14 +939,15 @@ void ResolveReflection(uint2 coord, float3 position)
                 const float2 f = frac(texel);
                 const float3 normal = UnpackNormal(guide.xy);
                 float4 history = 0;
-                float total = 0, hitTotal = 0, hitWeight = 0;
+                float hitTotal = 0, hitWeight = 0;
                 [unroll]
                 for (int i = 0; i < 4; ++i) {
                     const int2 corner = int2(i & 1, i >> 1);
                     const int2 tap = base + corner;
                     if (any(tap < 0) || any(tap >= int2(traceSize))) continue;
                     const float4 old = parity == 0 ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
-                    if (old.z <= 0 || abs(old.z - previous.w) > max(3, previous.w * 0.015) ||
+                    // The image's own depth is not the receiver's there: then the normal and the hit distance decide
+                    if (old.z <= 0 || (!virtualImage && abs(old.z - previous.w) > max(3, previous.w * 0.015)) ||
                         dot(normal, UnpackNormal(old.xy)) < 0.96) continue;
                     // Only a near-mirror's hit distance tells its reflected object apart; a glossy lobe's rays land at
                     // different distances every frame, and dropping the history on that showed raw single rays
@@ -910,15 +979,18 @@ void ResolveReflection(uint2 coord, float3 position)
                 }
             }
         }
-        float limit = 32;
-        // Very glossy surfaces can legitimately show a point-sized highlight on just one pixel.
-        [branch] if (guide.w > 0.16 && max(RadiancePeak(current.rgb), RadiancePeak(previousColor)) > 0.10) {
-            limit = lerp(4, NeighbourRadianceLimit(coord, current.a, true, guide), smoothstep(0.16, 0.42, guide.w));
+        const bool fresh = blend >= 1;
+        const Neighbourhood around = GatherNeighbourhood(coord, current.a, true, guide, current.rgb, fresh);
+        // A near-mirror can show a lamp's glint on a single texel: limited only where it has no history yet
+        const float limit = guide.w < 0.16 && !fresh ? 32 : around.limit;
+        // The history kept within the spread of this frame's rays around it (wider on rougher, noisier lobes), so that
+        // what moved or went dark does not linger
+        if (!fresh && around.count >= 3) {
+            const float3 reach = around.sigma * lerp(1.5, 3.0, saturate(guide.w * 2)) + 0.002;
+            previousColor = clamp(previousColor, around.mean - reach, around.mean + reach);
         }
         // A miss (nothing within reach) only lowers the coverage: blended in as black it dimmed the reflection
-        color.rgb = guide.z > 0 || blend >= 1
-            ? lerp(LimitRadiance(previousColor, limit * 1.5), LimitRadiance(current.rgb, limit), blend)
-            : LimitRadiance(previousColor, limit * 1.5);
+        color.rgb = guide.z > 0 || fresh ? lerp(previousColor, LimitRadiance(current.rgb, limit), blend) : previousColor;
     }
     if (parity == 0) {
         reflectionHistoryB[coord] = color;
@@ -941,7 +1013,7 @@ void FilterReflection(uint2 coord)
     }
     const float4 guide = reflectionGuide[coord];
     const float3 normal = UnpackNormal(guide.xy);
-    const float spread = 0.5 + 3 * guide.w; // texels
+    const float spread = 0.5 + 1.5 * guide.w; // texels; the hits themselves are already averaged over the lobe
     const float tolerance = max(3, 0.015 * depthC);
     float3 sum = centre.rgb;
     float weight = 1;
@@ -1021,10 +1093,13 @@ void Temporal(uint3 id : SV_DispatchThreadID)
     const float4 result = float4(blended, distance, valid ? frames : 0, 0);
     float3 blendedBounce = 0;
     if (keepBounce) {
-        float limit = 32;
-        [branch] if (max(RadiancePeak(bounce.rgb), RadiancePeak(previousBounce)) > 0.10)
-            limit = NeighbourRadianceLimit(id.xy, bounce.a, false, 0);
-        blendedBounce = lerp(LimitRadiance(previousBounce, limit * 1.5), LimitRadiance(bounce.rgb, limit), bounceBlend);
+        // Relative to the neighbours, so the dark is covered too (the dots of a turn were bounce rays of a place just
+        // come into view, too dim for a fixed threshold). The history only loses what stands far above this frame's
+        // rays: four rays a texel are mostly dark or mostly lit by chance, and a tight clamp would make it flicker.
+        const bool fresh = bounceBlend >= 1;
+        const Neighbourhood around = GatherNeighbourhood(id.xy, bounce.a, false, 0, bounce.rgb, fresh);
+        const float historyLimit = max(around.limit * 2, RadiancePeak(around.mean + 4 * around.sigma));
+        blendedBounce = lerp(LimitRadiance(previousBounce, historyLimit), LimitRadiance(bounce.rgb, around.limit), bounceBlend);
     }
     const float4 bounceResult = float4(blendedBounce, 0);
     if (parity == 0) {

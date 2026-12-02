@@ -362,6 +362,24 @@ struct AlphaImage {
     std::vector<std::uint8_t> texels;
 };
 
+// Halve an alpha image until both sides fit maxSide, each texel the largest of the 2x2 it covers (an odd last row or
+// column folds into the one before), so a solid of one texel still passes the test where a box filter loses it
+inline void HalveAlphaByMaximum(AlphaImage& image, std::uint32_t maxSide)
+{
+    while (image.width > maxSide || image.height > maxSide) {
+        const std::uint32_t width = std::max(1u, image.width / 2), height = std::max(1u, image.height / 2);
+        std::vector<std::uint8_t> halved(std::size_t(width) * height, 0);
+        for (std::uint32_t y = 0; y < image.height; ++y)
+            for (std::uint32_t x = 0; x < image.width; ++x) {
+                auto& texel = halved[std::size_t(std::min(y / 2, height - 1)) * width + std::min(x / 2, width - 1)];
+                texel = std::max(texel, image.texels[std::size_t(y) * image.width + x]);
+            }
+        image.width = width;
+        image.height = height;
+        image.texels = std::move(halved);
+    }
+}
+
 // D3DFORMAT values the alpha images are read from (the D3D-free side of them)
 enum class AlphaFormat : std::uint32_t {
     A8R8G8B8 = 21, A1R5G5B5 = 25, A4R4G4B4 = 26, A8 = 28,

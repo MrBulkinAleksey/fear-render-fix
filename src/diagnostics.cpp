@@ -5766,25 +5766,20 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
                 const std::uint32_t id = RtAlphaTextureId(texture);
                 auto& entry = rtLink.alphaTextures[id];
                 if (id && (entry.width != top.Width || entry.height != top.Height || entry.format != top.Format)) {
-                    // Keep the first mip that fits the alpha image budget
+                    // The top level, halved by the maximum down to the alpha image budget: the game's own mips average
+                    // a fence's wire of a texel or two below AlphaRef, and rays went through the holes that left
+                    // (blue dots in the alignment check, a fence without a shadow). Thin solids get a little thicker.
                     entry = {};
                     entry.width = top.Width;
                     entry.height = top.Height;
                     entry.format = top.Format;
-                    const DWORD levels = IDirect3DTexture9_GetLevelCount(map);
-                    DWORD level = 0;
-                    D3DSURFACE_DESC desc = top;
-                    while (level + 1 < levels && (desc.Width > rt_link::MaxAlphaSide || desc.Height > rt_link::MaxAlphaSide)) {
-                        ++level;
-                        IDirect3DTexture9_GetLevelDesc(map, level, &desc);
-                    }
                     D3DLOCKED_RECT locked{};
-                    if ((desc.Pool == D3DPOOL_MANAGED || desc.Pool == D3DPOOL_SYSTEMMEM) && desc.Width <= rt_link::MaxAlphaSide &&
-                        desc.Height <= rt_link::MaxAlphaSide &&
-                        SUCCEEDED(IDirect3DTexture9_LockRect(map, level, &locked, nullptr, D3DLOCK_READONLY))) {
-                        entry.readable = locked.Pitch > 0 && rt_scene::ReadAlphaImage(std::uint32_t(desc.Format),
-                            static_cast<const std::uint8_t*>(locked.pBits), std::size_t(locked.Pitch), desc.Width, desc.Height, entry.image);
-                        IDirect3DTexture9_UnlockRect(map, level);
+                    if ((top.Pool == D3DPOOL_MANAGED || top.Pool == D3DPOOL_SYSTEMMEM) && top.Width <= 4096 && top.Height <= 4096 &&
+                        SUCCEEDED(IDirect3DTexture9_LockRect(map, 0, &locked, nullptr, D3DLOCK_READONLY))) {
+                        entry.readable = locked.Pitch > 0 && rt_scene::ReadAlphaImage(std::uint32_t(top.Format),
+                            static_cast<const std::uint8_t*>(locked.pBits), std::size_t(locked.Pitch), top.Width, top.Height, entry.image);
+                        IDirect3DTexture9_UnlockRect(map, 0);
+                        if (entry.readable) rt_scene::HalveAlphaByMaximum(entry.image, rt_link::MaxAlphaSide);
                     }
                     if (!entry.readable) ++rtLink.alphaUnreadable;
                 }
