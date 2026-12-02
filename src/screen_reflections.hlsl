@@ -194,21 +194,48 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
         const float4 old = float4(dot(PreviousProjection[0], clip), dot(PreviousProjection[1], clip),
             dot(PreviousProjection[2], clip), dot(PreviousProjection[3], clip));
         const float2 source = old.xy / max(old.w, 1e-4) * float2(0.5, -0.5) + 0.5 + (0.5 + Jitter.xy) * Frame.xy;
-        if (old.w > 0 && all(source > 0) && all(source < 1)) {
-            const float2 oldQ = max(0, (source / Frame.xy - 0.5) * 0.5);
-            const float2 oldBase = floor(oldQ), oldF = frac(oldQ);
+        if (old.w > 0) {
             float3 raySum = 0;
             float rayWeight = 0;
-            [unroll]
-            for (int j = 0; j < 4; ++j) {
-                const float2 corner = float2(j % 2, j / 2);
-                const float2 tap = min(oldBase + corner, rcp(Temporal.zw) - 1);
-                const float4 sample = tex2Dlod(RayReflections, float4((tap + 0.5) * Temporal.zw, 0, 0));
-                const float2 w = lerp(1 - oldF, oldF, corner);
-                const float depthWeight = saturate(1 - abs(sample.a - old.w) / max(4, old.w * 0.025));
-                const float weight = sample.a > 0 ? w.x * w.y * depthWeight : 0;
-                raySum += sample.rgb * weight;
-                rayWeight += weight;
+            if (all(source > 0) && all(source < 1)) {
+                const float2 oldQ = max(0, (source / Frame.xy - 0.5) * 0.5);
+                const float2 oldBase = floor(oldQ), oldF = frac(oldQ);
+                [unroll]
+                for (int j = 0; j < 4; ++j) {
+                    const float2 corner = float2(j % 2, j / 2);
+                    const float2 tap = min(oldBase + corner, rcp(Temporal.zw) - 1);
+                    const float4 sample = tex2Dlod(RayReflections, float4((tap + 0.5) * Temporal.zw, 0, 0));
+                    const float2 w = lerp(1 - oldF, oldF, corner);
+                    const float depthWeight = saturate(1 - abs(sample.a - old.w) / max(4, old.w * 0.025));
+                    const float weight = sample.a > 0 ? w.x * w.y * depthWeight : 0;
+                    raySum += sample.rgb * weight;
+                    rayWeight += weight;
+                }
+            }
+            // Just come into view (off the last frame's edge, or behind what stood in front of it there): the last
+            // trace has nothing here and the surface showed black until this frame's trace arrived. The nearest of
+            // its texels at this depth, mostly the same surface further on, stand in meanwhile
+            if (rayWeight <= 0) {
+                const float2 centre = clamp(source, Frame.xy, 1 - Frame.xy);
+                const float2 directions[8] = {float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
+                    float2(0.7, 0.7), float2(-0.7, 0.7), float2(0.7, -0.7), float2(-0.7, -0.7)};
+                [loop]
+                for (int ring = 1; ring <= 5 && rayWeight <= 0; ++ring) {
+                    const float radius = exp2(ring); // 2 to 32 trace texels
+                    [unroll]
+                    for (int k = 0; k < 8; ++k) {
+                        const float2 tapUV = centre + directions[k] * radius * Temporal.zw;
+                        if (any(tapUV <= 0) || any(tapUV >= 1)) continue;
+                        const float4 sample = tex2Dlod(RayReflections, float4(tapUV, 0, 0));
+                        const float weight = sample.a > 0 ? saturate(1 - abs(sample.a - old.w) / max(8, old.w * 0.08)) : 0;
+                        raySum += sample.rgb * weight;
+                        rayWeight += weight;
+                    }
+                }
+                if (rayWeight > 0) {
+                    raySum /= rayWeight;
+                    rayWeight = 1;
+                }
             }
             // SSR first: it shows this frame's image exactly where it reaches (characters included); the DXR hit, a
             // frame old and reprojected, fills only what SSR's confidence leaves (off screen, behind things, misses)
