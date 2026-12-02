@@ -1036,7 +1036,8 @@ void Temporal(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= traceSize)) return;
     bool valid;
-    const float3 position = WorldAt(PixelOf(id.xy), valid);
+    const int2 currentPixel = PixelOf(id.xy);
+    const float3 position = WorldAt(currentPixel, valid);
     if (wantReflection != 0) ResolveReflection(id.xy, position);
     if (wantOcclusion == 0 && wantBounce == 0) return;
     const float current = raw[id.xy];
@@ -1047,6 +1048,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
     float blended = current;
     float3 previousBounce = 0;
     float bounceBlend = 1;
+    float motionResponse = 0;
     float frames = 1;
     if (historyValid != 0 && valid) {
         // Where this surface was in the last frame's trace texels
@@ -1078,6 +1080,9 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                 blended = lerp(sum / weight, current, 1 / frames);
                 // The bounce's rays are fewer and noisier: a longer history
                 if (keepBounce) {
+                    const float2 displacement = (pixel - previousJitter) - (float2(currentPixel) - jitter);
+                    const float2 traceMotion = displacement * float2(traceSize) / float2(renderSize);
+                    motionResponse = smoothstep(0.5, 4.0, length(traceMotion));
                     previousBounce = bounceSum / weight;
                     bounceBlend = 1 / min(frames * 2, 32);
                 }
@@ -1097,7 +1102,16 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         // Ease in the individual texel as it accumulates samples; a single lucky ray
         // in frame two of a disocclusion is almost as noisy as one in frame one.
         const float bootstrap = around.count >= 3 ? saturate((5 - frames) * 0.25) : 0;
-        const float3 estimate = lerp(limitedBounce, LimitRadiance(around.mean, around.limit), bootstrap);
+        // A reprojected surface can pass the depth test but carry stale lighting. Only speed up
+        // when neighbouring rays agree on the change. Use their filtered colour for the faster update.
+        float response = 0;
+        if (motionResponse > 0 && around.count >= 3) {
+            const float3 excess = abs(previousBounce - around.mean) - 1.5 * around.sigma;
+            const float3 scale = max(max(previousBounce, around.mean), 0.01);
+            response = motionResponse * smoothstep(0.1, 0.6, RadiancePeak(excess / scale));
+        }
+        bounceBlend = lerp(bounceBlend, max(bounceBlend, 0.25), response);
+        const float3 estimate = lerp(limitedBounce, LimitRadiance(around.mean, around.limit), max(bootstrap, response));
         blendedBounce = lerp(LimitRadiance(previousBounce, historyLimit), estimate, bounceBlend);
     }
     const float4 bounceResult = float4(blendedBounce, 0);
