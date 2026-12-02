@@ -677,9 +677,10 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
             if (reflection) StoreRadiance(key, shown, table);
             measured = shown;
             confidence = 1;
-        } else if (!reflection || wantLampLight == 0) {
-            // A reflection off screen is lit from the world when the lamps are known (the level's, not only the
-            // frame's): the cache holds what the screen once showed there, older and dependent on where the camera was
+        } else {
+            // Off screen the cache holds what the screen showed there when it was seen; the world's light fills what
+            // it does not cover. Reflections once took the world's light alone with the lamps on: where the lamps are
+            // not known (or voted dark) hits off screen came out black and the reflection changed with the view
             float3 cached;
             float weight = ReadRadiance(key, table, cached) ? 1 : 0;
             if (weight <= 0) {

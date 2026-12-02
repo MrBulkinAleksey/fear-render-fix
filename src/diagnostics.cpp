@@ -5468,15 +5468,18 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
     for (std::size_t i = 0; i < rtFrameLights.size(); ++i) {
         if (matched[i] >= 0) continue;
         const auto& light = rtFrameLights[i];
+        // A lamp in the very place with another radius than its last draw is the same lamp too (a flickering lamp's
+        // radius changes from frame to frame: each radius made an entry, ten of one lamp, kept and voted dark)
         float best = 96.0f * 96.0f;
         for (std::size_t j = 0; j < registry.size(); ++j) {
             const auto& entry = registry[j];
-            if (entry.lastFrame == frame || entry.lastFrame + 3 < frame || !sameKind(entry.light, light)) continue;
+            if (entry.lastFrame == frame || entry.lastFrame + 3 < frame || entry.light.type != light.type) continue;
             float distance = 0;
             for (unsigned axis = 0; axis < 3; ++axis) {
                 const float offset = entry.light.position[axis] - light.position[axis];
                 distance += offset * offset;
             }
+            if (!sameKind(entry.light, light) && distance > 1.0f) continue;
             if (distance < best) {
                 best = distance;
                 matched[i] = std::ptrdiff_t(j);
@@ -5485,9 +5488,11 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
         if (matched[i] >= 0) {
             auto& entry = registry[std::size_t(matched[i])];
             entry.lastFrame = frame;
-            if (!entry.moving) ++rtLink.lightsMoved;
-            entry.moving = true;
-            entry.lastMoved = now;
+            if (best > 1.0f) {
+                if (!entry.moving) ++rtLink.lightsMoved;
+                entry.moving = true;
+                entry.lastMoved = now;
+            }
         }
     }
     for (std::size_t i = 0; i < rtFrameLights.size(); ++i) {
