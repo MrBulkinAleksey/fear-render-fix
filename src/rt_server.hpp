@@ -71,6 +71,7 @@ public:
         device_->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &prebuild);
         tlas_ = Buffer(D3D12_HEAP_TYPE_DEFAULT, prebuild.ResultDataMaxSizeInBytes,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true);
+        tlas_->SetName(L"Ray tracing top level");
         tlasScratch_ = Buffer(D3D12_HEAP_TYPE_DEFAULT, prebuild.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
         CreateTracing();
         log_("Ray tracing: DXR 1.1, top level %.1f MB for %zu instances", double(prebuild.ResultDataMaxSizeInBytes) / 1048576.0,
@@ -380,8 +381,13 @@ public:
         const auto start = std::chrono::steady_clock::now();
         header.seenSerial = header.serial;
         if (header.epoch != epoch_) {
-            // A level went: nothing of the old one may be built on or traced again
-            if (value_) WaitFor(value_);
+            // A level went: nothing of the old one may be built on or traced again. The last frame's FSR list, which
+            // traced the old top level, ran after the builds' own fence value: wait for the whole queue, or the bottom
+            // levels freed below may still be read (a page fault that removes the device)
+            if (value_) {
+                Check(queue_->Signal(fence_.Get(), ++value_), "Signal");
+                WaitFor(value_);
+            }
             if (!blas_.empty()) log_("Ray tracing: epoch %u, %zu bottom levels dropped", header.epoch, blas_.size());
             blas_.clear();
             retired_.clear();
@@ -1237,6 +1243,7 @@ private:
         }
         bottom.result = Buffer(D3D12_HEAP_TYPE_DEFAULT, prebuild.ResultDataMaxSizeInBytes,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true);
+        bottom.result->SetName(dynamic ? L"Ray tracing bottom level (character)" : L"Ray tracing bottom level");
         auto scratch = Buffer(D3D12_HEAP_TYPE_DEFAULT, prebuild.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
         build.DestAccelerationStructureData = bottom.result->GetGPUVirtualAddress();
         build.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();

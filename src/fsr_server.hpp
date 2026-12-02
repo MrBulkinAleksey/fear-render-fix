@@ -69,6 +69,9 @@ public:
                     Configure();
                     Respond(serial, true, "configured %ux%u to %ux%u", width_, height_, outputWidth_, outputHeight_);
                 } else if (command == fsr_link::Command::Evaluate || command == fsr_link::Command::TraceDiffuse) {
+                    // A removed device takes every list without an error and runs none: the output would stay the
+                    // last frame before it for good. Fail instead, so the game turns FSR off and shows its own frame
+                    if (device_ && device_->GetDeviceRemovedReason() != S_OK) throw std::runtime_error("the D3D12 device was removed");
                     Evaluate(command == fsr_link::Command::TraceDiffuse);
                     Respond(serial, true, "");
                 } else {
@@ -76,6 +79,7 @@ public:
                 }
             } catch (const std::exception& error) {
                 Log("Request %u failed: %s", unsigned(command), error.what());
+                LogDeviceRemoved();
                 // The game's copy of the output waits for this frame's fence value: let it go
                 if (command == fsr_link::Command::Evaluate || command == fsr_link::Command::TraceDiffuse) LetGo(shared_->fenceValue);
                 Respond(serial, false, "%s", error.what());
@@ -154,6 +158,7 @@ private:
             scene_.Update(header, sceneView_);
         } catch (const std::exception& error) {
             Log("Ray tracing failed: %s", error.what());
+            LogDeviceRemoved();
             std::snprintf(header.message, sizeof(header.message), "%s", error.what());
             header.state = rt_link::State::Failed;
         }
@@ -199,6 +204,48 @@ private:
     unsigned statsFrames_ = 0, statsGpuFrames_ = 0, statsPassthrough_ = 0;
     double statsCpu_ = 0, statsCpuMax_ = 0, statsGpu_ = 0, statsGpuMax_ = 0;
 
+    // Once, when the device is gone: the reason, the command lists that did not finish and where in them, and the
+    // page fault's address with the allocations there
+    void LogDeviceRemoved()
+    {
+        static bool logged = false;
+        if (logged || !device_) return;
+        const HRESULT reason = device_->GetDeviceRemovedReason();
+        if (reason == S_OK) return;
+        logged = true;
+        Log("Device removed: reason %08lX", static_cast<unsigned long>(reason));
+        ComPtr<ID3D12DeviceRemovedExtendedData> dred;
+        if (FAILED(device_.As(&dred))) {
+            Log("Device removed: no DRED on this system");
+            return;
+        }
+        D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT crumbs{};
+        if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&crumbs))) {
+            unsigned lists = 0;
+            for (auto* node = crumbs.pHeadAutoBreadcrumbNode; node && lists < 16; node = node->pNext) {
+                const UINT done = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0;
+                if (done >= node->BreadcrumbCount) continue;
+                ++lists;
+                Log("Device removed: list %s on queue %s stopped at %u of %u, next operation %d",
+                    node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "?",
+                    node->pCommandQueueDebugNameA ? node->pCommandQueueDebugNameA : "?", done, node->BreadcrumbCount,
+                    node->pCommandHistory && done < node->BreadcrumbCount ? int(node->pCommandHistory[done]) : -1);
+                for (UINT i = done >= 3 ? done - 3 : 0; i < std::min(node->BreadcrumbCount, done + 3); ++i)
+                    Log("Device removed:   operation %u: %d%s", i, int(node->pCommandHistory[i]), i == done ? " <- next" : "");
+            }
+        }
+        D3D12_DRED_PAGE_FAULT_OUTPUT fault{};
+        if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&fault))) {
+            Log("Device removed: page fault at 0x%llX", static_cast<unsigned long long>(fault.PageFaultVA));
+            unsigned count = 0;
+            for (auto* node = fault.pHeadExistingAllocationNode; node && count < 8; node = node->pNext, ++count)
+                Log("Device removed:   allocation there: %s type %d", node->ObjectNameA ? node->ObjectNameA : "?", int(node->AllocationType));
+            count = 0;
+            for (auto* node = fault.pHeadRecentFreedAllocationNode; node && count < 8; node = node->pNext, ++count)
+                Log("Device removed:   recently freed there: %s type %d", node->ObjectNameA ? node->ObjectNameA : "?", int(node->AllocationType));
+        }
+    }
+
     static void Log(const char* format, ...)
     {
         SYSTEMTIME time;
@@ -236,6 +283,12 @@ private:
         adapter->GetDesc1(&description);
         std::snprintf(adapterName_, sizeof(adapterName_), "%ls", description.Description);
         Log("Adapter: %s", adapterName_);
+        // Device Removed Extended Data: if the GPU drops the device, the log can say which command and which memory
+        ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(dred.GetAddressOf())))) {
+            dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        }
         Check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device_.GetAddressOf())), "D3D12CreateDevice");
 
         D3D12_COMMAND_QUEUE_DESC queueDesc{};
@@ -732,6 +785,7 @@ private:
             } catch (const std::runtime_error& error) {
                 static unsigned reported = 0;
                 if (reported++ < 5) Log("Trace failed: %s", error.what());
+                LogDeviceRemoved();
             }
             for (unsigned i = 0; i < handed; ++i)
                 std::swap(handOver[i].Transition.StateBefore, handOver[i].Transition.StateAfter);
