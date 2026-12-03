@@ -6674,6 +6674,12 @@ void CaptureAmbientOnly(IDirect3DDevice9* device)
 {
     if (rtAmbientOnlyCopied || rtBounceOverAmbient <= 0 || !rtBounce || !gbufferTargets.written || live.evaluated ||
         !LiveActive() || !live.backBuffer) return;
+    // At a lamp's light pass: a glowing layer (SRCALPHA/ONE, a vending machine's panel) comes right after its surface's
+    // ambient pass, before the rest of the ambient pass
+    {
+        IDirect3DPixelShader9* pixel = nullptr;
+        if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel || LookupShader(pixel).inverseLightRadius < 0) return;
+    }
     DWORD blend = FALSE, destination = 0, operation = 0;
     if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||
         FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_DESTBLEND, &destination)) || destination != D3DBLEND_ONE ||
@@ -6835,6 +6841,30 @@ const shader_bytecode::Metadata* RtAmbientMaterial(IDirect3DDevice9* device)
     return mainScene ? &metadata : nullptr;
 }
 
+// A glowing layer drawn over a surface after its ambient pass: additive (source alpha or one onto one), not a lamp's
+// light. A vending machine's lit panel is one (picked in game: ambient pass, lamp, then this layer with SRCALPHA/ONE),
+// and taking materials from the ambient pass alone left the level without emitters: the traced bounce had no glow
+const shader_bytecode::Metadata* RtGlowLayer(IDirect3DDevice9* device)
+{
+    if (live.evaluated || !LiveActive() || (!rtBounce && !rtReflections && rtView != 4 && rtView != 5)) return nullptr;
+    IDirect3DPixelShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return nullptr;
+    const auto& metadata = LookupShader(shader);
+    if ((metadata.diffuseSampler < 0 && metadata.emissiveSampler < 0) || !metadata.hash || metadata.depthEncodeRG ||
+        metadata.inverseLightRadius >= 0 || shader_bytecode::SikkmodSkyMaterial(metadata.hash)) return nullptr;
+    DWORD blend = FALSE, source = 0, destination = 0, operation = 0;
+    if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_SRCBLEND, &source)) ||
+        (source != D3DBLEND_SRCALPHA && source != D3DBLEND_ONE) ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_DESTBLEND, &destination)) || destination != D3DBLEND_ONE ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_BLENDOP, &operation)) || operation != D3DBLENDOP_ADD) return nullptr;
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return nullptr;
+    const bool mainScene = target == live.backBuffer;
+    IDirect3DSurface9_Release(target);
+    return mainScene ? &metadata : nullptr;
+}
+
 std::uint32_t ReadRtAmbientColor(IDirect3DDevice9* device)
 {
     IDirect3DVertexShader9* shader = nullptr;
@@ -6866,7 +6896,8 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
         return;
     }
     const auto* materialShader = depthPass ? nullptr : RtAmbientMaterial(device);
-    if (!depthPass && !materialShader) return;
+    const auto* glowShader = depthPass || materialShader ? nullptr : RtGlowLayer(device);
+    if (!depthPass && !materialShader && !glowShader) return;
 
     rt_scene::Instance instance;
     IDirect3DVertexBuffer9* buffer = nullptr;
@@ -6889,6 +6920,30 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     instance.vertexCount = vertices;
     instance.startIndex = start;
     instance.triangleCount = count;
+    if (glowShader) {
+        // Its texture as the emissive map of the same geometry's material, if it glows at all
+        const int sampler = glowShader->emissiveSampler >= 0 ? glowShader->emissiveSampler : glowShader->diffuseSampler;
+        const std::uint32_t glow = ReadRtTexture(device, sampler);
+        const auto texture = glow ? rtLink.textures.find(glow) : rtLink.textures.end();
+        if (texture == rtLink.textures.end() || !texture->second.emits) return;
+        auto& ranges = rtLink.materials[rt_scene::MaterialRangeKey(instance)];
+        const auto found = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) {
+            return range.start == start && range.triangles == count;
+        });
+        if (found == ranges.end()) {
+            RtLink::Material material{};
+            material.emissive = glow;
+            ranges.push_back({start, count, material});
+        } else {
+            found->material.emissive = glow;
+        }
+        static bool reported = false;
+        if (!reported) {
+            Log("status stage=rt-glow-layer shader=0x%016llX", static_cast<unsigned long long>(glowShader->hash));
+            reported = true;
+        }
+        return;
+    }
     if (!depthPass) {
         RtLink::Material material{
             materialShader->diffuseSampler >= 0 ? ReadRtTexture(device, materialShader->diffuseSampler) : 0,
