@@ -4329,8 +4329,10 @@ void ProbeGBuffer(IDirect3DDevice9* device)
         if (!point) continue;
         const DWORD specular = texels[i][2];
         const float gloss = float(specular >> 24) / 255.0f;
-        // scene_radiance.hlsli MaterialRoughness
-        const float roughness = 0.94f + (0.10f - 0.94f) * gloss;
+        // scene_radiance.hlsli MaterialRoughness, from the gloss and the specular's level (linear)
+        float level = float(std::max({(specular >> 16) & 255u, (specular >> 8) & 255u, specular & 255u})) / 255.0f;
+        if (g.specularSrgb) level = level <= 0.04045f ? level / 12.92f : std::pow((level + 0.055f) / 1.055f, 2.4f);
+        const float roughness = std::max(0.94f + (0.10f - 0.94f) * gloss, 0.94f + (0.10f - 0.94f) * std::clamp(level * 2, 0.0f, 1.0f));
         Log("status stage=gbuffer-probe x=%u y=%u normal=%08lX albedo=%08lX specular=%08lX read=%d%d%d specular_srgb=%d gloss=%.3f "
             "roughness=%.3f full_res=%d blur=%.2f", unsigned(point >> 32) - 1, unsigned(point & 0xffffffffu) - 1,
             static_cast<unsigned long>(texels[i][0]), static_cast<unsigned long>(texels[i][1]), static_cast<unsigned long>(specular),

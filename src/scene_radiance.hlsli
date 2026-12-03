@@ -33,7 +33,16 @@ float3 PackHdr(float3 light)
     return sqrt(CompressLinear(light));
 }
 
-float MaterialRoughness(float gloss)
+// From the specular map's gloss (alpha) and its level, linear: a dim specular is not glossy whatever its alpha. Many
+// of FEAR's specular maps are DXT1 without alpha, which reads 1: a concrete wall and a dark wooden shelf came out as
+// mirrors (0.1). Sikkmod's own roughness falls with the level likewise
+float MaterialRoughness(float3 specular, float gloss)
 {
-    return lerp(0.94, 0.10, saturate(gloss));
+    const float fromGloss = lerp(0.94, 0.10, saturate(gloss));
+    const float fromLevel = lerp(0.94, 0.10, saturate(max(specular.r, max(specular.g, specular.b)) * 2));
+    return max(fromGloss, fromLevel);
 }
+
+// A reflection fades out over these roughnesses: sharp as the reflections are (ScreenReflectionsBlur 0), a rough
+// surface showed a crisp image of a bright doorway where a real one spreads it into a faint glow
+static const float ReflectionFadeStart = 0.7, ReflectionFadeEnd = 0.85;

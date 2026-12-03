@@ -102,8 +102,10 @@ float4 ReflectionTrace(float2 traceUV : TEXCOORD0) : COLOR0
     float4 miss = float4(0, 0, 0, -1);
     float4 spec = tex2Dlod(GBufferSpecular, float4(uv, 0, 0));
     // Alpha 0: no ray here, the composite reads the representatives around
-    if (!representative && MaterialRoughness(spec.a) >= Reflection.w) return 0;
-    if (max(spec.r, max(spec.g, spec.b)) < 0.02) return miss;
+    const float roughness = MaterialRoughness(spec.rgb, spec.a);
+    if (!representative && roughness >= Reflection.w) return 0;
+    // Past ReflectionFadeEnd the composite shows none of it
+    if (max(spec.r, max(spec.g, spec.b)) < 0.02 || roughness >= ReflectionFadeEnd) return miss;
 
     float3 p = ViewPosition(uv, z);
     float3 n = ReflectionSurfaceNormal(uv, p);
@@ -176,7 +178,7 @@ float4 ReflectionTrace(float2 traceUV : TEXCOORD0) : COLOR0
     }
     if (hitConfidence <= 0) return miss;
     const bool skinned = Reflection.z > 0 && SkinnedAt(hitUV);
-    const float3 hitLight = HitRadiance(hitUV, hitDepth, hitDistance, MaterialRoughness(spec.a), skinned);
+    const float3 hitLight = HitRadiance(hitUV, hitDepth, hitDistance, roughness, skinned);
     return float4(hitLight * hitConfidence, hitConfidence + (skinned ? 1 : 0));
 }
 
@@ -197,7 +199,7 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
     float2 base = floor(q), f = frac(q);
     float3 radiance = 0;
     float total = 0, coverage = 0;
-    const bool smooth = MaterialRoughness(spec.a) < Reflection.w;
+    const bool smooth = MaterialRoughness(spec.rgb, spec.a) < Reflection.w;
     if (smooth) {
         // Its own ray
         const float4 own = tex2Dlod(Reflections, float4(uv, 0, 0));
@@ -298,12 +300,13 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
         }
     }
 
-    float roughness = MaterialRoughness(spec.a);
+    float roughness = MaterialRoughness(spec.rgb, spec.a);
     float3 f0 = min(spec.rgb * spec.rgb * 0.55, 0.65);
     float grazing = 1 - saturate(dot(n, normalize(-p)));
     float3 f90 = saturate(f0 * 4 + 0.04) * (1 - 0.85 * roughness);
     float3 fresnel = lerp(f0, max(f0, f90), pow(grazing, 5));
-    float3 light = radiance * fresnel * Reflection.x * (1 - 0.72 * roughness);
+    float3 light = radiance * fresnel * Reflection.x * (1 - 0.72 * roughness) *
+        (1 - smoothstep(ReflectionFadeStart, ReflectionFadeEnd, roughness));
     // HDR light added to the unpacked scene and packed back: an untouched pixel comes back exactly, a bright
     // reflection rolls off instead of clipping
     if (Reflection.z > 0) return float4(PackHdr(UnpackHdr(scene.rgb) + light), scene.a);

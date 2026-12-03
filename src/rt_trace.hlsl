@@ -164,11 +164,20 @@ bool ReflectionAnchor(uint2 texel)
     return !FullReflectionGrid() || all((texel & 1) == 0);
 }
 
+// The receiver's roughness from the G-buffer's specular (scene_radiance.hlsli MaterialRoughness)
+float ReceiverRoughness(int2 pixel)
+{
+    const float4 spec = reflectionSpecular[pixel];
+    float3 level = spec.rgb;
+    if (reflectionNormalMode == 2) level = lerp(pow((level + 0.055) / 1.055, 2.4), level / 12.92, step(level, 0.04045));
+    return MaterialRoughness(level, spec.a);
+}
+
 // The texel takes its reflection from the anchors around it: a rough receiver off the anchor of its block
 bool ReflectionSkipped(uint2 texel, int2 pixel)
 {
     if (ReflectionAnchor(texel) || reflectionNormalMode == 0) return false;
-    return MaterialRoughness(reflectionSpecular[pixel].a) >= reflectionFullRoughness;
+    return ReceiverRoughness(pixel) >= reflectionFullRoughness;
 }
 
 float3 Eye()
@@ -961,8 +970,10 @@ void Trace(uint3 id : SV_DispatchThreadID)
         [branch] if (reflectionNormalMode) spec = reflectionSpecular[pixel];
         specColor = reflectionNormalMode == 2 ? DecodeSrgb(spec.rgb) : spec.rgb;
         specGloss = spec.a;
+        // Past ReflectionFadeEnd the composite shows none of it
         reflective = viewDepth > 0 && viewDepth <= 65504 && dot(shading, shading) > 0.5 && dot(-forward, shading) > 0 &&
-            max(specColor.r, max(specColor.g, specColor.b)) >= 0.02;
+            max(specColor.r, max(specColor.g, specColor.b)) >= 0.02 &&
+            (reflectionNormalMode == 0 || MaterialRoughness(specColor, specGloss) < ReflectionFadeEnd);
     }
     if (view != 3 && wantOcclusion == 0 && wantBounce == 0 && !reflective && !observeRadiance && !countLamps) {
         ClearTrace(id.xy);
@@ -1003,7 +1014,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         reflectionRaw[id.xy] = 0;
         reflectionGuide[id.xy] = 0;
         if (reflective) {
-            const float rough = reflectionNormalMode ? MaterialRoughness(specGloss) : 0;
+            const float rough = reflectionNormalMode ? MaterialRoughness(specColor, specGloss) : 0;
             // Match the SSR ray at the seam. Roughness changes the hit footprint and receiver filter.
             RayDesc ray;
             ray.Origin = origin;
@@ -1074,7 +1085,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     if (!valid) return; // Trace cleared it
     const float viewDepth = dot(worldToClip[3], float4(position, 1));
     if (viewDepth <= 0 || viewDepth > 65504) return;
-    const float rough = MaterialRoughness(reflectionSpecular[pixel].a);
+    const float rough = ReceiverRoughness(pixel);
     const float tolerance = max(3, 0.015 * viewDepth);
     const int2 base = int2(id.xy) & ~1;
     const float2 f = float2(int2(id.xy) - base) * 0.5;

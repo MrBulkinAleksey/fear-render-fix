@@ -76,7 +76,8 @@ void Prepare(uint3 id : SV_DispatchThreadID)
         float3 level3 = spec.rgb;
         if (specularSrgb) level3 *= level3;
         const float level = max(level3.r, max(level3.g, level3.b));
-        const float roughness = 0.94 + (0.10 - 0.94) * spec.a; // scene_radiance.hlsli MaterialRoughness
+        // scene_radiance.hlsli MaterialRoughness
+        const float roughness = max(lerp(0.94, 0.10, saturate(spec.a)), lerp(0.94, 0.10, saturate(level * 2)));
         reactiveness = reactive * saturate(level * 4) * saturate((0.8 - roughness) / 0.5);
     }
     reactiveOut[id.xy] = reactiveness;
