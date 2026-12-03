@@ -758,6 +758,7 @@ private:
                 settings.reflection = reflectionForGame || rtView == 5;
                 settings.reflectionNormalsSrgb = (shared_->rtView & fsr_link::RtReflectionNormalsSrgb) != 0;
                 settings.reflectionFullRoughness = shared_->reflectionFullRoughness;
+                settings.emissiveBoost = std::isfinite(shared_->bounceEmissive) ? std::clamp(shared_->bounceEmissive, 0.0f, 64.0f) : 4.0f;
                 settings.lampLight = (shared_->rtView & fsr_link::RtLampLight) != 0;
                 if (lampShadows || settings.lampLight) {
                     const auto& header = *reinterpret_cast<const rt_link::Header*>(sceneView_);

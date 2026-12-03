@@ -85,7 +85,8 @@ cbuffer Constants : register(b0)
     uint atrousStep;    // Atrous: this pass's tap spacing in trace texels (1, 2, 4, 8); after the passes, non-zero
     uint atrousPass;    // Atrous: 0-3, which buffers it reads and writes
     float reflectionFullRoughness; // a receiver smoother than this traces its own reflection ray on the full grid
-    uint3 constantsPadding;
+    float emissiveBoost;           // the bounce's light from glowing surfaces, times this ([RayTracing] BounceEmissive)
+    uint2 constantsPadding;
 };
 
 RaytracingAccelerationStructure scene : register(t0);
@@ -760,6 +761,9 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     const uint diffuse = surface.material.z & 0xffffu;
     const float2 uv = surface.material.z ? SurfaceUv(surface) : 0;
     const float3 emitterColor = emissive ? SampleMaterial(emissive, 0, uv, true) : 0;
+    // FEAR's glowing surfaces are LDR textures: at the bounce's physical strength a vending machine's panel threw no
+    // glow you could see on the floor. The bounce takes theirs times emissiveBoost (SampleEmitter likewise)
+    const float emissionScale = reflection ? 1 : emissiveBoost;
     const bool glowing = Luma(emitterColor) > 0.02;
     // One hit in sixteen: on screen it also rebuilds its light from the world, to match the two (WorldGain); off
     // screen it is counted, and counted black where even the matched light leaves it so
@@ -780,7 +784,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     }
     if (reflection && confidence >= 0.999) return measured;
     if (confidence >= 0.999 && !emissive) return measured * falloff;
-    const float3 emission = ExpandLinear(emitterColor);
+    const float3 emission = ExpandLinear(emitterColor) * emissionScale;
     const float3 observed = measured / max(confidence, 1e-4);
     float3 light = reflection ? measured : max(observed, emission) * confidence;
     if (confidence < 1) {
@@ -851,7 +855,7 @@ float3 SampleEmitter(float3 origin, float3 normal, inout uint state)
     const float falloff = 1 - smoothstep(bounceReach * 0.8, bounceReach, distance);
     const float weight = cosine * abs(dot(areaNormal, direction)) * total /
         (3.14159265 * distance * distance * selectedWeight);
-    return emission * (min(weight, 8) * falloff);
+    return emission * (min(weight, 8) * falloff * emissiveBoost);
 }
 
 float3 StoredNormal(int2 pixel, out bool written)

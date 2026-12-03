@@ -175,6 +175,8 @@ bool rtBounce = false; // [RayTracing] Bounce: the traced bounce takes the scree
 // The share of it, 0 to 1: at 1 a vending machine's green glow on the floor, weaker than the floor's ambient, was gone
 float rtBounceOverAmbient = 0.5f;
 unsigned rtAmbientOnlyCopies = 0; // frames the ambient-only copy was taken, since the last log line
+// [RayTracing] BounceEmissive: the traced bounce's light from glowing surfaces, times this
+float rtBounceEmissive = 4.0f;
 bool rtAmbientOnlyCopied = false; // this frame's scene as the ambient pass left it is in the ambient-only copy
 IDirect3DTexture9* RtAmbientOnlyToApply(UINT width, UINT height);
 bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
@@ -4524,6 +4526,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     shared.objectMotion = objectMotion != nullptr;
     shared.reflectionFullRoughness = ReflectionFullRoughness();
     shared.reflectionReactive = reflectionReactive;
+    shared.bounceEmissive = rtBounceEmissive;
     shared.rtView = (!diffuseOnly && rtEnabled ? rtView : 0) | (rtOcclusion ? fsr_link::RtOcclusionForGame : 0) |
         (rtBounced ? fsr_link::RtBounceForGame : 0) | (rtReflection ? fsr_link::RtReflectionForGame : 0) |
         (rtShadows ? fsr_link::RtLampShadowsForGame : 0) | (rtLampLight ? fsr_link::RtLampLight : 0) |
@@ -4779,6 +4782,10 @@ void EndLightingFrame()
     if (const int milli = live_server::rtBounceStrengthRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
         rtBounceStrength = milli / 1000.0f;
         Log("status stage=rt-bounce strength=%.3f", rtBounceStrength);
+    }
+    if (const int milli = live_server::bounceEmissiveRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
+        rtBounceEmissive = milli / 1000.0f;
+        Log("status stage=rt-bounce emissive=%.2f", rtBounceEmissive);
     }
     if (const int milli = live_server::bounceOverAmbientRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
         rtBounceOverAmbient = milli / 1000.0f;
@@ -7344,6 +7351,8 @@ DWORD WINAPI Initialize(void* self)
             const float value = std::wcstof(radius, nullptr);
             if (std::isfinite(value)) rtLightRadius = std::clamp(value, 0.0f, 100000.0f);
             light_scan::autoScan = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LightScan", 0, path) != 0;
+            GetPrivateProfileStringW(L"RayTracing", L"BounceEmissive", L"4", radius, 32, path);
+            if (const float boost = std::wcstof(radius, nullptr); std::isfinite(boost)) rtBounceEmissive = std::clamp(boost, 0.0f, 64.0f);
             GetPrivateProfileStringW(L"RayTracing", L"BounceOverAmbient", L"0.5", radius, 32, path);
             if (const float share = std::wcstof(radius, nullptr); std::isfinite(share)) rtBounceOverAmbient = std::clamp(share, 0.0f, 1.0f);
             GetPrivateProfileStringW(L"RayTracing", L"BounceStrength", rtBounceOverAmbient > 0 ? L"1" : L"0.5", radius, 32, path);
