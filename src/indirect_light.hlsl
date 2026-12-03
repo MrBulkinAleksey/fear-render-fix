@@ -337,6 +337,9 @@ float4 IndirectLight(float2 uv : TEXCOORD0) : COLOR0
     float darken = lerp(1, saturate(multiBounce), Occlusion.y);
 
     float fade = saturate((Settings.w - z) / (0.25 * Settings.w));
+    // The hands and weapon follow the eye, so their accumulated bounce changes abruptly as the camera moves.
+    // Fade the bounce for near skinned receivers to preserve the game's lighting on the view model.
+    if (material.a > 0.6 && material.a < 0.9) fade *= smoothstep(100.0, 140.0, z);
     // Light a surface receives comes back by its albedo: in linear terms the diffuse map's colour squared; without the
     // G-buffer, an estimate from the lit colour as before. Read through sRGB conversion it is linear already.
     float3 linearAlbedo = GBuffer.y > 0 ? material.rgb : material.rgb * material.rgb;
