@@ -366,8 +366,9 @@ struct Upscaler {
     };
 
     // Color, depth and motion in the compute read state, output in the unordered access state
+    // reactive, if given: FSR's reactive mask (R8, render size) in the unordered-access state
     void Dispatch(ID3D12GraphicsCommandList* command, ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* motion,
-        ID3D12Resource* output, const Frame& frame)
+        ID3D12Resource* output, ID3D12Resource* reactive, const Frame& frame)
     {
         ffxDispatchDescUpscale dispatch{};
         dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
@@ -376,6 +377,7 @@ struct Upscaler {
         dispatch.depth = ffxApiGetResourceDX12(depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
         dispatch.motionVectors = ffxApiGetResourceDX12(motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
         dispatch.output = ffxApiGetResourceDX12(output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (reactive) dispatch.reactive = ffxApiGetResourceDX12(reactive, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
         dispatch.renderSize = {frame.width, frame.height};
         dispatch.upscaleSize = {frame.outputWidth, frame.outputHeight};
         dispatch.motionVectorScale = {1.0f, 1.0f};
@@ -395,7 +397,7 @@ struct Upscaler {
     void Dispatch(ID3D12GraphicsCommandList* command, const InputHeader& capture, const Texture& color,
         const Texture& depth, const Texture& motion, const Texture& output, bool reset)
     {
-        Dispatch(command, color.image.Get(), depth.image.Get(), motion.image.Get(), output.image.Get(),
+        Dispatch(command, color.image.Get(), depth.image.Get(), motion.image.Get(), output.image.Get(), nullptr,
             {capture.width, capture.height, capture.outputWidth, capture.outputHeight, capture.cameraNear, capture.cameraFar,
                 capture.verticalFov, capture.frameTime, 0.0f, reset});
     }

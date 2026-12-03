@@ -359,6 +359,8 @@ float screenReflectionStrength = 1.0f;
 float screenReflectionFullRoughness = 0.6f;
 // [Lighting] ScreenReflectionsBlur: how much a receiver's roughness blurs its screen reflection (0 sharp, 1 full lobe)
 float screenReflectionBlur = 0.0f;
+// [Lighting] ReflectionReactive: FSR's reactive mask on reflective surfaces at most, 0 off
+float reflectionReactive = 0.5f;
 
 // Below this roughness a receiver traces its own reflection ray, SSR's and DXR's; above it one at every second pixel both
 // ways, spread over the rest. That only holds while the hits blur by roughness: with [Lighting] ScreenReflectionsBlur 0
@@ -4410,6 +4412,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     shared.jitterY = live.jitterPixels[1];
     shared.objectMotion = objectMotion != nullptr;
     shared.reflectionFullRoughness = ReflectionFullRoughness();
+    shared.reflectionReactive = reflectionReactive;
     shared.rtView = (!diffuseOnly && rtEnabled ? rtView : 0) | (rtOcclusion ? fsr_link::RtOcclusionForGame : 0) |
         (rtBounced ? fsr_link::RtBounceForGame : 0) | (rtReflection ? fsr_link::RtReflectionForGame : 0) |
         (rtShadows ? fsr_link::RtLampShadowsForGame : 0) | (rtLampLight ? fsr_link::RtLampLight : 0) |
@@ -7273,6 +7276,8 @@ DWORD WINAPI Initialize(void* self)
         if (const float blur = std::wcstof(sharpness, nullptr); std::isfinite(blur)) screenReflectionBlur = std::clamp(blur, 0.0f, 1.0f);
         GetPrivateProfileStringW(L"Lighting", L"ScreenReflectionsFullRes", L"0.6", sharpness, 32, path);
         if (const float rough = std::wcstof(sharpness, nullptr); std::isfinite(rough)) screenReflectionFullRoughness = std::clamp(rough, 0.0f, 1.0f);
+        GetPrivateProfileStringW(L"Lighting", L"ReflectionReactive", L"0.5", sharpness, 32, path);
+        if (const float reactive = std::wcstof(sharpness, nullptr); std::isfinite(reactive)) reflectionReactive = std::clamp(reactive, 0.0f, 1.0f);
         GetPrivateProfileStringW(L"Lighting", L"ScreenReflections", L"0", sharpness, 32, path);
         const float reflectionStrength = std::wcstof(sharpness, nullptr);
         screenReflectionsEnabled = std::isfinite(reflectionStrength) && reflectionStrength > 0;

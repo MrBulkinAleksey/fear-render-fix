@@ -102,14 +102,17 @@ private:
         std::uint32_t width;
         std::uint32_t height;
         std::uint32_t objectMotion;
-        std::uint32_t padding;
+        float reactive;
+        std::uint32_t specularSrgb;
+        std::uint32_t padding[2];
     };
-    static_assert(sizeof(PrepareConstants) == 24 * 4);
+    static_assert(sizeof(PrepareConstants) == 28 * 4);
 
     // Descriptor heap: the prepare pass reads 0-2 and writes 3-5, the finish pass reads 6-8 and writes 9-11
     enum Descriptor : unsigned {
-        SharedColorRead, SharedDepthRead, SharedMotionRead, ColorWrite, DepthWrite, MotionWrite,
-        UpscaledRead, NullRead, NullRead2, SharedOutputWrite, NullWrite1, NullWrite2, DescriptorCount
+        SharedColorRead, SharedDepthRead, SharedMotionRead, SharedSpecularRead, ColorWrite, DepthWrite, MotionWrite,
+        ReactiveWrite, UpscaledRead, NullRead, NullRead2, NullRead3, SharedOutputWrite, NullWrite1, NullWrite2, NullWrite3,
+        DescriptorCount
     };
 
     HANDLE mapping_, request_, response_, game_;
@@ -191,6 +194,7 @@ private:
     ComPtr<ID3D12Fence> outputFence_;
     ComPtr<ID3D12Resource> sharedTextures_[fsr_link::TextureCount];
     ComPtr<ID3D12Resource> color_, depth_, motion_, upscaled_;
+    ComPtr<ID3D12Resource> reactive_; // FSR's reactive mask, kept in the unordered-access state
     std::uint32_t width_ = 0, height_ = 0, outputWidth_ = 0, outputHeight_ = 0;
 
     Upscaler upscaler_;
@@ -358,8 +362,8 @@ private:
     void CreatePipelines()
     {
         D3D12_DESCRIPTOR_RANGE ranges[2]{};
-        ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0};
-        ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 0};
+        ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0};
+        ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 4, 0, 0, 0};
         D3D12_ROOT_PARAMETER parameters[3]{};
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         parameters[0].Constants = {0, 0, sizeof(PrepareConstants) / 4};
@@ -488,6 +492,7 @@ private:
         }
         constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         color_ = Texture2D(width, height, rgba, true, false, write);
+        reactive_ = Texture2D(width, height, DXGI_FORMAT_R8_UNORM, true, false, write);
         depth_ = Texture2D(width, height, DXGI_FORMAT_R32_FLOAT, true, false, write);
         motion_ = Texture2D(width, height, DXGI_FORMAT_R32G32_FLOAT, true, false, write);
         upscaled_ = Texture2D(outputWidth, outputHeight, rgba, true, false, write);
@@ -498,12 +503,16 @@ private:
         Write(ColorWrite, color_.Get(), rgba);
         Write(DepthWrite, depth_.Get(), DXGI_FORMAT_R32_FLOAT);
         Write(MotionWrite, motion_.Get(), DXGI_FORMAT_R32G32_FLOAT);
+        Read(SharedSpecularRead, sharedTextures_[fsr_link::ReflectionSpecular].Get(), rgba);
+        Write(ReactiveWrite, reactive_.Get(), DXGI_FORMAT_R8_UNORM);
         Read(UpscaledRead, upscaled_.Get(), rgba);
         Read(NullRead, nullptr, rgba);
         Read(NullRead2, nullptr, rgba);
+        Read(NullRead3, nullptr, rgba);
         Write(SharedOutputWrite, sharedTextures_[fsr_link::Output].Get(), rgba);
         Write(NullWrite1, nullptr, DXGI_FORMAT_R32_FLOAT);
         Write(NullWrite2, nullptr, DXGI_FORMAT_R32G32_FLOAT);
+        Write(NullWrite3, nullptr, DXGI_FORMAT_R8_UNORM);
 
         for (unsigned i = 0; i < fsr_link::TextureCount; ++i) {
             shared_->textureHandles[i] = reinterpret_cast<std::uintptr_t>(Share(sharedTextures_[i].Get()));
@@ -670,6 +679,11 @@ private:
         prepare.width = width_;
         prepare.height = height_;
         prepare.objectMotion = shared_->objectMotion != 0;
+        // The G-buffer's specular is in its shared copy only when the game sent it with this frame
+        const bool specularSent = !diffuseOnly && (shared_->rtView & fsr_link::RtReflectionNormals) != 0;
+        prepare.reactive = specularSent && std::isfinite(shared_->reflectionReactive) ?
+            std::clamp(shared_->reflectionReactive, 0.0f, 1.0f) : 0.0f;
+        prepare.specularSrgb = (shared_->rtView & fsr_link::RtReflectionNormalsSrgb) != 0;
 
         auto* list = BeginList();
         const bool timed = timestamps_ && timestampReadback_;
@@ -689,11 +703,13 @@ private:
         constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
         constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        D3D12_RESOURCE_BARRIER barriers[6];
+        D3D12_RESOURCE_BARRIER barriers[8];
+        ID3D12Resource* sharedSpecular = sharedTextures_[fsr_link::ReflectionSpecular].Get();
         Transition(barriers[0], sharedColor, common, read);
         Transition(barriers[1], sharedDepth, common, read);
         Transition(barriers[2], sharedMotion, common, read);
-        list->ResourceBarrier(3, barriers);
+        Transition(barriers[3], sharedSpecular, common, read);
+        list->ResourceBarrier(4, barriers);
 
         ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
         list->SetDescriptorHeaps(1, heaps);
@@ -710,7 +726,11 @@ private:
         Transition(barriers[3], sharedColor, read, common);
         Transition(barriers[4], sharedDepth, read, common);
         Transition(barriers[5], sharedMotion, read, common);
-        list->ResourceBarrier(6, barriers);
+        Transition(barriers[6], sharedSpecular, read, common);
+        barriers[7] = {};
+        barriers[7].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        barriers[7].UAV.pResource = reactive_.Get();
+        list->ResourceBarrier(8, barriers);
 
         // Ray-traced occlusion and bounce from the decoded depth and the scene, while the game wants them or a view of them
         const std::uint32_t rtView = std::min<std::uint32_t>(shared_->rtView & fsr_link::RtViewMask, 5);
@@ -806,7 +826,7 @@ private:
             return;
         }
 
-        upscaler_.Dispatch(list, color_.Get(), depth_.Get(), motion_.Get(), upscaled_.Get(),
+        upscaler_.Dispatch(list, color_.Get(), depth_.Get(), motion_.Get(), upscaled_.Get(), reactive_.Get(),
             {width_, height_, outputWidth_, outputHeight_, static_cast<float>(camera.nearPlane), static_cast<float>(camera.farPlane),
                 static_cast<float>(camera.verticalFov), frameTime > 0 && frameTime < 250 ? frameTime : 1000.0f / 60, sharpness, reset,
                 jitterX, jitterY});

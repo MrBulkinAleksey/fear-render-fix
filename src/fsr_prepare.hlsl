@@ -11,7 +11,9 @@ cbuffer Constants : register(b0)
     float hasPrevious;
     uint2 size;                   // render size
     uint objectMotion;            // objectMotionBgra holds this frame's moving objects
-    uint padding;
+    float reactive;               // FSR's reactive mask on reflective surfaces at most (0 off)
+    uint specularSrgb;            // specularBgra holds sRGB-encoded colour
+    uint2 padding;
 };
 
 Texture2D<float4> sceneBgra : register(t0);
@@ -20,6 +22,8 @@ Texture2D<float4> objectMotionBgra : register(t2);
 RWTexture2D<unorm float4> colorOut : register(u0);
 RWTexture2D<float> depthOut : register(u1);
 RWTexture2D<float2> motionOut : register(u2);
+Texture2D<float4> specularBgra : register(t3);  // the G-buffer's specular colour and gloss, when reactive is on
+RWTexture2D<float> reactiveOut : register(u3);
 
 // Sikkmod's packed depth: clip z = (R * 65536 + G * 256 + B) * clipScale, which the CPU replay decoder matches.
 // Motion is the offset in pixels from this pixel to where its surface was in the previous frame.
@@ -62,6 +66,20 @@ void Prepare(uint3 id : SV_DispatchThreadID)
         }
     }
     motionOut[id.xy] = motion;
+
+    // FSR's reactive mask: how far to take this frame over its history. A reflection moves with the reflected scene,
+    // not the surface FSR follows, so FSR held the old one and the reflections settled from noise slowly. The brighter
+    // and glossier the specular, the more; matte and default materials (roughness 0.8 and up) none
+    float reactiveness = 0;
+    if (reactive > 0) {
+        const float4 spec = specularBgra[id.xy];
+        float3 level3 = spec.rgb;
+        if (specularSrgb) level3 *= level3;
+        const float level = max(level3.r, max(level3.g, level3.b));
+        const float roughness = 0.94 + (0.10 - 0.94) * spec.a; // scene_radiance.hlsli MaterialRoughness
+        reactiveness = reactive * saturate(level * 4) * saturate((0.8 - roughness) / 0.5);
+    }
+    reactiveOut[id.xy] = reactiveness;
 }
 
 Texture2D<float4> upscaled : register(t0);

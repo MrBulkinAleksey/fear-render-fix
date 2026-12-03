@@ -1336,8 +1336,10 @@ void ResolveReflection(uint2 coord, float3 position)
                     }
                 }
                 if (total > 0.2) {
-                    // Half to a quarter of this frame: at 0.3 to 0.1 a rough surface's noise took ten frames to settle
-                    blend = lerp(0.5, 0.25, saturate(guide.w * 2));
+                    // 0.6 to 0.4 of this frame: at 0.5 to 0.25 a rough partition's reflection took about eight frames to
+                    // settle from noise after a turn; with the rays' normal averaged (ReflectionNormal) it shimmers
+                    // little, and the history has little to hide
+                    blend = lerp(0.6, 0.4, saturate(guide.w * 2));
                     history /= total;
                     previousColor = history.rgb;
                     color.a = lerp(history.a, color.a, blend);
@@ -1355,7 +1357,7 @@ void ResolveReflection(uint2 coord, float3 position)
         // The history kept within the spread of this frame's rays around it (wider on rougher, noisier lobes), so that
         // what moved or went dark does not linger
         if (!fresh && around.count >= 3) {
-            const float3 reach = around.sigma * lerp(1.5, 3.0, saturate(guide.w * 2)) + 0.002;
+            const float3 reach = around.sigma * lerp(1.25, 2.0, saturate(guide.w * 2)) + 0.002;
             previousColor = clamp(previousColor, around.mean - reach, around.mean + reach);
         }
         // A miss (nothing within reach) only lowers the coverage: blended in as black it dimmed the reflection
