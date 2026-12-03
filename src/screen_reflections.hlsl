@@ -301,6 +301,14 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
     }
 
     float roughness = MaterialRoughness(spec.rgb, spec.a);
+    if (Reflection.z > 0) {
+        // A white LDR texel can stand for up to 25 times white after the HDR expansion. The narrow reflection rays
+        // carry that full peak onto rough walls, where a bright lamp should spread over a much wider lobe.
+        // Bring the peaks towards their LDR range as the receiver gets rougher, scaling RGB together.
+        const float peak = max(radiance.r, max(radiance.g, radiance.b));
+        const float ldrScale = min(1, CompressLinear(peak.xxx).r / max(peak, 1e-4));
+        radiance *= lerp(1, ldrScale, smoothstep(0.25, 0.50, roughness));
+    }
     float3 f0 = min(spec.rgb * spec.rgb * 0.55, 0.65);
     float grazing = 1 - saturate(dot(n, normalize(-p)));
     float3 f90 = saturate(f0 * 4 + 0.04) * (1 - 0.85 * roughness);
