@@ -5279,7 +5279,8 @@ struct RtGather {
 
 // Sikkmod's depth pass: its depth-encoding pixel shader, a known depth vertex shader, into the scene-sized depth
 // target, no blending. Sets the vertex shader's metadata and depth-scale register.
-bool DepthPassDraw(IDirect3DDevice9* device, const shader_bytecode::Metadata*& vertexMetadata, int& scaleRegister)
+bool DepthPassDraw(IDirect3DDevice9* device, const shader_bytecode::Metadata*& vertexMetadata, int& scaleRegister,
+    int* depthDiffuseSlot = nullptr)
 {
     IDirect3DPixelShader9* pixel = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return false;
@@ -5287,6 +5288,7 @@ bool DepthPassDraw(IDirect3DDevice9* device, const shader_bytecode::Metadata*& v
     // LookupShader takes the references; the device keeps both shaders alive through the draw
     const auto& pixelMetadata = LookupShader(pixel);
     if (!pixelMetadata.depthEncodeRG || !pixelMetadata.depthEncodeBA) return false;
+    if (depthDiffuseSlot) *depthDiffuseSlot = pixelMetadata.diffuseSampler;
     IDirect3DVertexShader9* vertexShader = nullptr;
     if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertexShader)) || !vertexShader) return false;
     vertexMetadata = &LookupShader(vertexShader);
@@ -5360,6 +5362,7 @@ struct RtLink {
     struct MaterialRange {
         UINT start, triangles;
         Material material;
+        std::uint32_t alphaTexture = 0, alphaRef = 0;
     };
     std::unordered_map<std::uint32_t, ColorTexture> textures;
     std::unordered_map<std::uint64_t, std::vector<MaterialRange>> materials;
@@ -5444,6 +5447,51 @@ std::uint32_t RtAlphaTextureId(IDirect3DBaseTexture9* texture)
     if (SUCCEEDED(IDirect3DBaseTexture9_GetPrivateData(texture, Tag, &id, &bytes)) && bytes == sizeof(id) && id) return id;
     id = ++rtLink.nextAlphaTexture;
     return SUCCEEDED(IDirect3DBaseTexture9_SetPrivateData(texture, Tag, &id, sizeof(id), 0)) ? id : 0;
+}
+
+// Store the diffuse cutout while its drawing pass still has the texture bound. The ray test uses strict greater.
+std::pair<std::uint32_t, std::uint32_t> ReadRtCutout(IDirect3DDevice9* device, int diffuseSlot)
+{
+    DWORD enabled = FALSE, function = D3DCMP_ALWAYS, reference = 0;
+    if (diffuseSlot < 0 || FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHATESTENABLE, &enabled)) || !enabled ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAFUNC, &function)) ||
+        (function != D3DCMP_GREATER && function != D3DCMP_GREATEREQUAL) ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &reference))) return {};
+    reference &= 0xff;
+    if (function == D3DCMP_GREATEREQUAL) {
+        if (!reference) return {};
+        --reference;
+    }
+    IDirect3DBaseTexture9* texture = nullptr;
+    if (FAILED(IDirect3DDevice9_GetTexture(device, DWORD(diffuseSlot), &texture)) || !texture) return {};
+    std::uint32_t id = 0;
+    if (IDirect3DBaseTexture9_GetType(texture) == D3DRTYPE_TEXTURE) {
+        auto* map = reinterpret_cast<IDirect3DTexture9*>(texture);
+        D3DSURFACE_DESC top{};
+        if (SUCCEEDED(IDirect3DTexture9_GetLevelDesc(map, 0, &top))) id = RtAlphaTextureId(texture);
+        if (id) {
+            auto& entry = rtLink.alphaTextures[id];
+            if (entry.width != top.Width || entry.height != top.Height || entry.format != top.Format) {
+                entry = {};
+                entry.width = top.Width;
+                entry.height = top.Height;
+                entry.format = top.Format;
+                D3DLOCKED_RECT locked{};
+                if ((top.Pool == D3DPOOL_MANAGED || top.Pool == D3DPOOL_SYSTEMMEM) && top.Width <= 4096 && top.Height <= 4096 &&
+                    SUCCEEDED(IDirect3DTexture9_LockRect(map, 0, &locked, nullptr, D3DLOCK_READONLY))) {
+                    entry.readable = locked.Pitch > 0 && rt_scene::ReadAlphaImage(std::uint32_t(top.Format),
+                        static_cast<const std::uint8_t*>(locked.pBits), std::size_t(locked.Pitch), top.Width, top.Height, entry.image);
+                    IDirect3DTexture9_UnlockRect(map, 0);
+                    // Preserve thin alpha-tested solids, such as a fence's wire, when reducing the texture.
+                    if (entry.readable) rt_scene::HalveAlphaByMaximum(entry.image, rt_link::MaxAlphaSide);
+                }
+                if (!entry.readable) ++rtLink.alphaUnreadable;
+            }
+            if (!entry.readable) id = 0;
+        }
+    }
+    IDirect3DBaseTexture9_Release(texture);
+    return {id, reference};
 }
 
 bool ReadRtTextureImage(IDirect3DBaseTexture9* base, D3DRESOURCETYPE type, RtLink::ColorTexture& texture)
@@ -5611,24 +5659,48 @@ void CacheRtEmitters(const rt_scene::Instance& instance, std::uint64_t key, cons
     if (kept) rtLink.emissiveGeometry.emplace(key, std::move(triangles));
 }
 
-// pose: a character's, whose geometry is skinned each time (its emitters, from the unposed mesh, are left out)
-void QueueRtMaterial(const rt_scene::Instance& instance, std::uint64_t key, const rt_scene::Store& store, bool pose = false)
+const RtLink::MaterialRange* RtMaterialFor(const rt_scene::Instance& instance)
 {
-    if (!instance.hasUv || (!rtBounce && !rtReflections && !rtLampLight && rtView != 4 && rtView != 5)) return;
     const auto group = rtLink.materials.find(rt_scene::MaterialRangeKey(instance));
-    if (group == rtLink.materials.end()) return;
+    if (group == rtLink.materials.end()) return nullptr;
     const auto end = std::uint64_t(instance.startIndex) + 3ull * instance.triangleCount;
-    RtLink::Material material;
+    const RtLink::MaterialRange* match = nullptr;
     UINT span = 0;
     for (const auto& range : group->second) {
         if (range.start > instance.startIndex || std::uint64_t(range.start) + 3ull * range.triangles < end) continue;
         if (!span || range.triangles < span) {
-            material = range.material;
+            match = &range;
             span = range.triangles;
-        } else if (range.triangles == span && material != range.material) {
-            material = {};
+        } else if (range.triangles == span && match && (match->material != range.material ||
+            match->alphaTexture != range.alphaTexture || match->alphaRef != range.alphaRef)) {
+            match = nullptr;
         }
     }
+    return match;
+}
+
+void RtUseAmbientCutout(rt_scene::Instance& instance)
+{
+    if (!instance.hasUv || instance.alphaTexture) return;
+    const auto* range = RtMaterialFor(instance);
+    if (!range || !range->alphaTexture) return;
+    instance.alphaTexture = range->alphaTexture;
+    instance.alphaRef = range->alphaRef;
+    static unsigned logged = 0;
+    if (logged < 16 && !rtLink.sent.contains(rt_scene::GeometryKey(instance))) {
+        Log("status stage=rt-ambient-cutout texture=%u reference=%u triangles=%u", instance.alphaTexture,
+            instance.alphaRef, instance.triangleCount);
+        ++logged;
+    }
+}
+
+// pose: a character's, whose geometry is skinned each time (its emitters, from the unposed mesh, are left out)
+void QueueRtMaterial(const rt_scene::Instance& instance, std::uint64_t key, const rt_scene::Store& store, bool pose = false)
+{
+    if (!instance.hasUv || (!rtBounce && !rtReflections && !rtLampLight && rtView != 4 && rtView != 5)) return;
+    const auto* range = RtMaterialFor(instance);
+    if (!range) return;
+    const auto& material = range->material;
     if (!material.diffuse && !material.emissive) return;
     const auto bound = rtLink.boundMaterials.find(key);
     if (bound != rtLink.boundMaterials.end() && bound->second == material) return;
@@ -6446,13 +6518,16 @@ void RtWritePayload()
             return false;
         });
     }
-    for (const auto& [key, instance] : rtLink.level) {
-        if (!have(instance, key)) continue;
-        QueueRtMaterial(instance, key, store);
+    for (const auto& [sourceKey, instance] : rtLink.level) {
         // Exactly where the game draws it: the derived matrix carries the rounding of two inverted clip transforms
         auto exact = instance;
         std::memset(exact.objectToWorld, 0, sizeof(exact.objectToWorld));
         exact.objectToWorld[0][0] = exact.objectToWorld[1][1] = exact.objectToWorld[2][2] = 1;
+        RtUseAmbientCutout(exact);
+        const auto key = rt_scene::GeometryKey(exact);
+        if (key != sourceKey && rtLink.level.contains(key)) continue;
+        if (!have(exact, key)) continue;
+        QueueRtMaterial(exact, key, store);
         place(exact, key, true);
     }
     // This frame's rigid objects into the kept props: in the very place (same geometry, within a unit), else following
@@ -6523,11 +6598,14 @@ void RtWritePayload()
         }
         return false;
     });
-    for (const auto& prop : props)
-        if (have(prop.instance, prop.key)) {
-            QueueRtMaterial(prop.instance, prop.key, store);
-            place(prop.instance, prop.key, false, prop.nearEye);
-        }
+    for (const auto& prop : props) {
+        auto instance = prop.instance;
+        RtUseAmbientCutout(instance);
+        const auto key = rt_scene::GeometryKey(instance);
+        if (!have(instance, key)) continue;
+        QueueRtMaterial(instance, key, store);
+        place(instance, key, false, prop.nearEye);
+    }
 
     std::memcpy(rtLink.view + rt_link::GeometryOffset, rtLink.geometry.data(), rtLink.geometry.size());
     std::memcpy(rtLink.view + rt_link::InstancesOffset, rtLink.instances.data(), rtLink.instances.size() * sizeof(rt_link::InstanceRecord));
@@ -6838,7 +6916,8 @@ void RtSceneSampleDraw(IDirect3DDevice9* device, UINT count)
 
 const shader_bytecode::Metadata* RtAmbientMaterial(IDirect3DDevice9* device)
 {
-    if (live.evaluated || !LiveActive() || (!rtBounce && !rtReflections && !rtLampLight && rtView != 4 && rtView != 5))
+    if (live.evaluated || !LiveActive() ||
+        (!rtAmbientOcclusion && !rtBounce && !rtReflections && !rtLampShadows && !rtLampLight && !rtView))
         return nullptr;
     IDirect3DPixelShader9* shader = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return nullptr;
@@ -6901,8 +6980,8 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
 {
     if (!buffer_census::copyBuffers || !count || !LiveBackBuffer(device)) return;
     const shader_bytecode::Metadata* metadata = nullptr;
-    int scaleRegister = -1;
-    const bool depthPass = DepthPassDraw(device, metadata, scaleRegister);
+    int scaleRegister = -1, depthDiffuseSlot = -1;
+    const bool depthPass = DepthPassDraw(device, metadata, scaleRegister, &depthDiffuseSlot);
     if (rtGather.sampling) SampleDraw(device, count, depthPass);
     if (depthPass) ++rtGather.depthDraws;
     if (type != D3DPT_TRIANGLELIST) {
@@ -6957,23 +7036,27 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
         return;
     }
     if (!depthPass) {
-        RtLink::Material material{
-            materialShader->diffuseSampler >= 0 ? ReadRtTexture(device, materialShader->diffuseSampler) : 0,
-            materialShader->emissiveSampler >= 0 ? ReadRtTexture(device, materialShader->emissiveSampler) : 0};
+        const auto [alphaTexture, alphaRef] = ReadRtCutout(device, materialShader->diffuseSampler);
+        RtLink::Material material;
+        if (rtBounce || rtReflections || rtLampLight || rtView == 4 || rtView == 5) {
+            if (materialShader->diffuseSampler >= 0) material.diffuse = ReadRtTexture(device, materialShader->diffuseSampler);
+            if (materialShader->emissiveSampler >= 0) material.emissive = ReadRtTexture(device, materialShader->emissiveSampler);
+        }
         // Most of FEAR's materials have a black placeholder bound for their emissive map: such a map emits nothing
         // and must not make the surface an emitter (in game every textured hit was one)
         if (material.emissive) {
             const auto emissive = rtLink.textures.find(material.emissive);
             if (emissive == rtLink.textures.end() || !emissive->second.emits) material.emissive = 0;
         }
-        if (!material.diffuse && !material.emissive) return;
+        if (!material.diffuse && !material.emissive && !alphaTexture) return;
         if (material.diffuse && (rtReflections || rtView == 5)) material.ambient = ReadRtAmbientColor(device);
         auto& ranges = rtLink.materials[rt_scene::MaterialRangeKey(instance)];
         const auto found = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) {
             return range.start == start && range.triangles == count;
         });
-        if (found == ranges.end()) ranges.push_back({start, count, material});
-        else found->material = material;
+        const RtLink::MaterialRange range{start, count, material, alphaTexture, alphaRef};
+        if (found == ranges.end()) ranges.push_back(range);
+        else *found = range;
         return;
     }
 
@@ -7026,48 +7109,11 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     }
     if (!instance.position.valid) ++rtGather.noPosition;
 
-    // Alpha tested (Sikkmod's depth pass for alpha tested materials: AlphaTestEnable, the diffuse map's alpha against
-    // AlphaRef): the bound diffuse map's alpha, read once a texture while the draw holds it
-    DWORD alphaTest = FALSE;
-    IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHATESTENABLE, &alphaTest);
-    IDirect3DPixelShader9* pixelShader = nullptr;
-    const int diffuseSlot = alphaTest && instance.hasUv && SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &pixelShader)) && pixelShader
-        ? LookupShader(pixelShader).diffuseSampler : -1;
-    if (diffuseSlot >= 0) {
-        IDirect3DBaseTexture9* texture = nullptr;
-        DWORD reference = 96;
-        IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &reference);
-        if (SUCCEEDED(IDirect3DDevice9_GetTexture(device, DWORD(diffuseSlot), &texture)) && texture) {
-            if (IDirect3DBaseTexture9_GetType(texture) == D3DRTYPE_TEXTURE) {
-                auto* map = reinterpret_cast<IDirect3DTexture9*>(texture);
-                D3DSURFACE_DESC top{};
-                IDirect3DTexture9_GetLevelDesc(map, 0, &top);
-                const std::uint32_t id = RtAlphaTextureId(texture);
-                auto& entry = rtLink.alphaTextures[id];
-                if (id && (entry.width != top.Width || entry.height != top.Height || entry.format != top.Format)) {
-                    // The top level, halved by the maximum down to the alpha image budget: the game's own mips average
-                    // a fence's wire of a texel or two below AlphaRef, and rays went through the holes that left
-                    // (blue dots in the alignment check, a fence without a shadow). Thin solids get a little thicker.
-                    entry = {};
-                    entry.width = top.Width;
-                    entry.height = top.Height;
-                    entry.format = top.Format;
-                    D3DLOCKED_RECT locked{};
-                    if ((top.Pool == D3DPOOL_MANAGED || top.Pool == D3DPOOL_SYSTEMMEM) && top.Width <= 4096 && top.Height <= 4096 &&
-                        SUCCEEDED(IDirect3DTexture9_LockRect(map, 0, &locked, nullptr, D3DLOCK_READONLY))) {
-                        entry.readable = locked.Pitch > 0 && rt_scene::ReadAlphaImage(std::uint32_t(top.Format),
-                            static_cast<const std::uint8_t*>(locked.pBits), std::size_t(locked.Pitch), top.Width, top.Height, entry.image);
-                        IDirect3DTexture9_UnlockRect(map, 0);
-                        if (entry.readable) rt_scene::HalveAlphaByMaximum(entry.image, rt_link::MaxAlphaSide);
-                    }
-                    if (!entry.readable) ++rtLink.alphaUnreadable;
-                }
-                if (id && entry.readable) {
-                    instance.alphaTexture = id;
-                    instance.alphaRef = reference & 0xff;
-                }
-            }
-            IDirect3DBaseTexture9_Release(texture);
+    if (instance.hasUv) {
+        const auto [texture, reference] = ReadRtCutout(device, depthDiffuseSlot);
+        if (texture) {
+            instance.alphaTexture = texture;
+            instance.alphaRef = reference;
         }
     }
 
