@@ -5414,7 +5414,8 @@ struct RtLink {
         std::vector<float> bones;                  // its last bones, to see it at rest
         unsigned still = 0, missed = 0;
         bool posedStill = false;                   // the pose sent last was a resting one
-        bool own = false;                          // its last pose came within reach of the eye: the player's own
+        bool eyeAnchor = false;                    // the latest vertices reached the eye
+        bool own = false;                          // this piece belongs to the player
     };
     std::vector<Body> bodies;
     std::uint64_t bodySerial = 0;
@@ -6252,14 +6253,13 @@ void RtWritePayload()
     const std::uint64_t payload = ++rtLink.skinPayload;
     std::vector<std::pair<const rt_scene::Instance*, std::uint64_t>> moving;
     unsigned skinnedSent = 0;
-    // Where the player's own pieces stand (one model's pieces, drawn per material, share their origin): the legs of the
-    // body whose head holds the camera are far from the eye themselves
-    // (a piece judged own itself goes on through its body, which looks again at each pose)
-    std::vector<std::pair<std::array<float, 3>, std::uint64_t>> ownOrigins;
-    for (const auto& body : rtLink.bodies)
-        if (body.own)
-            ownOrigins.push_back({{body.instance.objectToWorld[0][3], body.instance.objectToWorld[1][3], body.instance.objectToWorld[2][3]},
-                body.key});
+    std::vector<std::pair<std::size_t, std::size_t>> placedBodies;
+    const auto placeBody = [&](std::size_t index) {
+        const auto& body = rtLink.bodies[index];
+        const auto instanceIndex = rtLink.instances.size();
+        place(body.instance, body.dynamicKey);
+        if (rtLink.instances.size() != instanceIndex) placedBodies.emplace_back(index, instanceIndex);
+    };
     for (const auto& instance : rtGather.frame.Last()) {
         if (!instance.hasWorld) {
             rtLink.skinNoWorld += instance.skinned;
@@ -6284,17 +6284,6 @@ void RtWritePayload()
                 ++rtLink.skinNoBones;
                 continue;
             }
-            bool sharesOwn = false, selfOwn = false;
-            for (const auto& [origin, ownKey] : ownOrigins) {
-                float d = 0;
-                for (unsigned axis = 0; axis < 3; ++axis)
-                    d += (origin[axis] - instance.objectToWorld[axis][3]) * (origin[axis] - instance.objectToWorld[axis][3]);
-                if (d >= 4.0f * 4.0f) continue;
-                if (ownKey == key) selfOwn = true;
-                else sharesOwn = true;
-            }
-            // The legs of the player's body: far from the eye themselves, at the origin of a piece that is near it
-            const bool ownByOrigin = sharesOwn && !selfOwn;
             // Its body: the same piece (geometry) drawn within 64 units of where one was last, else a new one. A body
             // keeps its pose key, so the helper's pose is the right one whichever others are drawn (by their order in
             // the frame, keys moved to another character when one went out of view)
@@ -6336,13 +6325,10 @@ void RtWritePayload()
             body.lastDepthFrame = rtLink.propFrame + 1; // the prop frame this payload counts, the depth readback's numbering
             body.missed = 0;
             const std::uint64_t dynamicKey = body.dynamicKey;
-            // The player's own (see below) stays so until its next pose says otherwise
-            if (ownByOrigin) body.own = true;
             if (body.lastPose && ((body.still >= 2 && body.posedStill) ||
                     (payload - body.lastPose < 6 && (payload + dynamicKey) % 3 != 0))) {
-                place(instance, dynamicKey, false, body.own);
+                placeBody(std::size_t(match));
                 ++rtLink.skinReused;
-                if (body.own) ++rtLink.skinNearEye;
                 continue;
             }
             auto& mesh = rtLink.skinMeshes[key];
@@ -6365,17 +6351,17 @@ void RtWritePayload()
             // head), and in front of the flashlight, which shines from the eye, cast a shadow of its own. They go to
             // the helper as OwnInstance, which only reflection rays see (984656c and e8ac2e2 left them out, and the
             // player was gone from mirrors and floors)
-            body.own = ownByOrigin;
+            body.eyeAnchor = false;
             if (rtLink.lastEyeKnown) {
                 const auto& m = instance.objectToWorld;
-                for (std::size_t v = 0; v + 2 < rtLink.positions.size() && !body.own; v += 3) {
+                for (std::size_t v = 0; v + 2 < rtLink.positions.size() && !body.eyeAnchor; v += 3) {
                     const float* q = &rtLink.positions[v];
                     double d = 0;
                     for (unsigned r = 0; r < 3; ++r) {
                         const double w = m[r][0] * q[0] + m[r][1] * q[1] + m[r][2] * q[2] + m[r][3] - rtLink.lastEye[r];
                         d += w * w;
                     }
-                    body.own = d < double(NearEyeVertex) * NearEyeVertex;
+                    body.eyeAnchor = d < double(NearEyeVertex) * NearEyeVertex;
                 }
             }
             rtLink.indices = mesh.indices;
@@ -6401,14 +6387,45 @@ void RtWritePayload()
             // Its texture: sent once a pose (the helper keeps it for the key across rebuilds); without it a character
             // hit off screen showed as a grey figure
             QueueRtMaterial(instance, dynamicKey, store, true);
-            place(instance, dynamicKey, false, body.own);
-            if (body.own) ++rtLink.skinNearEye;
+            placeBody(std::size_t(match));
             continue;
         }
         if (rt_scene::PlacedAsIs(instance)) rtLink.level.try_emplace(key, instance);
         else moving.emplace_back(&instance, key);
     }
     rtLink.lastSkinned = skinnedSent;
+
+    const auto origin = [](const rt_scene::Instance& instance) {
+        return std::array<float, 3>{instance.objectToWorld[0][3], instance.objectToWorld[1][3], instance.objectToWorld[2][3]};
+    };
+    const auto distanceSquared = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
+        float sum = 0;
+        for (unsigned i = 0; i < 3; ++i) sum += (a[i] - b[i]) * (a[i] - b[i]);
+        return sum;
+    };
+    // The head and legs share an origin in the same frame. At a run that origin can move more than four units
+    // between payloads. Keep an identified body under the camera when looking down hides its head.
+    std::vector<std::array<float, 3>> ownOrigins;
+    for (const auto& placed : placedBodies) {
+        const auto& body = rtLink.bodies[placed.first];
+        const auto at = origin(body.instance);
+        const double x = at[0] - rtLink.lastEye[0], z = at[2] - rtLink.lastEye[2];
+        const bool stillUnderEye = body.own && rtLink.lastEyeKnown && x * x + z * z <= 48.0 * 48.0 &&
+            std::abs(at[1] - rtLink.lastEye[1]) <= 200.0;
+        if (body.eyeAnchor || stillUnderEye) ownOrigins.push_back(at);
+    }
+    for (const auto& [bodyIndex, instanceIndex] : placedBodies) {
+        auto& body = rtLink.bodies[bodyIndex];
+        const auto at = origin(body.instance);
+        body.own = std::any_of(ownOrigins.begin(), ownOrigins.end(), [&](const auto& ownOrigin) {
+            return distanceSquared(ownOrigin, at) < 4.0f * 4.0f;
+        });
+        if (body.own) {
+            rtLink.instances[instanceIndex].flags |= rt_link::OwnInstance;
+            ++rtLink.skinNearEye;
+        }
+    }
+
     // Bodies not drawn this payload: one at rest for 90 payloads (dead) stays in its last pose, as
     // the props do, so reflections show the bodies of a fight out of view; it goes once its place is in sight but the
     // game does not draw it (taken away, gibbed). One that moved lately (a living character) goes after a few payloads
@@ -6445,14 +6462,6 @@ void RtWritePayload()
     constexpr std::uint64_t PropFollowFrames = 5, PropSettleFrames = 60;
     auto& props = rtLink.props;
     const auto frame = ++rtLink.propFrame;
-    const auto origin = [](const rt_scene::Instance& instance) {
-        return std::array<float, 3>{instance.objectToWorld[0][3], instance.objectToWorld[1][3], instance.objectToWorld[2][3]};
-    };
-    const auto distanceSquared = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
-        float sum = 0;
-        for (unsigned i = 0; i < 3; ++i) sum += (a[i] - b[i]) * (a[i] - b[i]);
-        return sum;
-    };
     std::vector<std::ptrdiff_t> propOf(moving.size(), -1);
     for (unsigned pass = 0; pass < 2; ++pass) {
         for (std::size_t m = 0; m < moving.size(); ++m) {
