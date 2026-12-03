@@ -45,4 +45,5 @@ float MaterialRoughness(float3 specular, float gloss)
 
 // A reflection fades out over these roughnesses: sharp as the reflections are (ScreenReflectionsBlur 0), a rough
 // surface showed a crisp image of a bright doorway where a real one spreads it into a faint glow
-static const float ReflectionFadeStart = 0.7, ReflectionFadeEnd = 0.85;
+// (0.85 left 14 % at the default material's 0.815: a cardboard box still showed a corridor in a dark scene)
+static const float ReflectionFadeStart = 0.7, ReflectionFadeEnd = 0.8;

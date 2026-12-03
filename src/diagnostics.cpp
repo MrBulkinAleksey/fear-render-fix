@@ -1633,6 +1633,28 @@ private:
 };
 
 // FusionFix's detail textures on the scene's materials, see detail_texture.hpp
+// FEAR binds a white specular map with full alpha to materials without their own (a cardboard box); Sikkmod's
+// roughness falls with the map's level, so it drew the box near a mirror: its environment map and highlights. While
+// such a draw runs its specular sampler gets the default material instead (0.2, gloss 0.15, as gbuffer.hpp writes for
+// a shader without a specular map), for Sikkmod as for our G-buffer. [Lighting] MatteSpecularPlaceholder
+class SpecularPlaceholderDraw {
+public:
+    explicit SpecularPlaceholderDraw(IDirect3DDevice9* device);
+    SpecularPlaceholderDraw(const SpecularPlaceholderDraw&) = delete;
+    SpecularPlaceholderDraw& operator=(const SpecularPlaceholderDraw&) = delete;
+    ~SpecularPlaceholderDraw()
+    {
+        if (!device_) return;
+        original.SetTexture(device_, slot_, saved_);
+        if (saved_) IDirect3DBaseTexture9_Release(saved_);
+    }
+
+private:
+    IDirect3DDevice9* device_ = nullptr;
+    DWORD slot_ = 0;
+    IDirect3DBaseTexture9* saved_ = nullptr;
+};
+
 class DetailDraw {
 public:
     explicit DetailDraw(IDirect3DDevice9* device);
@@ -1883,6 +1905,7 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device),
         TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
+    const SpecularPlaceholderDraw placeholder(device);
     const DetailDraw detail(device);
     const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
@@ -1907,6 +1930,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device),
         TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
+    const SpecularPlaceholderDraw placeholder(device);
     const DetailDraw detail(device);
     const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
@@ -1929,6 +1953,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device),
         TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
+    const SpecularPlaceholderDraw placeholder(device);
     const DetailDraw detail(device);
     const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
@@ -1951,6 +1976,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
     const material_filtering::Draw filtering(device, ActiveMaterialSamplers(device), MaterialAnisotropy(device),
         TextureSamplers(device), TextureLodBias());
     const ReflectionDraw reflection(device);
+    const SpecularPlaceholderDraw placeholder(device);
     const DetailDraw detail(device);
     const GBufferDraw gbufferDraw(device, motionDraw.Applied());
     const ContactDraw contact(device);
@@ -3068,6 +3094,87 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
         g.reported = true;
     }
     return true;
+}
+
+bool matteSpecularPlaceholder = true;
+// 1x1 default materials: [0] read as stored, [1] through sRGB conversion (the same linear 0.2)
+struct {
+    IDirect3DDevice9* device = nullptr;
+    std::array<IDirect3DTexture9*, 2> textures{};
+    bool failed = false;
+} defaultSpecular;
+
+bool WhiteSpecularPlaceholder(IDirect3DBaseTexture9* texture)
+{
+    bool fresh = false;
+    const auto* measured = detailScores.Get(texture, fresh);
+    return measured && measured->readable && measured->shine >= 0.9f && measured->gloss >= 0.98f;
+}
+
+IDirect3DTexture9* DefaultSpecularTexture(IDirect3DDevice9* device, bool srgb)
+{
+    auto& d = defaultSpecular;
+    if (d.device != device) {
+        for (auto*& texture : d.textures) {
+            if (texture && d.device) IDirect3DTexture9_Release(texture);
+            texture = nullptr;
+        }
+        d.device = device;
+        d.failed = false;
+    }
+    if (d.failed) return nullptr;
+    if (!d.textures[srgb]) {
+        IDirect3DTexture9* texture = nullptr;
+        D3DLOCKED_RECT locked{};
+        HRESULT result = IDirect3DDevice9_CreateTexture(device, 1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, nullptr);
+        if (SUCCEEDED(result)) result = IDirect3DTexture9_LockRect(texture, 0, &locked, nullptr, 0);
+        if (SUCCEEDED(result)) {
+            // Grey 0.2 linear (0x7C through sRGB), gloss 0.15 in alpha
+            const DWORD grey = srgb ? 0x7C : 0x33;
+            *static_cast<DWORD*>(locked.pBits) = (0x26u << 24) | (grey << 16) | (grey << 8) | grey;
+            IDirect3DTexture9_UnlockRect(texture, 0);
+            d.textures[srgb] = texture;
+        } else {
+            if (texture) IDirect3DTexture9_Release(texture);
+            d.failed = true;
+            Log("error stage=default-specular-texture hresult=0x%08X", unsigned(result));
+            return nullptr;
+        }
+    }
+    return d.textures[srgb];
+}
+
+SpecularPlaceholderDraw::SpecularPlaceholderDraw(IDirect3DDevice9* device)
+{
+    if (!matteSpecularPlaceholder || live.evaluated) return;
+    IDirect3DPixelShader9* shader = nullptr;
+    if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return;
+    // LookupShader takes the returned reference
+    const auto& metadata = LookupShader(shader);
+    if (metadata.specularSampler < 0) return;
+    const DWORD slot = DWORD(metadata.specularSampler);
+    IDirect3DBaseTexture9* texture = nullptr;
+    if (FAILED(IDirect3DDevice9_GetTexture(device, slot, &texture)) || !texture) return;
+    if (!WhiteSpecularPlaceholder(texture)) {
+        IDirect3DBaseTexture9_Release(texture);
+        return;
+    }
+    DWORD srgb = FALSE;
+    IDirect3DDevice9_GetSamplerState(device, slot, D3DSAMP_SRGBTEXTURE, &srgb);
+    auto* replacement = DefaultSpecularTexture(device, srgb != FALSE);
+    if (!replacement || FAILED(original.SetTexture(device, slot, reinterpret_cast<IDirect3DBaseTexture9*>(replacement)))) {
+        IDirect3DBaseTexture9_Release(texture);
+        return;
+    }
+    device_ = device;
+    slot_ = slot;
+    saved_ = texture;
+    static bool reported = false;
+    if (!reported) {
+        Log("status stage=matte-specular-placeholder shader=0x%016llX slot=%lu", static_cast<unsigned long long>(metadata.hash),
+            static_cast<unsigned long>(slot));
+        reported = true;
+    }
 }
 
 DetailDraw::DetailDraw(IDirect3DDevice9* device)
@@ -7278,6 +7385,7 @@ DWORD WINAPI Initialize(void* self)
         if (const float blur = std::wcstof(sharpness, nullptr); std::isfinite(blur)) screenReflectionBlur = std::clamp(blur, 0.0f, 1.0f);
         GetPrivateProfileStringW(L"Lighting", L"ScreenReflectionsFullRes", L"0.6", sharpness, 32, path);
         if (const float rough = std::wcstof(sharpness, nullptr); std::isfinite(rough)) screenReflectionFullRoughness = std::clamp(rough, 0.0f, 1.0f);
+        matteSpecularPlaceholder = GetPrivateProfileIntW(L"Lighting", L"MatteSpecularPlaceholder", 1, path) != 0;
         GetPrivateProfileStringW(L"Lighting", L"ReflectionReactive", L"0.5", sharpness, 32, path);
         if (const float reactive = std::wcstof(sharpness, nullptr); std::isfinite(reactive)) reflectionReactive = std::clamp(reactive, 0.0f, 1.0f);
         GetPrivateProfileStringW(L"Lighting", L"ScreenReflections", L"0", sharpness, 32, path);
