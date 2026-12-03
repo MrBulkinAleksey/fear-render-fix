@@ -90,6 +90,9 @@ struct InstanceRecord {
 };
 static_assert(sizeof(InstanceRecord) == 64);
 constexpr std::uint32_t LevelInstance = 1u;
+// The player's own pieces (the body the game draws for its shadow, the arms, the weapon in hand): only reflections see
+// them (rt_trace.hlsl OwnBodyMask); the game casts their shadow itself
+constexpr std::uint32_t OwnInstance = 2u;
 constexpr std::uint32_t LevelHit = 1u << 23; // within the TLAS instance's 24-bit hit group field
 constexpr std::uint32_t PropHit = 1u << 22;   // individually placed rigid object
 constexpr std::uint32_t FixtureHit = 1u << 21; // a compact mesh at a lamp of this frame (rt_server.hpp LampInstanceMask)

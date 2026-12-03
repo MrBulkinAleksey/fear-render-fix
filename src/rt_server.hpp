@@ -618,7 +618,8 @@ public:
             const unsigned levelFlag = level ? rt_link::LevelHit : 0u;
             const unsigned propFlag = !level && !found->second.dynamic ? rt_link::PropHit : 0u;
             bool fixture = false;
-            desc.InstanceMask = LampInstanceMask(found->second, records[i], header, fixtureCounts, nearCounts, fixture);
+            desc.InstanceMask = (records[i].flags & rt_link::OwnInstance) ? OwnBodyMask :
+                LampInstanceMask(found->second, records[i], header, fixtureCounts, nearCounts, fixture);
             desc.InstanceContributionToHitGroupIndex = found->second.surface | levelFlag | propFlag |
                 (fixture ? rt_link::FixtureHit : 0u);
             // A pose placed is in use (a body at rest out of view keeps its last pose without sending it again)
@@ -1028,8 +1029,9 @@ private:
         std::uint32_t emissiveSlot = 0;
     };
 
-    // Seven light-specific visibility bits plus bit 7, which keeps the fixture visible to other rays.
-    static constexpr unsigned FixtureLights = 7;
+    // Six light-specific visibility bits, bit 6 for the player's own pieces (reflection rays alone take it, every other
+    // ray leaves it out) and bit 7, which keeps a fixture visible to other rays and the lamps after the sixth.
+    static constexpr unsigned FixtureLights = 6, OwnBodyMask = 1u << 6;
     static_assert(rt_link::ShadowLights <= FixtureLights);
     static unsigned LampInstanceMask(const Bottom& mesh, const rt_link::InstanceRecord& instance,
         const rt_link::Header& header, std::array<unsigned, FixtureLights>& counts, std::array<unsigned, FixtureLights>& nearby,

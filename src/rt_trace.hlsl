@@ -256,7 +256,12 @@ struct HitSurface
     float2 barycentrics;
 };
 
-float TraceNearest(RayDesc ray, bool readHit, bool readMaterial, out HitSurface surface, uint mask = 0xff)
+// rt_server.hpp: the player's own pieces have instance mask bit 6 alone. Reflection rays take everything; every
+// other ray (the view ray, occlusion, the bounce, emitters) leaves them out, as the game casts their shadow itself
+static const uint OwnBodyMask = 0x40;
+static const uint WorldRays = 0xff & ~OwnBodyMask;
+
+float TraceNearest(RayDesc ray, bool readHit, bool readMaterial, out HitSurface surface, uint mask = WorldRays)
 {
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
@@ -306,7 +311,7 @@ float TraceLampDepth(RayDesc ray, uint index)
 }
 
 // Any hit's distance (not the nearest), or -1
-float TraceAny(RayDesc ray, uint mask = 0xff)
+float TraceAny(RayDesc ray, uint mask = WorldRays)
 {
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
@@ -696,10 +701,10 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
         const float distance = length(toLight);
         shadow.Direction = toLight / distance;
         shadow.TMin = 0;
-        // Only the first seven lamps have their fixtures left out of their rays (rt_server.hpp FixtureLights): the
-        // others stop further short of the lamp, past most of a shade around it
-        shadow.TMax = max(0, distance - (best[selected] < 7 ? 20 : 48));
-        if (TraceAny(shadow, 1u << min(best[selected], 7u)) < 0) {
+        // Only the first six lamps have their fixtures left out of their rays (rt_server.hpp FixtureLights): the
+        // others take bit 7 and stop further short of the lamp, past most of a shade around it
+        shadow.TMax = max(0, distance - (best[selected] < 6 ? 20 : 48));
+        if (TraceAny(shadow, best[selected] < 6 ? 1u << best[selected] : 0x80u) < 0) {
             result += colors[selected];
             if (++contributors == 2) break;
         }
@@ -736,7 +741,7 @@ float EmissionGain(bool fixture)
 float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit, out float hit)
 {
     HitSurface surface;
-    hit = TraceNearest(ray, true, true, surface);
+    hit = TraceNearest(ray, true, true, surface, reflection ? 0xffu : WorldRays);
     if (hit < 0) return 0;
     const float3 world = ray.Origin + ray.Direction * hit;
     const uint emissive = surface.material.z >> 16;

@@ -5403,7 +5403,7 @@ struct RtLink {
     unsigned propsRemoved = 0, propsHidden = 0;
     // Characters since the last log line: why a skeletal instance was not sent, and how many were
     unsigned skinNoWorld = 0, skinNoBones = 0, skinExtract = 0, skinBudget = 0, skinSent = 0, skinReused = 0, skinFar = 0;
-    unsigned skinNearEye = 0; // the player's own skinned pieces (arms, weapon, the body whose head holds the eye), left out
+    unsigned skinNearEye = 0; // the player's own skinned pieces (arms, weapon, the body whose head holds the eye), seen by reflections only
     std::uint64_t skinPayload = 0;
     // A character piece kept by where it is: its own pose key in the helper, its last placement, whether it is at rest
     struct Body {
@@ -6214,11 +6214,12 @@ void RtWritePayload()
         ++geometries;
         return true;
     };
-    const auto place = [&](const rt_scene::Instance& instance, std::uint64_t key, bool level = false) {
+    const auto place = [&](const rt_scene::Instance& instance, std::uint64_t key, bool level = false, bool own = false) {
         if (rtLink.instances.size() >= rt_link::MaxInstances) return;
         rt_link::InstanceRecord record{};
         record.geometry = key;
         if (level) record.flags = rt_link::LevelInstance;
+        if (own) record.flags |= rt_link::OwnInstance;
         std::memcpy(record.objectToWorld, instance.objectToWorld, sizeof(record.objectToWorld));
         if (rtBounce || rtView == 4) {
             const auto emitting = rtLink.emissiveGeometry.find(key);
@@ -6292,10 +6293,8 @@ void RtWritePayload()
                 if (ownKey == key) selfOwn = true;
                 else sharesOwn = true;
             }
-            if (sharesOwn && !selfOwn) {
-                ++rtLink.skinNearEye;
-                continue;
-            }
+            // The legs of the player's body: far from the eye themselves, at the origin of a piece that is near it
+            const bool ownByOrigin = sharesOwn && !selfOwn;
             // Its body: the same piece (geometry) drawn within 64 units of where one was last, else a new one. A body
             // keeps its pose key, so the helper's pose is the right one whichever others are drawn (by their order in
             // the frame, keys moved to another character when one went out of view)
@@ -6337,15 +6336,13 @@ void RtWritePayload()
             body.lastDepthFrame = rtLink.propFrame + 1; // the prop frame this payload counts, the depth readback's numbering
             body.missed = 0;
             const std::uint64_t dynamicKey = body.dynamicKey;
-            // The player's own (see below), until its next pose says otherwise
-            if (body.own && body.lastPose && payload - body.lastPose < 3) {
-                ++rtLink.skinNearEye;
-                continue;
-            }
-            if (!body.own && body.lastPose && ((body.still >= 2 && body.posedStill) ||
+            // The player's own (see below) stays so until its next pose says otherwise
+            if (ownByOrigin) body.own = true;
+            if (body.lastPose && ((body.still >= 2 && body.posedStill) ||
                     (payload - body.lastPose < 6 && (payload + dynamicKey) % 3 != 0))) {
-                place(instance, dynamicKey);
+                place(instance, dynamicKey, false, body.own);
                 ++rtLink.skinReused;
+                if (body.own) ++rtLink.skinNearEye;
                 continue;
             }
             auto& mesh = rtLink.skinMeshes[key];
@@ -6365,8 +6362,10 @@ void RtWritePayload()
             // The player's own: the arms and weapon in hand, and the body the game draws for its shadow, whose head
             // holds the camera; a vertex of theirs is within NearEyeVertex of the eye. The game casts their stencil
             // shadow itself; ours, posed every third payload, trailed it while moving (a soft second shadow with a
-            // head), and in front of the flashlight, which shines from the eye, cast a shadow of its own
-            body.own = false;
+            // head), and in front of the flashlight, which shines from the eye, cast a shadow of its own. They go to
+            // the helper as OwnInstance, which only reflection rays see (984656c and e8ac2e2 left them out, and the
+            // player was gone from mirrors and floors)
+            body.own = ownByOrigin;
             if (rtLink.lastEyeKnown) {
                 const auto& m = instance.objectToWorld;
                 for (std::size_t v = 0; v + 2 < rtLink.positions.size() && !body.own; v += 3) {
@@ -6378,12 +6377,6 @@ void RtWritePayload()
                     }
                     body.own = d < double(NearEyeVertex) * NearEyeVertex;
                 }
-            }
-            if (body.own) {
-                body.lastPose = payload;
-                body.posedStill = false;
-                ++rtLink.skinNearEye;
-                continue;
             }
             rtLink.indices = mesh.indices;
             const auto vertexCount = std::uint32_t(rtLink.positions.size() / 3);
@@ -6408,7 +6401,8 @@ void RtWritePayload()
             // Its texture: sent once a pose (the helper keeps it for the key across rebuilds); without it a character
             // hit off screen showed as a grey figure
             QueueRtMaterial(instance, dynamicKey, store, true);
-            place(instance, dynamicKey);
+            place(instance, dynamicKey, false, body.own);
+            if (body.own) ++rtLink.skinNearEye;
             continue;
         }
         if (rt_scene::PlacedAsIs(instance)) rtLink.level.try_emplace(key, instance);
@@ -6523,7 +6517,7 @@ void RtWritePayload()
     for (const auto& prop : props)
         if (have(prop.instance, prop.key)) {
             QueueRtMaterial(prop.instance, prop.key, store);
-            place(prop.instance, prop.key);
+            place(prop.instance, prop.key, false, prop.nearEye);
         }
 
     std::memcpy(rtLink.view + rt_link::GeometryOffset, rtLink.geometry.data(), rtLink.geometry.size());
