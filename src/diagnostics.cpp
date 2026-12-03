@@ -2700,9 +2700,34 @@ void LiveProbe(IDirect3DDevice9* device)
     if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertexShader)) || !vertexShader) return;
     const auto& vertex = LookupShader(vertexShader);
     if (vertex.objectToClip < 0 || vertex.objectToWorld < 0) return;
-    live.cameraSeen = SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToClip, &live.camera.objectToClip[0][0], 4)) &&
-        SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToWorld, &live.camera.objectToWorld[0][0], 3));
-    if (live.cameraSeen) contactConstantsReady = false;
+    fsr_live::CameraConstants constants{};
+    if (FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToClip, &constants.objectToClip[0][0], 4)) ||
+        FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToWorld, &constants.objectToWorld[0][0], 3))) return;
+    // Not every such draw holds the scene's camera: at the head of a stairwell the first was a lone object of the
+    // ambient pass (vertex shader 0x4B24E2CC) whose object-to-world register is not its placement, and the camera
+    // recovered from it had its eye 2000 units off, a near plane of 0.01 and 18 degrees of view. Everything traced
+    // from it missed the depth: no ray-traced reflections, occlusion or bounce there. The game's camera has a near
+    // plane of a few units; one that is not plausible waits for the next draw
+    bool plausible = false;
+    try {
+        const auto camera = fsr_live::RecoverCamera(constants);
+        plausible = std::isfinite(camera.nearPlane) && camera.nearPlane >= 0.5 && std::isfinite(camera.verticalFov) &&
+            camera.verticalFov > 0.05 && camera.verticalFov < 3.0;
+    } catch (const std::runtime_error&) {
+    }
+    if (!plausible) {
+        static std::array<std::uint64_t, 8> logged{};
+        if (std::find(logged.begin(), logged.end(), vertex.hash) == logged.end()) {
+            if (auto free = std::find(logged.begin(), logged.end(), 0ull); free != logged.end()) {
+                *free = vertex.hash;
+                Log("status stage=live-camera-rejected vertex_shader=0x%016llX", static_cast<unsigned long long>(vertex.hash));
+            }
+        }
+        return;
+    }
+    live.camera = constants;
+    live.cameraSeen = true;
+    contactConstantsReady = false;
 }
 
 ReflectionDraw::ReflectionDraw(IDirect3DDevice9* device)
