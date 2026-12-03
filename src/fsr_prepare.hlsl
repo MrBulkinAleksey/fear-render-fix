@@ -13,7 +13,7 @@ cbuffer Constants : register(b0)
     uint objectMotion;            // objectMotionBgra holds this frame's moving objects
     float reactive;               // FSR's reactive mask on reflective surfaces at most (0 off)
     uint specularSrgb;            // specularBgra holds sRGB-encoded colour
-    uint2 padding;
+    uint3 padding;
 };
 
 Texture2D<float4> sceneBgra : register(t0);

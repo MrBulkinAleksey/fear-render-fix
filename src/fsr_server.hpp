@@ -104,7 +104,7 @@ private:
         std::uint32_t objectMotion;
         float reactive;
         std::uint32_t specularSrgb;
-        std::uint32_t padding[2];
+        std::uint32_t padding[3];
     };
     static_assert(sizeof(PrepareConstants) == 28 * 4);
 
