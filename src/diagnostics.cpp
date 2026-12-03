@@ -5228,7 +5228,7 @@ struct RtLink {
     unsigned propsRemoved = 0, propsHidden = 0;
     // Characters since the last log line: why a skeletal instance was not sent, and how many were
     unsigned skinNoWorld = 0, skinNoBones = 0, skinExtract = 0, skinBudget = 0, skinSent = 0, skinReused = 0, skinFar = 0;
-    unsigned skinNearEye = 0; // skinned pieces within 80 units of the eye (the arms and weapon in hand), left out
+    unsigned skinNearEye = 0; // the player's own skinned pieces (arms, weapon, the body whose head holds the eye), left out
     std::uint64_t skinPayload = 0;
     // A character piece kept by where it is: its own pose key in the helper, its last placement, whether it is at rest
     struct Body {
@@ -5239,6 +5239,7 @@ struct RtLink {
         std::vector<float> bones;                  // its last bones, to see it at rest
         unsigned still = 0, missed = 0;
         bool posedStill = false;                   // the pose sent last was a resting one
+        bool own = false;                          // its last pose came within reach of the eye: the player's own
     };
     std::vector<Body> bodies;
     std::uint64_t bodySerial = 0;
@@ -6055,10 +6056,18 @@ void RtWritePayload()
     // in its own turn, placed with the pose sent last between; only within SkinnedRadius of the eye. Every pose every
     // payload, each a new bottom level in the helper, took the frame from 16 to 74 ms with a few bodies in view;
     // everything else of the last frame, the level's parts kept for good
-    constexpr float SkinnedRadius = 1500.0f, NearEyeSkinned = 80.0f;
+    constexpr float SkinnedRadius = 1500.0f, NearEyeVertex = 30.0f;
     const std::uint64_t payload = ++rtLink.skinPayload;
     std::vector<std::pair<const rt_scene::Instance*, std::uint64_t>> moving;
     unsigned skinnedSent = 0;
+    // Where the player's own pieces stand (one model's pieces, drawn per material, share their origin): the legs of the
+    // body whose head holds the camera are far from the eye themselves
+    // (a piece judged own itself goes on through its body, which looks again at each pose)
+    std::vector<std::pair<std::array<float, 3>, std::uint64_t>> ownOrigins;
+    for (const auto& body : rtLink.bodies)
+        if (body.own)
+            ownOrigins.push_back({{body.instance.objectToWorld[0][3], body.instance.objectToWorld[1][3], body.instance.objectToWorld[2][3]},
+                body.key});
     for (const auto& instance : rtGather.frame.Last()) {
         if (!instance.hasWorld) {
             rtLink.skinNoWorld += instance.skinned;
@@ -6077,16 +6086,23 @@ void RtWritePayload()
                     ++rtLink.skinFar;
                     continue;
                 }
-                // The arms and the weapon in hand, as the kept props leave out (nearEye): the game casts their stencil
-                // shadow itself, and ours, posed every third payload, trailed it while moving, a soft second shadow
-                if (distance < double(NearEyeSkinned) * NearEyeSkinned) {
-                    ++rtLink.skinNearEye;
-                    continue;
-                }
             }
             const auto* bones = rtGather.frame.LastBones(instance);
             if (!bones) {
                 ++rtLink.skinNoBones;
+                continue;
+            }
+            bool sharesOwn = false, selfOwn = false;
+            for (const auto& [origin, ownKey] : ownOrigins) {
+                float d = 0;
+                for (unsigned axis = 0; axis < 3; ++axis)
+                    d += (origin[axis] - instance.objectToWorld[axis][3]) * (origin[axis] - instance.objectToWorld[axis][3]);
+                if (d >= 4.0f * 4.0f) continue;
+                if (ownKey == key) selfOwn = true;
+                else sharesOwn = true;
+            }
+            if (sharesOwn && !selfOwn) {
+                ++rtLink.skinNearEye;
                 continue;
             }
             // Its body: the same piece (geometry) drawn within 64 units of where one was last, else a new one. A body
@@ -6130,7 +6146,12 @@ void RtWritePayload()
             body.lastDepthFrame = rtLink.propFrame + 1; // the prop frame this payload counts, the depth readback's numbering
             body.missed = 0;
             const std::uint64_t dynamicKey = body.dynamicKey;
-            if (body.lastPose && ((body.still >= 2 && body.posedStill) ||
+            // The player's own (see below), until its next pose says otherwise
+            if (body.own && body.lastPose && payload - body.lastPose < 3) {
+                ++rtLink.skinNearEye;
+                continue;
+            }
+            if (!body.own && body.lastPose && ((body.still >= 2 && body.posedStill) ||
                     (payload - body.lastPose < 6 && (payload + dynamicKey) % 3 != 0))) {
                 place(instance, dynamicKey);
                 ++rtLink.skinReused;
@@ -6148,6 +6169,29 @@ void RtWritePayload()
             }
             if (!rt_scene::PoseSkinned(mesh, bones, instance.boneRegisters, rtLink.positions)) {
                 ++rtLink.skinExtract;
+                continue;
+            }
+            // The player's own: the arms and weapon in hand, and the body the game draws for its shadow, whose head
+            // holds the camera; a vertex of theirs is within NearEyeVertex of the eye. The game casts their stencil
+            // shadow itself; ours, posed every third payload, trailed it while moving (a soft second shadow with a
+            // head), and in front of the flashlight, which shines from the eye, cast a shadow of its own
+            body.own = false;
+            if (rtLink.lastEyeKnown) {
+                const auto& m = instance.objectToWorld;
+                for (std::size_t v = 0; v + 2 < rtLink.positions.size() && !body.own; v += 3) {
+                    const float* q = &rtLink.positions[v];
+                    double d = 0;
+                    for (unsigned r = 0; r < 3; ++r) {
+                        const double w = m[r][0] * q[0] + m[r][1] * q[1] + m[r][2] * q[2] + m[r][3] - rtLink.lastEye[r];
+                        d += w * w;
+                    }
+                    body.own = d < double(NearEyeVertex) * NearEyeVertex;
+                }
+            }
+            if (body.own) {
+                body.lastPose = payload;
+                body.posedStill = false;
+                ++rtLink.skinNearEye;
                 continue;
             }
             rtLink.indices = mesh.indices;
@@ -6188,6 +6232,7 @@ void RtWritePayload()
         const auto& depth = propDepth;
         std::erase_if(rtLink.bodies, [&](auto& body) {
             if (body.lastFrame == payload) return false;
+            if (body.own) return true;
             if (body.still < BodyRestPayloads || !body.lastPose) return payload - body.lastFrame > 5;
             bool known = false;
             if (depth.ready && body.lastDepthFrame < depth.readyFrame &&
