@@ -5228,6 +5228,7 @@ struct RtLink {
     unsigned propsRemoved = 0, propsHidden = 0;
     // Characters since the last log line: why a skeletal instance was not sent, and how many were
     unsigned skinNoWorld = 0, skinNoBones = 0, skinExtract = 0, skinBudget = 0, skinSent = 0, skinReused = 0, skinFar = 0;
+    unsigned skinNearEye = 0; // skinned pieces within 80 units of the eye (the arms and weapon in hand), left out
     std::uint64_t skinPayload = 0;
     // A character piece kept by where it is: its own pose key in the helper, its last placement, whether it is at rest
     struct Body {
@@ -6054,7 +6055,7 @@ void RtWritePayload()
     // in its own turn, placed with the pose sent last between; only within SkinnedRadius of the eye. Every pose every
     // payload, each a new bottom level in the helper, took the frame from 16 to 74 ms with a few bodies in view;
     // everything else of the last frame, the level's parts kept for good
-    constexpr float SkinnedRadius = 1500.0f;
+    constexpr float SkinnedRadius = 1500.0f, NearEyeSkinned = 80.0f;
     const std::uint64_t payload = ++rtLink.skinPayload;
     std::vector<std::pair<const rt_scene::Instance*, std::uint64_t>> moving;
     unsigned skinnedSent = 0;
@@ -6074,6 +6075,12 @@ void RtWritePayload()
                 }
                 if (distance > double(SkinnedRadius) * SkinnedRadius) {
                     ++rtLink.skinFar;
+                    continue;
+                }
+                // The arms and the weapon in hand, as the kept props leave out (nearEye): the game casts their stencil
+                // shadow itself, and ours, posed every third payload, trailed it while moving, a soft second shadow
+                if (distance < double(NearEyeSkinned) * NearEyeSkinned) {
+                    ++rtLink.skinNearEye;
                     continue;
                 }
             }
@@ -6871,13 +6878,13 @@ void RtSceneEndFrame()
         rtGather.notTriangleList, rtGather.noBuffers, rtGather.noMatrix);
     rtGather.depthDraws = rtGather.notTriangleList = rtGather.noBuffers = rtGather.noMatrix = 0;
     Log("status stage=rt-skinned unskinnable: no_weights=%u no_indices=%u no_bones=%u bone_count=%u bone_constants=%u; "
-        "payload: no_world=%u no_bones=%u extract_failed=%u over_budget=%u sent=%u reused=%u far=%u kept_bodies=%u bodies=%zu",
+        "payload: no_world=%u no_bones=%u extract_failed=%u over_budget=%u sent=%u reused=%u far=%u near_eye=%u kept_bodies=%u bodies=%zu",
         rtGather.skinNoWeights, rtGather.skinNoIndices, rtGather.skinNoBones, rtGather.skinBoneCount, rtGather.skinConstants,
         rtLink.skinNoWorld, rtLink.skinNoBones, rtLink.skinExtract, rtLink.skinBudget, rtLink.skinSent, rtLink.skinReused,
-        rtLink.skinFar, rtLink.skinKept, rtLink.bodies.size());
+        rtLink.skinFar, rtLink.skinNearEye, rtLink.skinKept, rtLink.bodies.size());
     rtGather.skinNoWeights = rtGather.skinNoIndices = rtGather.skinNoBones = rtGather.skinBoneCount = rtGather.skinConstants = 0;
     rtLink.skinNoWorld = rtLink.skinNoBones = rtLink.skinExtract = rtLink.skinBudget = rtLink.skinSent = 0;
-    rtLink.skinReused = rtLink.skinFar = rtLink.skinKept = 0;
+    rtLink.skinReused = rtLink.skinFar = rtLink.skinNearEye = rtLink.skinKept = 0;
 
     const auto& stats = rtGather.last;
     Log("status stage=rt-scene frames=%u no_camera=%u instances=%u skinned=%u world_shader=%u world_camera=%u "
