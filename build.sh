@@ -83,8 +83,8 @@ uv run --with ziglang==0.17.1 python -m ziglang c++ \
     -Wno-unused-command-line-argument -Ibuild -Ibuild/include $EXTERNAL_INCLUDES -shared src/diagnostics.cpp $objects \
     -luser32 -lws2_32 -o build/FEAR.RenderDiagnostics.asi
 
-zig_cxx -std=c++20 -O2 -Wall -Wextra -Werror -shared -Wl,--kill-at \
-    src/d3d9on12_proxy.cpp -o build/d3d9on12-proxy.dll
+zig_cxx -std=c++20 -O2 -Wall -Wextra -Werror -shared \
+    src/d3d9on12_proxy.cpp src/d3d9on12_proxy.def -o build/d3d9on12-proxy.dll
 
 python3 - <<'PY'
 from pathlib import Path

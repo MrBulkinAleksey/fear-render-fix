@@ -57,6 +57,16 @@ jobs:
           echo "$LAMP_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/LampVisibility.pso"
           FEAR_INDIRECT_PSO="$RUNNER_TEMP/IndirectLight.pso" FEAR_SHADER_DIR="$RUNNER_TEMP/shaders" sh build.sh
           python3 -m zipfile -t dist/FEAR.RenderDiagnostics.zip
+          objdump -p build/d3d9on12-proxy.dll | awk '
+            /\[Ordinal\/Name Pointer\] Table/ { export_table = 1 }
+            export_table && $NF == "Direct3DCreate9" { create = 1 }
+            export_table && $NF == "Direct3DCreate9Ex" { create_ex = 1 }
+            END {
+              if (!create || !create_ex) {
+                print "D3D9On12 proxy lacks undecorated factory exports" > "/dev/stderr"
+                exit 1
+              }
+            }'
 
       - name: Upload the Windows package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
