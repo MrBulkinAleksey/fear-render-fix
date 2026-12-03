@@ -92,6 +92,7 @@ static_assert(sizeof(InstanceRecord) == 64);
 constexpr std::uint32_t LevelInstance = 1u;
 constexpr std::uint32_t LevelHit = 1u << 23; // within the TLAS instance's 24-bit hit group field
 constexpr std::uint32_t PropHit = 1u << 22;   // individually placed rigid object
+constexpr std::uint32_t FixtureHit = 1u << 21; // a compact mesh at a lamp of this frame (rt_server.hpp LampInstanceMask)
 
 // Followed by vertexCount float3 positions (object space), then triangleCount * 3 uint32 indices into them; the next
 // record starts at the next multiple of 16 bytes. DynamicGeometry in triangleCount: a skinned character's pose of this

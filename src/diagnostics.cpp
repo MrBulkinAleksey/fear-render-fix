@@ -6684,12 +6684,12 @@ void CaptureAmbientOnly(IDirect3DDevice9* device)
 {
     if (rtAmbientOnlyCopied || (!rtBounce && rtView != 4) || !gbufferTargets.written || live.evaluated ||
         !LiveActive() || !live.backBuffer) return;
-    // Take the copy as the first additive light begins. PointFill has no inverse radius, but is light as well.
+    // At a lamp's light pass, never at Sikkmod's PointFill: that pass (SRCALPHA/ONE, 0x629429E4D11809E2, seen on a
+    // vending machine's panel) comes right after its own surface's ambient pass, before the rest of the ambient pass,
+    // and took the copy with most of the level still unlit (62fa703; a567029 had brought it back)
     {
         IDirect3DPixelShader9* pixel = nullptr;
-        if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return;
-        const auto& shader = LookupShader(pixel);
-        if (shader.inverseLightRadius < 0 && !shader.fillLight) return;
+        if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel || LookupShader(pixel).inverseLightRadius < 0) return;
     }
     DWORD blend = FALSE, destination = 0, operation = 0;
     if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||

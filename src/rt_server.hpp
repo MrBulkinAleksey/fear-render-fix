@@ -222,11 +222,11 @@ public:
             ambientColorView_ = ambientColor;
         }
         const bool useNativeColor = settings.nativeColor && nativeColor;
-        const bool diffuseColorChanged = useNativeColor != diffuseNativeColor_ ||
-            (settings.bounce && (ambientColor != nullptr) != diffuseAmbientColor_);
+        // The copy before the lamps only adds a small tint at props, and a frame without a lamp pass has none: its
+        // coming and going does not restart the bounce's history
+        const bool diffuseColorChanged = useNativeColor != diffuseNativeColor_;
         const bool reflectionColorChanged = useNativeColor != reflectionNativeColor_;
         if (settings.bounce || settings.occlusion) diffuseNativeColor_ = useNativeColor;
-        if (settings.bounce) diffuseAmbientColor_ = ambientColor != nullptr;
         if (settings.reflection) reflectionNativeColor_ = useNativeColor;
         // The bounce's history starts over when it was not kept up
         const bool bounceFresh = settings.bounce && !bounceKept_;
@@ -617,8 +617,10 @@ public:
             const bool level = (records[i].flags & rt_link::LevelInstance) != 0;
             const unsigned levelFlag = level ? rt_link::LevelHit : 0u;
             const unsigned propFlag = !level && !found->second.dynamic ? rt_link::PropHit : 0u;
-            desc.InstanceContributionToHitGroupIndex = found->second.surface | levelFlag | propFlag;
-            desc.InstanceMask = LampInstanceMask(found->second, records[i], header, fixtureCounts, nearCounts);
+            bool fixture = false;
+            desc.InstanceMask = LampInstanceMask(found->second, records[i], header, fixtureCounts, nearCounts, fixture);
+            desc.InstanceContributionToHitGroupIndex = found->second.surface | levelFlag | propFlag |
+                (fixture ? rt_link::FixtureHit : 0u);
             // A pose placed is in use (a body at rest out of view keeps its last pose without sending it again)
             if (found->second.dynamic) found->second.lastPose = payloadSerial_;
             desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
@@ -972,7 +974,6 @@ private:
     bool bounceKept_ = false;
     bool hadReflectionSource_ = false;
     bool diffuseNativeColor_ = false, reflectionNativeColor_ = false;
-    bool diffuseAmbientColor_ = false;
     std::uint32_t parity_ = 0;
     std::uint64_t lastDiffuseFrame_ = 0, lastReflectionFrame_ = 0, lastSweepFrame_ = 0;
     std::uint32_t traceWidth_ = 0, traceHeight_ = 0;          // the occlusion's and the bounce's, half the render size
@@ -1031,7 +1032,8 @@ private:
     static constexpr unsigned FixtureLights = 7;
     static_assert(rt_link::ShadowLights <= FixtureLights);
     static unsigned LampInstanceMask(const Bottom& mesh, const rt_link::InstanceRecord& instance,
-        const rt_link::Header& header, std::array<unsigned, FixtureLights>& counts, std::array<unsigned, FixtureLights>& nearby)
+        const rt_link::Header& header, std::array<unsigned, FixtureLights>& counts, std::array<unsigned, FixtureLights>& nearby,
+        bool& fixture)
     {
         if (mesh.dynamic || mesh.alphaIndex || (!mesh.emissiveSlot && (instance.flags & rt_link::LevelInstance)))
             return 0xff;
@@ -1050,7 +1052,9 @@ private:
         // meshes at the source, so a nearby wall or a fence still casts into the light's atlas.
         if (std::max({extent[0], extent[1], extent[2]}) > 96.0f) return 0xff;
         unsigned mask = 0xff;
-        for (unsigned i = 0; i < std::min(header.lightCount, FixtureLights); ++i) {
+        // Every lamp marks its fixture for the bounce (no extra glow gain there); only the first FixtureLights have
+        // visibility bits of their own
+        for (unsigned i = 0; i < std::min(header.lightCount, rt_link::MaxLights); ++i) {
             const auto& light = header.lights[i];
             float boxDistance2 = 0, centerDistance2 = 0;
             for (unsigned axis = 0; axis < 3; ++axis) {
@@ -1060,9 +1064,12 @@ private:
                 centerDistance2 += offset * offset;
             }
             if (boxDistance2 <= 16 * 16 && (mesh.emissiveSlot || centerDistance2 <= 20 * 20)) {
-                mask &= ~(1u << i);
-                ++counts[i];
-            } else if (centerDistance2 <= 150 * 150) {
+                fixture = true;
+                if (i < FixtureLights) {
+                    mask &= ~(1u << i);
+                    ++counts[i];
+                }
+            } else if (i < FixtureLights && centerDistance2 <= 150 * 150) {
                 // Not left out but close: a copy of the shade at another place (a swinging lamp) would show here
                 ++nearby[i];
             }
@@ -1078,7 +1085,7 @@ private:
 
     // rt_trace.hlsl indexes the first two tables by one-based surface and texture slots.
     static constexpr unsigned MaxSurfaces = 65536, MaxTextures = 16384;
-    static_assert(MaxSurfaces < rt_link::PropHit);
+    static_assert(MaxSurfaces < rt_link::FixtureHit);
     static_assert(MaxTextures <= 0xffff); // two texture slots in the surface's third word
     static constexpr std::size_t TextureTable = MaxSurfaces * 16;
     static constexpr std::size_t TexcoordData = TextureTable + MaxTextures * 16;

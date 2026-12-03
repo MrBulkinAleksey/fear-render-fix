@@ -249,6 +249,7 @@ struct HitSurface
     uint slot;
     bool level;
     bool prop;
+    bool fixture;
     bool frontFace;
     uint instance;
     uint primitive;
@@ -275,11 +276,13 @@ float TraceNearest(RayDesc ray, bool readHit, bool readMaterial, out HitSurface 
         const uint group = query.CommittedInstanceContributionToHitGroupIndex();
         const uint level = 1u << 23; // rt_link::LevelHit
         const uint prop = 1u << 22;  // rt_link::PropHit
-        const uint slot = group & ~(level | prop);
+        const uint fixture = 1u << 21; // rt_link::FixtureHit
+        const uint slot = group & ~(level | prop | fixture);
         if (slot > 0) {
             surface.slot = slot;
             surface.level = (group & level) != 0;
             surface.prop = (group & prop) != 0;
+            surface.fixture = (group & fixture) != 0;
             if (readMaterial) {
                 surface.material = materialData.Load4((slot - 1) * 16);
                 surface.barycentrics = query.CommittedTriangleBarycentrics();
@@ -322,6 +325,17 @@ float RadiancePeak(float3 color)
     return max(color.r, max(color.g, color.b));
 }
 
+// The scene includes clipped lamp highlights and specular. Keep the low range for diffuse transport and roll off the
+// peaks before a ray spreads them across a wall. Scale RGB together to retain the hit's hue.
+float3 RollOffHighlight(float3 light)
+{
+    const float peak = RadiancePeak(light);
+    const float knee = 0.25, headroom = 0.75;
+    const float highlight = max(peak - knee, 0);
+    const float bounded = min(peak, knee) + highlight / (1 + highlight / headroom);
+    return light * (bounded / max(peak, 1e-6));
+}
+
 float3 SceneLight(int2 at, bool reflection)
 {
     float3 color;
@@ -330,14 +344,13 @@ float3 SceneLight(int2 at, bool reflection)
     else color = sceneColor[at].rgb;
     const float3 light = UnpackHdr(color);
     if (reflection) return light;
-
-    // The scene includes clipped lamp highlights and specular. Keep the low range for diffuse transport and
-    // roll off the peaks before a ray spreads them across a wall. Scale RGB together to retain the hit's hue.
-    const float peak = RadiancePeak(light);
-    const float knee = 0.25, headroom = 0.75;
-    const float highlight = max(peak - knee, 0);
-    const float bounded = min(peak, knee) + highlight / (1 + highlight / headroom);
-    return light * (bounded / max(peak, 1e-6));
+    // Only the lamps' share is rolled off where the scene before the lamps is known: a glowing panel or a bright
+    // ambient surface bounces as it is, a lamp's clipped highlight on a wall no longer as a yellow stripe
+    if (colorInputs & 4u) {
+        const float3 beforeLamps = min(UnpackHdr(ambientColor[at].bgr), light);
+        return beforeLamps + RollOffHighlight(light - beforeLamps);
+    }
+    return RollOffHighlight(light);
 }
 
 // The scene's light where a world point is visible. With a spread (world units across the reflected lobe at the hit,
@@ -711,19 +724,12 @@ float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection
     return rebuilt;
 }
 
-bool NearLampFixture(float3 world)
+// A lamp's own fixture glows at its regular strength: the gain is for vending machines, screens and signs. The
+// helper marks fixtures by the meshes themselves (a distance from every lamp also took the flashlight at the eye and
+// a lit panel under a ceiling lamp)
+float EmissionGain(bool fixture)
 {
-    [loop]
-    for (uint i = 0; i < lightCount; ++i) {
-        const float3 offset = world - lights[i].position;
-        if (dot(offset, offset) < 96.0 * 96.0) return true;
-    }
-    return false;
-}
-
-float EmissionGain(float3 world)
-{
-    return emissiveBoost > 1 && NearLampFixture(world) ? 1 : emissiveBoost;
+    return fixture ? 1 : emissiveBoost;
 }
 
 // spreadPerUnit: the reflected lobe or diffuse ray footprint per unit of hit distance
@@ -735,8 +741,8 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     const float3 world = ray.Origin + ray.Direction * hit;
     const uint emissive = surface.material.z >> 16;
     const uint diffuse = surface.material.z & 0xffffu;
-    const bool readAmbient = !reflection && surface.prop && diffuse && !emissive && emissiveBoost > 1 &&
-        lightCount > 0 && (colorInputs & 4u) != 0;
+    const bool readAmbient = !reflection && surface.prop && !surface.fixture && diffuse && !emissive &&
+        emissiveBoost > 1 && (colorInputs & 4u) != 0;
     float3 shown, beforeLamps;
     const float visible = LightAt(world, eye, reflection, hit * spreadPerUnit, readAmbient, shown, beforeLamps);
     const uint table = reflection ? 1 : 0;
@@ -826,10 +832,10 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
         const float peak = RadiancePeak(source);
         const float saturation = (peak - lowest) / max(peak, 1e-4);
         const float3 tint = min(source - lowest, 0.15) * smoothstep(0.25, 0.60, saturation);
-        if (any(tint > 0) && !NearLampFixture(world)) measured += tint * (emissiveBoost - 1);
+        measured += tint * ((emissiveBoost - 1) * visible);
     }
     if (confidence >= 0.999 && !emissive) return measured * falloff;
-    const float emissionScale = reflection || !emissive ? 1 : EmissionGain(world);
+    const float emissionScale = reflection || !emissive ? 1 : EmissionGain(surface.fixture);
     const float3 emission = ExpandLinear(emitterColor) * emissionScale;
     const float3 observed = measured / max(confidence, 1e-4);
     float3 light = reflection ? measured : max(observed, emission) * confidence;
@@ -901,7 +907,7 @@ float3 SampleEmitter(float3 origin, float3 normal, inout uint state)
     const float falloff = 1 - smoothstep(bounceReach * 0.8, bounceReach, distance);
     const float weight = cosine * abs(dot(areaNormal, direction)) * total /
         (3.14159265 * distance * distance * selectedWeight);
-    return emission * (min(weight, 8) * falloff * EmissionGain(target));
+    return emission * (min(weight, 8) * falloff * EmissionGain(surface.fixture));
 }
 
 float3 StoredNormal(int2 pixel, out bool written)
