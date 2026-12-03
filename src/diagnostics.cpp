@@ -172,7 +172,9 @@ bool rtEnabled = false; // [RayTracing] Enabled, as buffer_census::copyBuffers f
 bool rtAmbientOcclusion = false; // [RayTracing] AmbientOcclusion: the traced occlusion takes the screen-space one's place
 bool rtBounce = false; // [RayTracing] Bounce: the traced bounce takes the screen-space one's place
 // [RayTracing] BounceOverAmbient: the traced bounce lights a surface only beyond the game's own ambient light there
-bool rtBounceOverAmbient = true;
+// The share of it, 0 to 1: at 1 a vending machine's green glow on the floor, weaker than the floor's ambient, was gone
+float rtBounceOverAmbient = 0.5f;
+unsigned rtAmbientOnlyCopies = 0; // frames the ambient-only copy was taken, since the last log line
 bool rtAmbientOnlyCopied = false; // this frame's scene as the ambient pass left it is in the ambient-only copy
 IDirect3DTexture9* RtAmbientOnlyToApply(UINT width, UINT height);
 bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
@@ -1126,7 +1128,7 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
             const float settings[4] = {constants[2][0], indirectLightStrength > 0 ? rtBounceStrength : 0.0f, constants[2][2], constants[2][3]};
             IDirect3DDevice9_SetPixelShaderConstantF(device, 2, settings, 1);
         }
-        const float ambient[4] = {ambientOnly ? 1.0f : 0.0f, 0, 0, 0};
+        const float ambient[4] = {ambientOnly ? rtBounceOverAmbient : 0.0f, 0, 0, 0};
         IDirect3DDevice9_SetPixelShaderConstantF(device, 14, ambient, 1);
         BindSceneSampler(device, 8, reinterpret_cast<IDirect3DBaseTexture9*>(ambientOnly), D3DTEXF_POINT, false);
         original.SetTexture(device, 3, tracedBounce ? reinterpret_cast<IDirect3DBaseTexture9*>(tracedBounce) :
@@ -4778,6 +4780,10 @@ void EndLightingFrame()
         rtBounceStrength = milli / 1000.0f;
         Log("status stage=rt-bounce strength=%.3f", rtBounceStrength);
     }
+    if (const int milli = live_server::bounceOverAmbientRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
+        rtBounceOverAmbient = milli / 1000.0f;
+        Log("status stage=rt-bounce over_ambient=%.2f", rtBounceOverAmbient);
+    }
     if (const int milli = live_server::indirectStrengthRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
         indirectLightStrength = milli / 1000.0f;
         Log("status stage=indirect-light strength=%.3f", indirectLightStrength);
@@ -6659,7 +6665,7 @@ IDirect3DTexture9* RtCopyForFrame(RtCopy& copy, IDirect3DDevice9* device, bool w
 // only smaller there, never darker than the game.
 void CaptureAmbientOnly(IDirect3DDevice9* device)
 {
-    if (rtAmbientOnlyCopied || !rtBounceOverAmbient || !rtBounce || !gbufferTargets.written || live.evaluated ||
+    if (rtAmbientOnlyCopied || rtBounceOverAmbient <= 0 || !rtBounce || !gbufferTargets.written || live.evaluated ||
         !LiveActive() || !live.backBuffer) return;
     DWORD blend = FALSE, destination = 0, operation = 0;
     if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||
@@ -6690,6 +6696,7 @@ void CaptureAmbientOnly(IDirect3DDevice9* device)
         return;
     }
     rtAmbientOnly.copies = 1;
+    ++rtAmbientOnlyCopies;
     static bool reported = false;
     if (!reported) {
         IDirect3DPixelShader9* pixel = nullptr;
@@ -7098,6 +7105,9 @@ void RtSceneEndFrame()
     rtGather.skinNoWeights = rtGather.skinNoIndices = rtGather.skinNoBones = rtGather.skinBoneCount = rtGather.skinConstants = 0;
     rtLink.skinNoWorld = rtLink.skinNoBones = rtLink.skinExtract = rtLink.skinBudget = rtLink.skinSent = 0;
     rtLink.skinReused = rtLink.skinFar = rtLink.skinNearEye = rtLink.skinKept = 0;
+    Log("status stage=rt-ambient-only copies=%u over_ambient=%.2f bounce_strength=%.2f", rtAmbientOnlyCopies, rtBounceOverAmbient,
+        rtBounceStrength);
+    rtAmbientOnlyCopies = 0;
 
     const auto& stats = rtGather.last;
     Log("status stage=rt-scene frames=%u no_camera=%u instances=%u skinned=%u world_shader=%u world_camera=%u "
@@ -7334,11 +7344,12 @@ DWORD WINAPI Initialize(void* self)
             const float value = std::wcstof(radius, nullptr);
             if (std::isfinite(value)) rtLightRadius = std::clamp(value, 0.0f, 100000.0f);
             light_scan::autoScan = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LightScan", 0, path) != 0;
-            rtBounceOverAmbient = GetPrivateProfileIntW(L"RayTracing", L"BounceOverAmbient", 1, path) != 0;
-            GetPrivateProfileStringW(L"RayTracing", L"BounceStrength", rtBounceOverAmbient ? L"1" : L"0.5", radius, 32, path);
+            GetPrivateProfileStringW(L"RayTracing", L"BounceOverAmbient", L"0.5", radius, 32, path);
+            if (const float share = std::wcstof(radius, nullptr); std::isfinite(share)) rtBounceOverAmbient = std::clamp(share, 0.0f, 1.0f);
+            GetPrivateProfileStringW(L"RayTracing", L"BounceStrength", rtBounceOverAmbient > 0 ? L"1" : L"0.5", radius, 32, path);
             const float strength = std::wcstof(radius, nullptr);
             if (std::isfinite(strength)) rtBounceStrength = std::clamp(strength, 0.0f, 16.0f);
-            Log("status stage=rt-bounce strength=%.3f over_ambient=%d", rtBounceStrength, rtBounceOverAmbient);
+            Log("status stage=rt-bounce strength=%.3f over_ambient=%.2f", rtBounceStrength, rtBounceOverAmbient);
             Log("status stage=rt-light-settings radius=%.0f light_scan=%d", rtLightRadius, light_scan::autoScan ? 1 : 0);
         }
         Log("status stage=rt-settings enabled=%d ambient_occlusion=%d bounce=%d reflections=%d lamp_shadows=%d lamp_light=%d "

@@ -66,6 +66,7 @@ inline std::atomic<bool> detailGlossReady = false;
 // Strengths in thousandths, -1 for no request
 inline std::atomic<int> indirectStrengthRequest = -1;
 inline std::atomic<int> rtBounceStrengthRequest = -1; // rt-bounce-strength 0-16, in thousandths
+inline std::atomic<int> bounceOverAmbientRequest = -1; // bounce-over-ambient 0-1, in thousandths
 inline std::atomic<int> occlusionStrengthRequest = -1;
 inline std::atomic<int> occlusionRadiusRequest = -1;
 inline std::atomic<int> occlusionThinRequest = -1;
@@ -640,6 +641,17 @@ inline void Serve(SOCKET client)
                 SendStatus(client, true);
             } else {
                 Error(client, "a ray setting is still waiting for the next frame");
+            }
+        } else if (command.starts_with("bounce-over-ambient ")) {
+            // The share of the game's ambient light the traced bounce must pass before it adds ([RayTracing] BounceOverAmbient)
+            const auto text = std::string(command.substr(20));
+            char* end = nullptr;
+            const double value = std::strtod(text.c_str(), &end);
+            if (text.empty() || *end || !(value >= 0) || value > 1.0) {
+                Error(client, "expected a share from 0 to 1");
+            } else {
+                bounceOverAmbientRequest.store(int(value * 1000 + 0.5), std::memory_order_relaxed);
+                SendStatus(client, true);
             }
         } else if (command.starts_with("rt-bounce-strength ")) {
             // The DXR bounce's own strength, 0 to 16 ([RayTracing] BounceStrength)
