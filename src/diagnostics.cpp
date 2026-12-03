@@ -171,6 +171,10 @@ bool rtViewKeyWasDown = false;
 bool rtEnabled = false; // [RayTracing] Enabled, as buffer_census::copyBuffers further down
 bool rtAmbientOcclusion = false; // [RayTracing] AmbientOcclusion: the traced occlusion takes the screen-space one's place
 bool rtBounce = false; // [RayTracing] Bounce: the traced bounce takes the screen-space one's place
+// [RayTracing] BounceOverAmbient: the traced bounce lights a surface only beyond the game's own ambient light there
+bool rtBounceOverAmbient = true;
+bool rtAmbientOnlyCopied = false; // this frame's scene as the ambient pass left it is in the ambient-only copy
+IDirect3DTexture9* RtAmbientOnlyToApply(UINT width, UINT height);
 bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
 bool rtCharacters = true; // [RayTracing] Characters: characters and bodies in the traced scene
 std::vector<rt_link::Light> rtFrameLights;
@@ -329,7 +333,7 @@ bool skinScatterMask = false;     // debug view: skin in red, the rest dimmed
 float indirectLightStrength = 8.0f;
 // [RayTracing] BounceStrength: the DXR bounce's in the composite. It is HDR light matched to the screen's brightness,
 // so near 1 is the physical amount; [Lighting] IndirectLight stays for the much dimmer screen-space bounce
-float rtBounceStrength = 0.5f;
+float rtBounceStrength = 1.0f;
 // The indirect light's trace: rays marched through the depth (IndirectRayTrace) or taps around the pixel (IndirectTrace)
 bool indirectRays = true;
 float indirectRayLength = 300.0f;    // game units (100 = 1 m)
@@ -1108,15 +1112,21 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         gbufferFlag[2] = tracedBounce ? 1.0f : 0.0f;
         gbufferFlag[3] = traced ? 1.0f : 0.0f;
         IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbufferFlag, 1);
+        // s8 and c14.x: the scene as the ambient pass left it, which the traced bounce adds to only beyond
+        auto* ambientOnly = tracedBounce ? RtAmbientOnlyToApply(desc.Width, desc.Height) : nullptr;
         if (tracedBounce) {
             const float settings[4] = {constants[2][0], indirectLightStrength > 0 ? rtBounceStrength : 0.0f, constants[2][2], constants[2][3]};
             IDirect3DDevice9_SetPixelShaderConstantF(device, 2, settings, 1);
         }
+        const float ambient[4] = {ambientOnly ? 1.0f : 0.0f, 0, 0, 0};
+        IDirect3DDevice9_SetPixelShaderConstantF(device, 14, ambient, 1);
+        BindSceneSampler(device, 8, reinterpret_cast<IDirect3DBaseTexture9*>(ambientOnly), D3DTEXF_POINT, false);
         original.SetTexture(device, 3, tracedBounce ? reinterpret_cast<IDirect3DBaseTexture9*>(tracedBounce) :
             bounce ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[written]) : nullptr);
         original.SetTexture(device, 5, traced ? reinterpret_cast<IDirect3DBaseTexture9*>(traced) :
             occlusion ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[3 + written]) : nullptr);
         result = pass(2, source, desc.Width, desc.Height);
+        original.SetTexture(device, 8, nullptr);
     }
     // Skin scatter, on the finished scene: only with skinned models in the G-buffer this frame
     if (SUCCEEDED(result) && gbuffer && gbufferTargets.skinnedDraws && (skinScatterStrength > 0 || skinScatterMask) &&
@@ -1848,6 +1858,7 @@ void RtSceneEndFrame();
 void RtSceneSampleDraw(IDirect3DDevice9* device, UINT count);
 HANDLE RtSceneMapping();
 void RtWritePayload();
+void CaptureAmbientOnly(IDirect3DDevice9* device);
 void PropDepthStep(IDirect3DDevice9* device);
 void PollLightScan();
 std::uint32_t ReadRtTexture(IDirect3DDevice9* device, DWORD sampler);
@@ -1856,6 +1867,7 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
 {
     LiveBeforeDraw(device);
     ProbeDraw(device);
+    CaptureAmbientOnly(device);
     RtSceneSampleDraw(device, count);
     const MotionDraw motionDraw(device, (std::uint64_t(type) << 56) ^ (std::uint64_t(start) << 24) ^ count);
     const JitterDraw jitter(device);
@@ -1878,6 +1890,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
 {
     LiveBeforeDraw(device);
     ProbeDraw(device);
+    CaptureAmbientOnly(device);
     // Before MotionDraw puts its own copy of the depth pass's pixel shader in, and before JitterDraw shifts mObjectToClip
     RtSceneDraw(device, type, base, minIndex, vertices, start, count);
     const MotionDraw motionDraw(device, (std::uint64_t(type) << 56) ^ (std::uint64_t(std::uint32_t(base)) << 40) ^ (std::uint64_t(minIndex) << 28) ^ (std::uint64_t(vertices) << 16) ^ (std::uint64_t(start) * 0x10001) ^ (std::uint64_t(count) << 4) ^ 1);
@@ -1901,6 +1914,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
 {
     LiveBeforeDraw(device);
     ProbeDraw(device);
+    CaptureAmbientOnly(device);
     const MotionDraw motionDraw(device, 0);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
@@ -1922,6 +1936,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
 {
     LiveBeforeDraw(device);
     ProbeDraw(device);
+    CaptureAmbientOnly(device);
     const MotionDraw motionDraw(device, 0);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
@@ -4425,6 +4440,7 @@ void LiveEndFrame(bool togglePressed)
     motion.cleared = motion.written = false;
     gbufferTargets.cleared = gbufferTargets.written = false;
     gbufferTargets.specularWritten = false;
+    rtAmbientOnlyCopied = false;
     gbufferTargets.skinnedDraws = 0;
     if (!live.wroteOutput) RtCopied(false, false);
     rtFrameLights.clear();
@@ -6341,7 +6357,7 @@ struct RtCopy {
     D3DFORMAT format = D3DFMT_UNKNOWN;
 };
 RtCopy rtOcclusion{"occlusion"}, rtBounceCopy{"bounce"}, rtReflectionCopy{"reflection"}, rtShadowCopy{"lamp-shadows"},
-    rtNativeColor{"native-color"};
+    rtNativeColor{"native-color"}, rtAmbientOnly{"ambient-only"};
 
 void ReleaseRtCopy(RtCopy& copy)
 {
@@ -6352,7 +6368,7 @@ void ReleaseRtCopy(RtCopy& copy)
 
 void ReleaseRtOutputs()
 {
-    for (auto* copy : {&rtOcclusion, &rtBounceCopy, &rtReflectionCopy, &rtShadowCopy, &rtNativeColor}) {
+    for (auto* copy : {&rtOcclusion, &rtBounceCopy, &rtReflectionCopy, &rtShadowCopy, &rtNativeColor, &rtAmbientOnly}) {
         ReleaseRtCopy(*copy);
         copy->failed = false;
     }
@@ -6389,6 +6405,58 @@ IDirect3DTexture9* RtCopyForFrame(RtCopy& copy, IDirect3DDevice9* device, bool w
         Log("status stage=rt-copy name=%s size=%ux%u", copy.name, width, height);
     }
     return copy.texture;
+}
+
+// The scene as the ambient pass left it, before the first lamp adds its light. FEAR draws like Doom 3: the depth, the
+// ambient pass over every opaque surface (each object's own ambient colour, its emissive light), then each lamp added
+// with stencil shadows. The game's ambient is its stand-in for bounced light, and the traced bounce added on top of it
+// counted that light twice: a dim corridor's shadows came out twice as bright as the game's. The composite
+// (indirect_light.hlsl) adds the bounce only beyond this copy. Should a lamp's light already be in it, the bounce is
+// only smaller there, never darker than the game.
+void CaptureAmbientOnly(IDirect3DDevice9* device)
+{
+    if (rtAmbientOnlyCopied || !rtBounceOverAmbient || !rtBounce || !gbufferTargets.written || live.evaluated ||
+        !LiveActive() || !live.backBuffer) return;
+    DWORD blend = FALSE, destination = 0, operation = 0;
+    if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_DESTBLEND, &destination)) || destination != D3DBLEND_ONE ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_BLENDOP, &operation)) || operation != D3DBLENDOP_ADD) return;
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    const bool scene = target == live.backBuffer;
+    D3DSURFACE_DESC desc{};
+    const bool described = SUCCEEDED(IDirect3DSurface9_GetDesc(target, &desc));
+    if (!scene || !described || desc.Width != live.width || desc.Height != live.height) {
+        IDirect3DSurface9_Release(target);
+        return;
+    }
+    rtAmbientOnlyCopied = true; // one try a frame, done or not
+    auto* texture = RtCopyForFrame(rtAmbientOnly, device, true, desc.Width, desc.Height, desc.Format);
+    HRESULT result = texture ? S_OK : E_FAIL;
+    IDirect3DSurface9* surface = nullptr;
+    if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(texture, 0, &surface);
+    if (SUCCEEDED(result)) result = original.StretchRect(device, target, nullptr, surface, nullptr, D3DTEXF_NONE);
+    if (surface) IDirect3DSurface9_Release(surface);
+    IDirect3DSurface9_Release(target);
+    if (FAILED(result)) {
+        rtAmbientOnlyCopied = false;
+        rtAmbientOnly.copies = 0;
+        static unsigned reported = 0;
+        if (texture && reported++ < 3) Log("error stage=rt-ambient-only-copy hresult=0x%08X", unsigned(result));
+        return;
+    }
+    rtAmbientOnly.copies = 1;
+    static bool reported = false;
+    if (!reported) {
+        IDirect3DPixelShader9* pixel = nullptr;
+        DWORD source = 0;
+        IDirect3DDevice9_GetRenderState(device, D3DRS_SRCBLEND, &source);
+        std::uint64_t hash = 0;
+        if (SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &pixel)) && pixel) hash = LookupShader(pixel).hash;
+        Log("status stage=rt-ambient-only first_additive_ps=0x%016llX src_blend=%lu", static_cast<unsigned long long>(hash),
+            static_cast<unsigned long>(source));
+        reported = true;
+    }
 }
 
 // Keep the rays' input free of their own earlier results, and of effects such as bloom.
@@ -6461,6 +6529,14 @@ IDirect3DTexture9* RtCopyToApply(const RtCopy& copy, bool wanted, UINT width, UI
     // The copy of a frame is queued behind the helper's work: two frames in, the first has surely landed
     if (!wanted || copy.copies < 2 || copy.width != width || copy.height != height) return nullptr;
     return copy.texture;
+}
+
+// This frame's ambient-only scene (CaptureAmbientOnly), once taken
+IDirect3DTexture9* RtAmbientOnlyToApply(UINT width, UINT height)
+{
+    if (!rtAmbientOnlyCopied || !rtAmbientOnly.copies || rtAmbientOnly.width != width || rtAmbientOnly.height != height)
+        return nullptr;
+    return rtAmbientOnly.texture;
 }
 
 IDirect3DTexture9* RtReflectionToApply(UINT width, UINT height)
@@ -7012,10 +7088,11 @@ DWORD WINAPI Initialize(void* self)
             const float value = std::wcstof(radius, nullptr);
             if (std::isfinite(value)) rtLightRadius = std::clamp(value, 0.0f, 100000.0f);
             light_scan::autoScan = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LightScan", 0, path) != 0;
-            GetPrivateProfileStringW(L"RayTracing", L"BounceStrength", L"0.5", radius, 32, path);
+            rtBounceOverAmbient = GetPrivateProfileIntW(L"RayTracing", L"BounceOverAmbient", 1, path) != 0;
+            GetPrivateProfileStringW(L"RayTracing", L"BounceStrength", rtBounceOverAmbient ? L"1" : L"0.5", radius, 32, path);
             const float strength = std::wcstof(radius, nullptr);
             if (std::isfinite(strength)) rtBounceStrength = std::clamp(strength, 0.0f, 16.0f);
-            Log("status stage=rt-bounce strength=%.3f", rtBounceStrength);
+            Log("status stage=rt-bounce strength=%.3f over_ambient=%d", rtBounceStrength, rtBounceOverAmbient);
             Log("status stage=rt-light-settings radius=%.0f light_scan=%d", rtLightRadius, light_scan::autoScan ? 1 : 0);
         }
         Log("status stage=rt-settings enabled=%d ambient_occlusion=%d bounce=%d reflections=%d lamp_shadows=%d lamp_light=%d "

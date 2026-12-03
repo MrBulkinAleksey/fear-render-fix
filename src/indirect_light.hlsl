@@ -14,6 +14,7 @@ sampler2D Motion : register(s4);   // object_motion.hlsl's encoding, when Moveme
 sampler2D OcclusionHistory : register(s5); // accumulated ambient occlusion (.r), view depth
 sampler2D GBufferNormal : register(s6);    // gbuffer.hpp: world normal * 0.5 + 0.5, alpha 1 where the ambient pass drew
 sampler2D GBufferAlbedo : register(s7);    // the diffuse map's colour, alpha 1 where the ambient pass drew
+sampler2D AmbientOnly : register(s8);      // IndirectLight with the DXR bounce: the scene before the first lamp's light
 float4 Frame : register(c0);       // inverse render size, packed Z scale, Z intercept
 float4 Project : register(c1);     // reciprocal projection scale X/Y, projection center X/Y
 float4 Settings : register(c2);    // clip Z slope, intensity, radius, max view distance
@@ -23,6 +24,7 @@ float4 Movement : register(c8);    // object motion present, unused, unused, ble
 float4 Occlusion : register(c9);   // ambient occlusion: radius in game units, strength, thin occluders, unused
 float4 WorldToView[3] : register(c10); // rows: the view's right, up and forward axes in world space
 float4 GBuffer : register(c13);    // x G-buffer present, y its albedo reads back linear, z the composite uses DXR bounce
+float4 Ambient : register(c14);    // IndirectLight: x AmbientOnly holds this frame's scene as the ambient pass left it
 float4 Rays : register(c15);       // IndirectRayTrace: ray length and surface thickness in game units, share of last
                                    // frame's bounce a hit gives back, unused
 
@@ -342,7 +344,11 @@ float4 IndirectLight(float2 uv : TEXCOORD0) : COLOR0
         // The DXR bounce is HDR light (rt_trace.hlsl reads the scene through UnpackHdr): added to the scene unpacked
         // the same way and packed back, so a bright bounce rolls off instead of clipping and an untouched pixel stays
         // exactly as it was
-        float3 lit = UnpackHdr(base.rgb) * darken + min(bounce, 64.0) * receiver * Settings.y * fade;
+        float3 added = min(bounce, 64.0) * receiver * Settings.y * fade;
+        // The game's ambient light already stands in for bounced light: the traced bounce lights the surface only
+        // beyond it, so a corner the game left dark stays as dark unless light really bounces into it
+        if (Ambient.x > 0) added = max(added - UnpackHdr(tex2Dlod(AmbientOnly, float4(uv, 0, 0)).rgb), 0);
+        float3 lit = UnpackHdr(base.rgb) * darken + added;
         return float4(PackHdr(lit), base.a);
     }
     float3 incoming = min(bounce, 0.25);
