@@ -140,6 +140,26 @@ HANDLE logFile = INVALID_HANDLE_VALUE;
 HMODULE pluginModule = nullptr;
 wchar_t captureRequestPath[MAX_PATH]{};
 IDirect3DDevice9Vtbl original;
+
+struct NativeDeviceTable {
+    IDirect3DDevice9Vtbl* table;
+    IDirect3DDevice9Vtbl methods;
+    const NativeDeviceTable* next;
+};
+
+std::atomic<const NativeDeviceTable*> nativeDeviceTables{};
+
+const IDirect3DDevice9Vtbl& DeviceMethods(IDirect3DDevice9* device)
+{
+    const auto* entry = nativeDeviceTables.load(std::memory_order_acquire);
+    if (!entry) return original;
+    const auto* table = device->lpVtbl;
+    for (; entry; entry = entry->next) {
+        if (table == entry->table) return entry->methods;
+    }
+    return *table;
+}
+
 SRWLOCK captureLock = SRWLOCK_INIT;
 std::atomic<bool> capturing = false;
 IDirect3DDevice9* capturedDevice = nullptr;
@@ -273,7 +293,7 @@ bool BindExtraTargets(IDirect3DDevice9* device, IDirect3DSurface9* second, IDire
     const std::array<IDirect3DSurface9*, 3> wanted{second, third, fourth};
     for (DWORD i = 0; i < wanted.size(); ++i) {
         if (extraTargets[i] == wanted[i]) continue;
-        if (FAILED(original.SetRenderTarget(device, i + 1, wanted[i]))) return false;
+        if (FAILED(DeviceMethods(device).SetRenderTarget(device, i + 1, wanted[i]))) return false;
         extraTargets[i] = wanted[i];
     }
     return true;
@@ -283,7 +303,7 @@ void UnbindMotion(IDirect3DDevice9* device)
 {
     for (DWORD i = 0; i < extraTargets.size(); ++i) {
         if (!extraTargets[i]) continue;
-        original.SetRenderTarget(device, i + 1, nullptr);
+        DeviceMethods(device).SetRenderTarget(device, i + 1, nullptr);
         extraTargets[i] = nullptr;
     }
 }
@@ -529,7 +549,7 @@ bool BeginScale(IDirect3DDevice9* device, const D3DPRESENT_PARAMETERS& game, con
     scale.device = device;
     IDirect3DSurface9* backBuffer = nullptr;
     D3DSURFACE_DESC desc{};
-    if (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) || !backBuffer) return false;
+    if (FAILED(DeviceMethods(device).GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) || !backBuffer) return false;
     const HRESULT described = IDirect3DSurface9_GetDesc(backBuffer, &desc);
     IDirect3DSurface9_Release(backBuffer);
     if (FAILED(described)) return false;
@@ -546,8 +566,8 @@ bool BeginScale(IDirect3DDevice9* device, const D3DPRESENT_PARAMETERS& game, con
             &scale.hud, nullptr);
     }
     if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(scale.hud, 0, &scale.hudSurface);
-    if (SUCCEEDED(result)) result = original.SetRenderTarget(device, 0, scale.standIn);
-    if (SUCCEEDED(result)) result = original.SetDepthStencilSurface(device, scale.standInDepth);
+    if (SUCCEEDED(result)) result = DeviceMethods(device).SetRenderTarget(device, 0, scale.standIn);
+    if (SUCCEEDED(result)) result = DeviceMethods(device).SetDepthStencilSurface(device, scale.standInDepth);
     if (FAILED(result)) {
         Log("error stage=render-scale-stand-ins hresult=0x%08X", unsigned(result));
         EndScale();
@@ -629,7 +649,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
         IDirect3D9_Release(d3d);
         if (scaled) {
             const D3DPRESENT_PARAMETERS game = *params;
-            const HRESULT reset = original.Reset(device, &real);
+            const HRESULT reset = DeviceMethods(device).Reset(device, &real);
             if (SUCCEEDED(reset) && BeginScale(device, game, real)) {
                 GameParameters(params, game, real);
                 return reset;
@@ -639,7 +659,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
             *params = game;
         }
     }
-    return original.Reset(device, params);
+    return DeviceMethods(device).Reset(device, params);
 }
 
 HRESULT WINAPI ObserveGetBackBuffer(IDirect3DDevice9* device, UINT swapChain, UINT index, D3DBACKBUFFER_TYPE type,
@@ -650,12 +670,12 @@ HRESULT WINAPI ObserveGetBackBuffer(IDirect3DDevice9* device, UINT swapChain, UI
         *surface = scale.standIn;
         return D3D_OK;
     }
-    return original.GetBackBuffer(device, swapChain, index, type, surface);
+    return DeviceMethods(device).GetBackBuffer(device, swapChain, index, type, surface);
 }
 
 HRESULT WINAPI ObserveGetRenderTarget(IDirect3DDevice9* device, DWORD slot, IDirect3DSurface9** surface)
 {
-    const HRESULT result = original.GetRenderTarget(device, slot, surface);
+    const HRESULT result = DeviceMethods(device).GetRenderTarget(device, slot, surface);
     if (SUCCEEDED(result) && slot == 0 && scale.hudPhase && device == scale.device && *surface == scale.hudSurface) {
         IDirect3DSurface9_Release(*surface);
         IDirect3DSurface9_AddRef(scale.standIn);
@@ -670,18 +690,18 @@ void ScaleAfterCopy(IDirect3DDevice9* device, IDirect3DSurface9* source)
     if (!scale.active || device != scale.device || scale.hudPhase || source != scale.standIn || !LiveWroteOutput()) return;
     scale.hudPhase = true;
     IDirect3DSurface9* current = nullptr;
-    if (FAILED(original.GetRenderTarget(device, 0, &current)) || !current) return;
+    if (FAILED(DeviceMethods(device).GetRenderTarget(device, 0, &current)) || !current) return;
     const bool bound = current == scale.standIn;
     D3DVIEWPORT9 viewport{};
     DWORD scissor = FALSE;
     IDirect3DDevice9_GetViewport(device, &viewport);
     IDirect3DDevice9_GetRenderState(device, D3DRS_SCISSORTESTENABLE, &scissor);
-    original.SetRenderTarget(device, 0, scale.hudSurface);
+    DeviceMethods(device).SetRenderTarget(device, 0, scale.hudSurface);
     IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, FALSE);
     IDirect3DDevice9_Clear(device, 0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
     IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, scissor);
     // When the game has another target bound, the layer takes the back buffer's place once the game binds it
-    if (!bound) original.SetRenderTarget(device, 0, current);
+    if (!bound) DeviceMethods(device).SetRenderTarget(device, 0, current);
     IDirect3DSurface9_Release(current);
     IDirect3DDevice9_SetViewport(device, &viewport);
 }
@@ -741,7 +761,7 @@ HRESULT DrawFullscreenQuad(IDirect3DDevice9* device, UINT width, UINT height)
     const float right = float(width) - 0.5f, bottom = float(height) - 0.5f;
     const Vertex quad[4] = {
         {-0.5f, -0.5f, 0, 1, 0, 0}, {right, -0.5f, 0, 1, 1, 0}, {-0.5f, bottom, 0, 1, 0, 1}, {right, bottom, 0, 1, 1, 1}};
-    return original.DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vertex));
+    return DeviceMethods(device).DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vertex));
 }
 
 // The HUD layer, premultiplied, over FSR's output in the real back buffer
@@ -757,8 +777,8 @@ bool DrawHud(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer)
     IDirect3DSurface9* depth = nullptr;
     IDirect3DDevice9_GetDepthStencilSurface(device, &depth);
 
-    original.SetRenderTarget(device, 0, backBuffer);
-    original.SetDepthStencilSurface(device, nullptr);
+    DeviceMethods(device).SetRenderTarget(device, 0, backBuffer);
+    DeviceMethods(device).SetDepthStencilSurface(device, nullptr);
     IDirect3DDevice9_SetVertexShader(device, nullptr);
     IDirect3DDevice9_SetPixelShader(device, nullptr);
     IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_TEX1);
@@ -784,8 +804,8 @@ bool DrawHud(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer)
     const HRESULT drawn = DrawFullscreenQuad(device, scale.outputWidth, scale.outputHeight);
 
     IDirect3DStateBlock9_Apply(scale.state);
-    original.SetRenderTarget(device, 0, scale.standIn);
-    original.SetDepthStencilSurface(device, depth);
+    DeviceMethods(device).SetRenderTarget(device, 0, scale.standIn);
+    DeviceMethods(device).SetDepthStencilSurface(device, depth);
     if (depth) IDirect3DSurface9_Release(depth);
     IDirect3DDevice9_SetViewport(device, &viewport);
     return SUCCEEDED(drawn);
@@ -831,12 +851,12 @@ void BindSceneSampler(IDirect3DDevice9* device, DWORD stage, IDirect3DBaseTextur
         {D3DSAMP_MINFILTER, filter}, {D3DSAMP_MAGFILTER, filter}, {D3DSAMP_MIPFILTER, D3DTEXF_NONE},
         {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP}, {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}, {D3DSAMP_SRGBTEXTURE, srgb}};
     for (const auto& [state, value] : samplers) IDirect3DDevice9_SetSamplerState(device, stage, state, value);
-    original.SetTexture(device, stage, texture);
+    DeviceMethods(device).SetTexture(device, stage, texture);
 }
 
 HRESULT DrawScenePass(IDirect3DDevice9* device, IDirect3DPixelShader9* shader, IDirect3DSurface9* target, UINT width, UINT height)
 {
-    HRESULT result = original.SetRenderTarget(device, 0, target);
+    HRESULT result = DeviceMethods(device).SetRenderTarget(device, 0, target);
     const D3DVIEWPORT9 viewport{0, 0, width, height, 0, 1};
     if (SUCCEEDED(result)) result = IDirect3DDevice9_SetViewport(device, &viewport);
     if (SUCCEEDED(result)) result = IDirect3DDevice9_SetPixelShader(device, shader);
@@ -877,7 +897,7 @@ void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source,
     HRESULT result = IDirect3DDevice9_GetViewport(device, &previous);
     if (SUCCEEDED(result)) result = IDirect3DStateBlock9_Capture(cas.state);
     if (FAILED(result)) return;
-    result = original.StretchRect(device, source, nullptr, cas.surface, nullptr, D3DTEXF_NONE);
+    result = DeviceMethods(device).StretchRect(device, source, nullptr, cas.surface, nullptr, D3DTEXF_NONE);
     if (FAILED(result)) return;
 
     SetScenePassStates(device);
@@ -901,15 +921,15 @@ void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source,
     IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbuffer, 1);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 15, settings, 1);
     result = DrawScenePass(device, cas.reflections[0], cas.reflectionSurface, desc.Width, desc.Height);
-    if (SUCCEEDED(result)) result = original.SetRenderTarget(device, 0, source);
+    if (SUCCEEDED(result)) result = DeviceMethods(device).SetRenderTarget(device, 0, source);
     if (SUCCEEDED(result)) {
         bind(0, cas.input, D3DTEXF_POINT);
-        result = original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(cas.reflectionTrace));
+        result = DeviceMethods(device).SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(cas.reflectionTrace));
         if (SUCCEEDED(result)) result = DrawScenePass(device, cas.reflections[1], source, desc.Width, desc.Height);
     }
 
-    original.SetTexture(device, 2, nullptr);
-    original.SetRenderTarget(device, 0, source);
+    DeviceMethods(device).SetTexture(device, 2, nullptr);
+    DeviceMethods(device).SetRenderTarget(device, 0, source);
     IDirect3DStateBlock9_Apply(cas.state);
     IDirect3DDevice9_SetViewport(device, &previous);
     cas.reflectionHealthy = SUCCEEDED(result);
@@ -953,7 +973,7 @@ void ApplySceneFilter(IDirect3DDevice9* device, IDirect3DSurface9* source)
     }
     D3DVIEWPORT9 previous{};
     HRESULT result = IDirect3DDevice9_GetViewport(device, &previous);
-    if (SUCCEEDED(result)) result = original.StretchRect(device, source, nullptr, cas.surface, nullptr, D3DTEXF_NONE);
+    if (SUCCEEDED(result)) result = DeviceMethods(device).StretchRect(device, source, nullptr, cas.surface, nullptr, D3DTEXF_NONE);
     if (SUCCEEDED(result)) result = IDirect3DStateBlock9_Capture(cas.state);
     if (FAILED(result)) {
         if (!reported) Log("error stage=%s-input hresult=0x%08X", name, unsigned(result));
@@ -978,7 +998,7 @@ void ApplySceneFilter(IDirect3DDevice9* device, IDirect3DSurface9* source)
     IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_TEX1);
     IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, 0);
     IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
-    original.SetTexture(device, 0, reinterpret_cast<IDirect3DBaseTexture9*>(cas.input));
+    DeviceMethods(device).SetTexture(device, 0, reinterpret_cast<IDirect3DBaseTexture9*>(cas.input));
     IDirect3DDevice9_SetPixelShaderConstantF(device, 0, params, 1);
     for (const auto& [state, value] : samplers) IDirect3DDevice9_SetSamplerState(device, 0, state, value);
     for (const auto& [state, value] : states) IDirect3DDevice9_SetRenderState(device, state, value);
@@ -1071,7 +1091,7 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     }
     D3DVIEWPORT9 previous{};
     HRESULT result = IDirect3DDevice9_GetViewport(device, &previous);
-    if (SUCCEEDED(result)) result = original.StretchRect(device, source, nullptr, cas.surface, nullptr, D3DTEXF_NONE);
+    if (SUCCEEDED(result)) result = DeviceMethods(device).StretchRect(device, source, nullptr, cas.surface, nullptr, D3DTEXF_NONE);
     if (SUCCEEDED(result)) result = IDirect3DStateBlock9_Capture(cas.state);
     if (FAILED(result)) {
         if (!cas.indirectReported) Log("error stage=indirect-light-input hresult=0x%08X", unsigned(result));
@@ -1112,14 +1132,14 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         IDirect3DDevice9_SetPixelShaderConstantF(device, 3, temporal, 1);
         HRESULT drawn = pass(trace, indirect.surfaces[first], indirect.width, indirect.height);
         if (FAILED(drawn)) return drawn;
-        original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[first]));
-        original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[first + indirect.history]));
+        DeviceMethods(device).SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[first]));
+        DeviceMethods(device).SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[first + indirect.history]));
         return pass(1, indirect.surfaces[first + written], indirect.width, indirect.height);
     };
     auto* tracedBounce = bounce ? diffuse.bounce : nullptr;
     auto* traced = occlusion ? diffuse.occlusion : nullptr;
     if (bounce && !tracedBounce) {
-        if (indirectRays) original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[indirect.history]));
+        if (indirectRays) DeviceMethods(device).SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[indirect.history]));
         result = effect(indirectRays ? 4 : 0, 0, indirect.bounceHistory);
     }
     if (SUCCEEDED(result) && occlusion && !traced) result = effect(3, 3, indirect.occlusionHistory);
@@ -1136,12 +1156,12 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         const float ambient[4] = {ambientOnly ? rtBounceOverAmbient : 0.0f, 0, 0, 0};
         IDirect3DDevice9_SetPixelShaderConstantF(device, 14, ambient, 1);
         BindSceneSampler(device, 8, reinterpret_cast<IDirect3DBaseTexture9*>(ambientOnly), D3DTEXF_POINT, false);
-        original.SetTexture(device, 3, tracedBounce ? reinterpret_cast<IDirect3DBaseTexture9*>(tracedBounce) :
+        DeviceMethods(device).SetTexture(device, 3, tracedBounce ? reinterpret_cast<IDirect3DBaseTexture9*>(tracedBounce) :
             bounce ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[written]) : nullptr);
-        original.SetTexture(device, 5, traced ? reinterpret_cast<IDirect3DBaseTexture9*>(traced) :
+        DeviceMethods(device).SetTexture(device, 5, traced ? reinterpret_cast<IDirect3DBaseTexture9*>(traced) :
             occlusion ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[3 + written]) : nullptr);
         result = pass(2, source, desc.Width, desc.Height);
-        original.SetTexture(device, 8, nullptr);
+        DeviceMethods(device).SetTexture(device, 8, nullptr);
     }
     // Skin scatter, on the finished scene: only with skinned models in the G-buffer this frame
     if (SUCCEEDED(result) && gbuffer && gbufferTargets.skinnedDraws && (skinScatterStrength > 0 || skinScatterMask) &&
@@ -1160,17 +1180,17 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         }
         if (SUCCEEDED(scattered) && !cas.skin) scattered = IDirect3DDevice9_CreatePixelShader(device, SkinScatterPixelShader, &cas.skin);
         // The scene as the composite left it, into the input copy that s0 still samples
-        if (SUCCEEDED(scattered)) scattered = original.StretchRect(device, source, nullptr, cas.surface, nullptr, D3DTEXF_NONE);
+        if (SUCCEEDED(scattered)) scattered = DeviceMethods(device).StretchRect(device, source, nullptr, cas.surface, nullptr, D3DTEXF_NONE);
         if (SUCCEEDED(scattered)) {
             const float across[4] = {1, 0, skinScatterWidth, skinScatterMask ? 0.0f : skinScatterStrength};
             IDirect3DDevice9_SetPixelShaderConstantF(device, 14, across, 1);
-            original.SetTexture(device, 0, reinterpret_cast<IDirect3DBaseTexture9*>(cas.input));
+            DeviceMethods(device).SetTexture(device, 0, reinterpret_cast<IDirect3DBaseTexture9*>(cas.input));
             scattered = draw(cas.skin, indirect.scatterSurface, desc.Width, desc.Height);
         }
         if (SUCCEEDED(scattered)) {
             const float down[4] = {0, 1, skinScatterWidth, skinScatterMask ? -1.0f : skinScatterStrength};
             IDirect3DDevice9_SetPixelShaderConstantF(device, 14, down, 1);
-            original.SetTexture(device, 0, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.scatter));
+            DeviceMethods(device).SetTexture(device, 0, reinterpret_cast<IDirect3DBaseTexture9*>(indirect.scatter));
             scattered = draw(cas.skin, source, desc.Width, desc.Height);
         }
         if (FAILED(scattered)) {
@@ -1182,8 +1202,8 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
             indirect.scatterReported = true;
         }
     }
-    for (DWORD stage = 0; stage < 8; ++stage) original.SetTexture(device, stage, nullptr);
-    original.SetRenderTarget(device, 0, source);
+    for (DWORD stage = 0; stage < 8; ++stage) DeviceMethods(device).SetTexture(device, stage, nullptr);
+    DeviceMethods(device).SetRenderTarget(device, 0, source);
     IDirect3DStateBlock9_Apply(cas.state);
     IDirect3DDevice9_SetViewport(device, &previous);
     if (SUCCEEDED(result)) indirect.history = written;
@@ -1208,12 +1228,12 @@ void ScalePresent(IDirect3DDevice9* device)
     }
     if (!scale.active || device != scale.device) return;
     IDirect3DSurface9* backBuffer = nullptr;
-    if (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) || !backBuffer) return;
+    if (FAILED(DeviceMethods(device).GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) || !backBuffer) return;
     if (scale.hudPhase) {
         scale.hudPhase = false;
         if (!DrawHud(device, backBuffer) && scale.hudFailures++ < 3) Log("error stage=render-scale-hud");
     } else {
-        original.StretchRect(device, scale.standIn, nullptr, backBuffer, nullptr, D3DTEXF_LINEAR);
+        DeviceMethods(device).StretchRect(device, scale.standIn, nullptr, backBuffer, nullptr, D3DTEXF_LINEAR);
     }
     IDirect3DSurface9_Release(backBuffer);
 }
@@ -1261,7 +1281,7 @@ HRESULT WINAPI ObserveRenderTarget(IDirect3DDevice9* device, DWORD slot, IDirect
     UnbindMotion(device);
     // After the scene the game's back buffer is the HUD layer
     if (slot == 0 && scale.hudPhase && device == scale.device && surface == scale.standIn) surface = scale.hudSurface;
-    const HRESULT result = original.SetRenderTarget(device, slot, surface);
+    const HRESULT result = DeviceMethods(device).SetRenderTarget(device, slot, surface);
     if (SUCCEEDED(result) && BeginObservation(device)) {
         RecordSurface(EventKind::RenderTarget, surface, slot);
         ReleaseSRWLockExclusive(&captureLock);
@@ -1272,7 +1292,7 @@ HRESULT WINAPI ObserveRenderTarget(IDirect3DDevice9* device, DWORD slot, IDirect
 HRESULT WINAPI ObserveDepthStencil(IDirect3DDevice9* device, IDirect3DSurface9* surface)
 {
     UnbindMotion(device);
-    const HRESULT result = original.SetDepthStencilSurface(device, surface);
+    const HRESULT result = DeviceMethods(device).SetDepthStencilSurface(device, surface);
     if (SUCCEEDED(result) && BeginObservation(device)) {
         RecordSurface(EventKind::DepthStencil, surface);
         ReleaseSRWLockExclusive(&captureLock);
@@ -1290,7 +1310,7 @@ IDirect3DSurface9* TextureSurface(IDirect3DBaseTexture9* texture)
 
 HRESULT WINAPI ObserveTexture(IDirect3DDevice9* device, DWORD slot, IDirect3DBaseTexture9* texture)
 {
-    const HRESULT result = original.SetTexture(device, slot, texture);
+    const HRESULT result = DeviceMethods(device).SetTexture(device, slot, texture);
     if (FAILED(result) || !texture || !BeginObservation(device)) return result;
 
     if (auto* surface = TextureSurface(texture)) {
@@ -1318,7 +1338,7 @@ HRESULT WINAPI ObserveCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, 
 {
     UnbindMotion(device);
     LiveBeforeCopy(device, source, sourceRect, destination);
-    const HRESULT result = original.StretchRect(device, source, sourceRect, destination, destinationRect, filter);
+    const HRESULT result = DeviceMethods(device).StretchRect(device, source, sourceRect, destination, destinationRect, filter);
     if (SUCCEEDED(result)) reflectionScene.Invalidate(destination);
     if (SUCCEEDED(result) && BeginObservation(device)) {
         RecordSurface(EventKind::CopySource, source);
@@ -1597,7 +1617,7 @@ public:
     explicit ContactDraw(IDirect3DDevice9* device);
 
 private:
-    contact_shadows::Binding binding_{original};
+    contact_shadows::Binding binding_;
 };
 
 // The motion copy of a depth-pass draw, see object_motion.hpp. Any other draw takes the motion target away first.
@@ -1652,7 +1672,7 @@ public:
     ~SpecularPlaceholderDraw()
     {
         if (!device_) return;
-        original.SetTexture(device_, slot_, saved_);
+        DeviceMethods(device_).SetTexture(device_, slot_, saved_);
         if (saved_) IDirect3DBaseTexture9_Release(saved_);
     }
 
@@ -1673,7 +1693,7 @@ public:
         IDirect3DDevice9_SetPixelShader(device_, shader_);
         for (std::size_t i = 0; i < constants_.size(); ++i)
             IDirect3DDevice9_SetPixelShaderConstantF(device_, constants_[i], &savedConstants_[4 * i], 1);
-        original.SetTexture(device_, slot_, texture_);
+        DeviceMethods(device_).SetTexture(device_, slot_, texture_);
         if (texture_) IDirect3DBaseTexture9_Release(texture_);
         for (std::size_t i = 0; i < States.size(); ++i) IDirect3DDevice9_SetSamplerState(device_, slot_, States[i], saved_[i]);
     }
@@ -1808,7 +1828,7 @@ public:
     ~ReflectionDraw()
     {
         if (!scene_) return;
-        original.SetTexture(device_, slot_, scene_);
+        DeviceMethods(device_).SetTexture(device_, slot_, scene_);
         IDirect3DBaseTexture9_Release(scene_);
     }
 
@@ -1918,8 +1938,8 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     const CloudDraw clouds(device);
-    const HRESULT drawn = original.DrawPrimitive(device, type, start, count);
-    Pick(device, [&] { original.DrawPrimitive(device, type, start, count); });
+    const HRESULT drawn = DeviceMethods(device).DrawPrimitive(device, type, start, count);
+    Pick(device, [&] { DeviceMethods(device).DrawPrimitive(device, type, start, count); });
     return drawn;
 }
 
@@ -1943,8 +1963,8 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     const CloudDraw clouds(device);
-    const HRESULT drawn = original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
-    Pick(device, [&] { original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });
+    const HRESULT drawn = DeviceMethods(device).DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
+    Pick(device, [&] { DeviceMethods(device).DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });
     return drawn;
 }
 
@@ -1966,8 +1986,8 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     const CloudDraw clouds(device);
-    const HRESULT drawn = original.DrawPrimitiveUP(device, type, count, vertices, stride);
-    Pick(device, [&] { original.DrawPrimitiveUP(device, type, count, vertices, stride); });
+    const HRESULT drawn = DeviceMethods(device).DrawPrimitiveUP(device, type, count, vertices, stride);
+    Pick(device, [&] { DeviceMethods(device).DrawPrimitiveUP(device, type, count, vertices, stride); });
     return drawn;
 }
 
@@ -1989,8 +2009,8 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     const CloudDraw clouds(device);
-    const HRESULT drawn = original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
-    Pick(device, [&] { original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride); });
+    const HRESULT drawn = DeviceMethods(device).DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
+    Pick(device, [&] { DeviceMethods(device).DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride); });
     return drawn;
 }
 
@@ -2669,7 +2689,7 @@ void CopySceneDepth(IDirect3DDevice9* device)
             D3DPOOL_DEFAULT, &live.sceneDepth, nullptr);
         if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(live.sceneDepth, 0, &live.sceneDepthSurface);
     }
-    if (SUCCEEDED(result)) result = original.StretchRect(device, packed, nullptr, live.sceneDepthSurface, nullptr, D3DTEXF_NONE);
+    if (SUCCEEDED(result)) result = DeviceMethods(device).StretchRect(device, packed, nullptr, live.sceneDepthSurface, nullptr, D3DTEXF_NONE);
     IDirect3DSurface9_Release(packed);
     if (FAILED(result)) {
         live.sceneDepthFresh = false;
@@ -2805,8 +2825,8 @@ ReflectionDraw::ReflectionDraw(IDirect3DDevice9* device)
 
     IDirect3DBaseTexture9* texture = nullptr;
     if (FAILED(IDirect3DDevice9_GetTexture(device, slot, &texture)) || !texture) return;
-    auto* filtered = reflectionScene.Filter(device, original, texture);
-    if (!filtered || FAILED(original.SetTexture(device, slot, reinterpret_cast<IDirect3DBaseTexture9*>(filtered)))) {
+    auto* filtered = reflectionScene.Filter(device, DeviceMethods(device), texture);
+    if (!filtered || FAILED(DeviceMethods(device).SetTexture(device, slot, reinterpret_cast<IDirect3DBaseTexture9*>(filtered)))) {
         IDirect3DBaseTexture9_Release(texture);
         return;
     }
@@ -2879,11 +2899,11 @@ bool MotionDraw::Apply(IDirect3DDevice9* device, std::uint64_t call)
         DWORD scissor = FALSE;
         IDirect3DDevice9_GetViewport(device, &viewport);
         IDirect3DDevice9_GetRenderState(device, D3DRS_SCISSORTESTENABLE, &scissor);
-        original.SetRenderTarget(device, 0, motion.surface);
+        DeviceMethods(device).SetRenderTarget(device, 0, motion.surface);
         IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, FALSE);
-        original.Clear(device, 0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+        DeviceMethods(device).Clear(device, 0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
         IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, scissor);
-        original.SetRenderTarget(device, 0, target);
+        DeviceMethods(device).SetRenderTarget(device, 0, target);
         IDirect3DDevice9_SetViewport(device, &viewport);
         motion.cleared = true;
     }
@@ -3065,13 +3085,13 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
         DWORD scissor = FALSE;
         IDirect3DDevice9_GetViewport(device, &viewport);
         IDirect3DDevice9_GetRenderState(device, D3DRS_SCISSORTESTENABLE, &scissor);
-        HRESULT cleared = original.SetRenderTarget(device, 0, g.surfaces[0]);
+        HRESULT cleared = DeviceMethods(device).SetRenderTarget(device, 0, g.surfaces[0]);
         if (SUCCEEDED(cleared) && !BindExtraTargets(device, g.surfaces[1], g.surfaces[2])) cleared = E_FAIL;
         IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, FALSE);
-        if (SUCCEEDED(cleared)) cleared = original.Clear(device, 0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+        if (SUCCEEDED(cleared)) cleared = DeviceMethods(device).Clear(device, 0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
         IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, scissor);
         UnbindMotion(device);
-        original.SetRenderTarget(device, 0, scene);
+        DeviceMethods(device).SetRenderTarget(device, 0, scene);
         IDirect3DSurface9_Release(scene);
         IDirect3DDevice9_SetViewport(device, &viewport);
         if (FAILED(cleared)) return false;
@@ -3171,7 +3191,7 @@ SpecularPlaceholderDraw::SpecularPlaceholderDraw(IDirect3DDevice9* device)
     DWORD srgb = FALSE;
     IDirect3DDevice9_GetSamplerState(device, slot, D3DSAMP_SRGBTEXTURE, &srgb);
     auto* replacement = DefaultSpecularTexture(device, srgb != FALSE);
-    if (!replacement || FAILED(original.SetTexture(device, slot, reinterpret_cast<IDirect3DBaseTexture9*>(replacement)))) {
+    if (!replacement || FAILED(DeviceMethods(device).SetTexture(device, slot, reinterpret_cast<IDirect3DBaseTexture9*>(replacement)))) {
         IDirect3DBaseTexture9_Release(texture);
         return;
     }
@@ -3243,7 +3263,7 @@ DetailDraw::DetailDraw(IDirect3DDevice9* device)
     const DWORD values[States.size()] = {D3DTADDRESS_WRAP, D3DTADDRESS_WRAP, D3DTEXF_LINEAR, D3DTEXF_ANISOTROPIC,
         D3DTEXF_LINEAR, std::max<DWORD>(anisotropyLimit, 1), FALSE, 0};
     for (std::size_t i = 0; i < States.size(); ++i) IDirect3DDevice9_SetSamplerState(device, slot_, States[i], values[i]);
-    original.SetTexture(device, slot_, reinterpret_cast<IDirect3DBaseTexture9*>(detail));
+    DeviceMethods(device).SetTexture(device, slot_, reinterpret_cast<IDirect3DBaseTexture9*>(detail));
     IDirect3DDevice9_SetPixelShader(device, patched.shader);
     device_ = device;
     shader_ = shader;
@@ -3527,7 +3547,7 @@ IDirect3DTexture9* DrawEffectsDepth(IDirect3DDevice9* device, IDirect3DSurface9*
     IDirect3DTexture9_GetSurfaceLevel(SceneDepth(), 0, &packedSurface);
     bool packedBound = false;
     for (auto* target : extraTargets) packedBound |= target && target == packedSurface;
-    for (DWORD index = 1; index < 4; ++index) if (extraTargets[index - 1]) original.SetRenderTarget(device, index, nullptr);
+    for (DWORD index = 1; index < 4; ++index) if (extraTargets[index - 1]) DeviceMethods(device).SetRenderTarget(device, index, nullptr);
     SetScenePassStates(device);
     BindSceneSampler(device, 1, reinterpret_cast<IDirect3DBaseTexture9*>(SceneDepth()), D3DTEXF_POINT, FALSE);
     IDirect3DDevice9_SetSamplerState(device, 1, D3DSAMP_MAXMIPLEVEL, 0);
@@ -3540,11 +3560,11 @@ IDirect3DTexture9* DrawEffectsDepth(IDirect3DDevice9* device, IDirect3DSurface9*
     };
     IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 3);
     const HRESULT drawn = DrawScenePass(device, effectsDepth.shader, effectsDepth.surface, desc.Width, desc.Height);
-    original.SetTexture(device, 1, nullptr);
-    original.SetRenderTarget(device, 0, source);
+    DeviceMethods(device).SetTexture(device, 1, nullptr);
+    DeviceMethods(device).SetRenderTarget(device, 0, source);
     for (DWORD index = 1; index < 4; ++index) {
         if (!extraTargets[index - 1]) continue;
-        original.SetRenderTarget(device, index, extraTargets[index - 1]);
+        DeviceMethods(device).SetRenderTarget(device, index, extraTargets[index - 1]);
         IDirect3DSurface9_Release(extraTargets[index - 1]);
     }
     IDirect3DStateBlock9_Apply(cas.state);
@@ -3560,7 +3580,7 @@ IDirect3DTexture9* DrawEffectsDepth(IDirect3DDevice9* device, IDirect3DSurface9*
         effectsDepthProbe = false;
         IDirect3DSurface9* copy = nullptr;
         if (SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(device, desc.Width, desc.Height, D3DFMT_R32F, D3DPOOL_SYSTEMMEM,
-                &copy, nullptr)) && SUCCEEDED(original.GetRenderTargetData(device, effectsDepth.surface, copy))) {
+                &copy, nullptr)) && SUCCEEDED(DeviceMethods(device).GetRenderTargetData(device, effectsDepth.surface, copy))) {
             D3DLOCKED_RECT locked{};
             if (SUCCEEDED(IDirect3DSurface9_LockRect(copy, &locked, nullptr, D3DLOCK_READONLY))) {
                 char values[256]{};
@@ -3587,7 +3607,7 @@ IDirect3DTexture9* DrawEffectsDepth(IDirect3DDevice9* device, IDirect3DSurface9*
         if (packedSurface && SUCCEEDED(IDirect3DSurface9_GetDesc(packedSurface, &packedDesc)) &&
             SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(device, packedDesc.Width, packedDesc.Height, packedDesc.Format,
                 D3DPOOL_SYSTEMMEM, &packedCopy, nullptr)) &&
-            SUCCEEDED(original.GetRenderTargetData(device, packedSurface, packedCopy))) {
+            SUCCEEDED(DeviceMethods(device).GetRenderTargetData(device, packedSurface, packedCopy))) {
             D3DLOCKED_RECT locked{};
             if (SUCCEEDED(IDirect3DSurface9_LockRect(packedCopy, &locked, nullptr, D3DLOCK_READONLY))) {
                 int used = 0;
@@ -3715,7 +3735,7 @@ void ApplyEffectsAfterUpscale(IDirect3DDevice9* device, IDirect3DSurface9* sourc
     // Upscaling: FSR wrote the real back buffer, the game's is the stand-in it rendered into
     const bool scaled = scale.active && device == scale.device && source == scale.standIn && LiveWroteOutput();
     IDirect3DSurface9* target = source;
-    if (scaled && (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target)) || !target)) return;
+    if (scaled && (FAILED(DeviceMethods(device).GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target)) || !target)) return;
     if (PrepareEffectsStage(effectsAfter, device, target, effectsCamera)) {
         // The depth only where it matches the output's size
         D3DSURFACE_DESC desc{};
@@ -3845,6 +3865,7 @@ void GatherRayTracedLight(IDirect3DDevice9* device, const shader_bytecode::Metad
 }
 
 ContactDraw::ContactDraw(IDirect3DDevice9* device)
+    : binding_(DeviceMethods(device))
 {
     auto* depth = live.packedDepth ? live.packedDepth : contactDepthFallback;
     const bool wantsLamps = rtEnabled && LiveActive() && (rtLampShadows || rtLampLight || rtBounce || rtView == 4);
@@ -4032,7 +4053,7 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
         return;
     }
     static std::array<bool, 2> reported{};
-    if (binding_.Apply(device, original, pixel, patched, cloudResources, constants) && !reported[cube]) {
+    if (binding_.Apply(device, DeviceMethods(device), pixel, patched, cloudResources, constants) && !reported[cube]) {
         reported[cube] = true;
         Log("status stage=volumetric-clouds-active shader=0x%016llX", static_cast<unsigned long long>(hash));
     }
@@ -4433,7 +4454,7 @@ void ProbeGBuffer(IDirect3DDevice9* device)
             FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(device, desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &copy, nullptr)))
             continue;
         D3DLOCKED_RECT locked{};
-        if (SUCCEEDED(original.GetRenderTargetData(device, surface, copy)) &&
+        if (SUCCEEDED(DeviceMethods(device).GetRenderTargetData(device, surface, copy)) &&
             SUCCEEDED(IDirect3DSurface9_LockRect(copy, &locked, nullptr, D3DLOCK_READONLY))) {
             for (unsigned i = 0; i < texels.size(); ++i) {
                 const auto point = live_server::gbufferProbePoints[i].load(std::memory_order_relaxed);
@@ -4498,7 +4519,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     }
     const std::uint64_t value = live.value + 1;
     IDirect3DSurface9* target = diffuseOnly ? nullptr : source;
-    if (target && scaled && (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target)) || !target)) return;
+    if (target && scaled && (FAILED(DeviceMethods(device).GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target)) || !target)) return;
     // The motion target holds this frame's objects only once a depth-pass draw wrote it
     IDirect3DTexture9* objectMotion = !diffuseOnly && motion.written && motion.texture && motion.width == live.width &&
         motion.height == live.height ? motion.texture : nullptr;
@@ -4994,7 +5015,7 @@ HRESULT WINAPI ObservePresent(IDirect3DDevice9* device, const RECT* source, cons
     LiveBeforePresent(device);
     ScalePresent(device);
     FrameBoundary(device, true);
-    const HRESULT result = original.Present(device, source, destination, window, dirtyRegion);
+    const HRESULT result = DeviceMethods(device).Present(device, source, destination, window, dirtyRegion);
     backendProbe.Present(device, result, Log);
     return result;
 }
@@ -5004,14 +5025,14 @@ HRESULT WINAPI ObserveClear(IDirect3DDevice9* device, DWORD count, const D3DRECT
     float z, DWORD stencil)
 {
     UnbindMotion(device);
-    return original.Clear(device, count, rects, flags, color, z, stencil);
+    return DeviceMethods(device).Clear(device, count, rects, flags, color, z, stencil);
 }
 
 HRESULT WINAPI ObserveEndScene(IDirect3DDevice9* device)
 {
     UnbindMotion(device);
     FrameBoundary(device, false);
-    return original.EndScene(device);
+    return DeviceMethods(device).EndScene(device);
 }
 
 template <typename Method>
@@ -6105,8 +6126,8 @@ void PropDepthStep(IDirect3DDevice9* device)
         d.height = height;
     }
     // Point taps: the packed depth must not be blended
-    if (FAILED(original.StretchRect(device, live.sceneDepthSurface, nullptr, d.reduced[slot], nullptr, D3DTEXF_POINT)) ||
-        FAILED(original.GetRenderTargetData(device, d.reduced[slot], d.system[slot]))) {
+    if (FAILED(DeviceMethods(device).StretchRect(device, live.sceneDepthSurface, nullptr, d.reduced[slot], nullptr, D3DTEXF_POINT)) ||
+        FAILED(DeviceMethods(device).GetRenderTargetData(device, d.reduced[slot], d.system[slot]))) {
         static unsigned reported = 0;
         if (reported++ < 5) Log("error stage=prop-depth-copy");
         return;
@@ -6713,7 +6734,7 @@ void CaptureAmbientOnly(IDirect3DDevice9* device)
     HRESULT result = texture ? S_OK : E_FAIL;
     IDirect3DSurface9* surface = nullptr;
     if (SUCCEEDED(result)) result = IDirect3DTexture9_GetSurfaceLevel(texture, 0, &surface);
-    if (SUCCEEDED(result)) result = original.StretchRect(device, target, nullptr, surface, nullptr, D3DTEXF_NONE);
+    if (SUCCEEDED(result)) result = DeviceMethods(device).StretchRect(device, target, nullptr, surface, nullptr, D3DTEXF_NONE);
     if (surface) IDirect3DSurface9_Release(surface);
     IDirect3DSurface9_Release(target);
     if (FAILED(result)) {
@@ -6750,7 +6771,7 @@ IDirect3DTexture9* CopyNativeColor(IDirect3DDevice9* device, IDirect3DSurface9* 
     IDirect3DSurface9* surface = nullptr;
     HRESULT result = IDirect3DTexture9_GetSurfaceLevel(texture, 0, &surface);
     if (SUCCEEDED(result)) {
-        result = original.StretchRect(device, source, nullptr, surface, nullptr, D3DTEXF_NONE);
+        result = DeviceMethods(device).StretchRect(device, source, nullptr, surface, nullptr, D3DTEXF_NONE);
         IDirect3DSurface9_Release(surface);
     }
     if (SUCCEEDED(result)) return texture;
@@ -7245,7 +7266,7 @@ void RtSceneEndFrame()
 HRESULT WINAPI ObserveCreateVertexBuffer(IDirect3DDevice9* device, UINT length, DWORD usage, DWORD fvf, D3DPOOL pool,
     IDirect3DVertexBuffer9** buffer, HANDLE* shared)
 {
-    const HRESULT result = original.CreateVertexBuffer(device, length, usage, fvf, pool, buffer, shared);
+    const HRESULT result = DeviceMethods(device).CreateVertexBuffer(device, length, usage, fvf, pool, buffer, shared);
     if (SUCCEEDED(result) && buffer && *buffer) {
         buffer_census::Created(buffer_census::vertex, pool, usage, length);
         if (fvf) buffer_census::fvfBuffers.fetch_add(1, std::memory_order_relaxed);
@@ -7257,7 +7278,7 @@ HRESULT WINAPI ObserveCreateVertexBuffer(IDirect3DDevice9* device, UINT length, 
 HRESULT WINAPI ObserveCreateIndexBuffer(IDirect3DDevice9* device, UINT length, DWORD usage, D3DFORMAT format, D3DPOOL pool,
     IDirect3DIndexBuffer9** buffer, HANDLE* shared)
 {
-    const HRESULT result = original.CreateIndexBuffer(device, length, usage, format, pool, buffer, shared);
+    const HRESULT result = DeviceMethods(device).CreateIndexBuffer(device, length, usage, format, pool, buffer, shared);
     if (SUCCEEDED(result) && buffer && *buffer) {
         buffer_census::Created(buffer_census::index, pool, usage, length);
         buffer_census::HookIndexTable(*buffer);
@@ -7318,44 +7339,52 @@ void HookDxvkDevice(HMODULE d3d9)
 void InstallDeviceHooks(IDirect3DDevice9Vtbl* table, IDirect3D9Vtbl* d3dTable)
 {
     AcquireSRWLockExclusive(&captureLock);
-    static bool installed = false;
-    if (installed && table->Present == ObservePresent) {
+    if (table->Present == ObservePresent) {
         ReleaseSRWLockExclusive(&captureLock);
         return;
     }
-    if (installed && std::memcmp(&original, table, sizeof(original)) != 0) {
-        Log("error stage=device-hooks reason=different-device-vtable");
-        ReleaseSRWLockExclusive(&captureLock);
-        return;
-    }
-    if (!installed) {
+    const IDirect3DDevice9Vtbl* methods = nullptr;
+    if (d3dTable) {
         original = *table;
-        installed = true;
+        methods = &original;
+    } else {
+        // Native D3D9 can create several devices with different method tables during startup.
+        // Publish the original functions before a render thread can enter any of the new hooks.
+        const auto* head = nativeDeviceTables.load(std::memory_order_relaxed);
+        auto* entry = new (std::nothrow) NativeDeviceTable{table, *table, head};
+        if (!entry) {
+            Log("error stage=device-hooks reason=out-of-memory");
+            ReleaseSRWLockExclusive(&captureLock);
+            return;
+        }
+        nativeDeviceTables.store(entry, std::memory_order_release);
+        methods = &entry->methods;
     }
-    const bool reset = InstallHook(table->Reset, original.Reset, ObserveReset);
-    const bool backBuffer = InstallHook(table->GetBackBuffer, original.GetBackBuffer, ObserveGetBackBuffer);
-    const bool getTarget = InstallHook(table->GetRenderTarget, original.GetRenderTarget, ObserveGetRenderTarget);
+    const bool reset = InstallHook(table->Reset, methods->Reset, ObserveReset);
+    const bool backBuffer = InstallHook(table->GetBackBuffer, methods->GetBackBuffer, ObserveGetBackBuffer);
+    const bool getTarget = InstallHook(table->GetRenderTarget, methods->GetRenderTarget, ObserveGetRenderTarget);
     bool create = false;
     if (d3dTable) {
         originalD3d = *d3dTable;
         create = InstallHook(d3dTable->CreateDevice, originalD3d.CreateDevice, ObserveCreateDevice);
     }
     Log("status stage=scale-hooks create_device=%d reset=%d get_back_buffer=%d get_render_target=%d", create, reset, backBuffer, getTarget);
-    const bool rt = InstallHook(table->SetRenderTarget, original.SetRenderTarget, ObserveRenderTarget);
-    const bool depth = InstallHook(table->SetDepthStencilSurface, original.SetDepthStencilSurface, ObserveDepthStencil);
-    const bool texture = InstallHook(table->SetTexture, original.SetTexture, ObserveTexture);
-    const bool copy = InstallHook(table->StretchRect, original.StretchRect, ObserveCopy);
-    const bool draw = InstallHook(table->DrawPrimitive, original.DrawPrimitive, ObserveDrawPrimitive);
-    const bool indexed = InstallHook(table->DrawIndexedPrimitive, original.DrawIndexedPrimitive, ObserveDrawIndexedPrimitive);
-    const bool up = InstallHook(table->DrawPrimitiveUP, original.DrawPrimitiveUP, ObserveDrawPrimitiveUP);
-    const bool indexedUp = InstallHook(table->DrawIndexedPrimitiveUP, original.DrawIndexedPrimitiveUP, ObserveDrawIndexedPrimitiveUP);
-    const bool end = InstallHook(table->EndScene, original.EndScene, ObserveEndScene);
-    const bool clear = InstallHook(table->Clear, original.Clear, ObserveClear);
+    const bool rt = InstallHook(table->SetRenderTarget, methods->SetRenderTarget, ObserveRenderTarget);
+    const bool depth = InstallHook(table->SetDepthStencilSurface, methods->SetDepthStencilSurface, ObserveDepthStencil);
+    const bool texture = InstallHook(table->SetTexture, methods->SetTexture, ObserveTexture);
+    const bool copy = InstallHook(table->StretchRect, methods->StretchRect, ObserveCopy);
+    const bool draw = InstallHook(table->DrawPrimitive, methods->DrawPrimitive, ObserveDrawPrimitive);
+    const bool indexed = InstallHook(table->DrawIndexedPrimitive, methods->DrawIndexedPrimitive, ObserveDrawIndexedPrimitive);
+    const bool up = InstallHook(table->DrawPrimitiveUP, methods->DrawPrimitiveUP, ObserveDrawPrimitiveUP);
+    const bool indexedUp = InstallHook(table->DrawIndexedPrimitiveUP, methods->DrawIndexedPrimitiveUP, ObserveDrawIndexedPrimitiveUP);
+    const bool end = InstallHook(table->EndScene, methods->EndScene, ObserveEndScene);
+    const bool clear = InstallHook(table->Clear, methods->Clear, ObserveClear);
     Log("status stage=clear-hook installed=%d", clear);
-    const bool vertexBuffers = InstallHook(table->CreateVertexBuffer, original.CreateVertexBuffer, ObserveCreateVertexBuffer);
-    const bool indexBuffers = InstallHook(table->CreateIndexBuffer, original.CreateIndexBuffer, ObserveCreateIndexBuffer);
+    // The buffer census relies on DXVK sharing one table for each buffer type.
+    const bool vertexBuffers = d3dTable && InstallHook(table->CreateVertexBuffer, methods->CreateVertexBuffer, ObserveCreateVertexBuffer);
+    const bool indexBuffers = d3dTable && InstallHook(table->CreateIndexBuffer, methods->CreateIndexBuffer, ObserveCreateIndexBuffer);
     Log("status stage=buffer-census-hooks vertex=%d index=%d", vertexBuffers, indexBuffers);
-    const bool present = InstallHook(table->Present, original.Present, ObservePresent);
+    const bool present = InstallHook(table->Present, methods->Present, ObservePresent);
     Log("status stage=hooks render_target=%d depth=%d texture=%d copy=%d present=%d endscene=%d",
         rt, depth, texture, copy, present, end);
     Log("status stage=draw-hooks draw=%d indexed=%d up=%d indexed_up=%d", draw, indexed, up, indexedUp);
@@ -7564,7 +7593,7 @@ DWORD WINAPI Initialize(void* self)
     }
 
     if (registerDeviceObserver) {
-        Log("status stage=d3d9on12-observer");
+        Log("status stage=d3d9on12-observer backend_probe=%d", backendProbe.enabled);
         registerDeviceObserver(OnD3D9On12Device);
     } else {
         HookDxvkDevice(d3d9);
