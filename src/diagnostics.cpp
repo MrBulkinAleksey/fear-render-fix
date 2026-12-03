@@ -17,6 +17,7 @@
 
 #include "cas_bytecode.hpp"
 #include "contact_shadows.hpp"
+#include "d3d9on12_probe.hpp"
 #include "detail_texture.hpp"
 #include "dxvk_bridge.hpp"
 #include "effects_depth_bytecode.hpp"
@@ -425,6 +426,7 @@ struct RenderScale {
 };
 
 RenderScale scale;
+d3d9on12::Probe backendProbe;
 IDirect3D9Vtbl originalD3d;
 
 struct SceneFilterResources {
@@ -599,6 +601,7 @@ void ReleaseEffectsDepth();
 
 HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params)
 {
+    backendProbe.Reset();
     // Reset fails while a default pool resource or a state block of the device lives
     if (device == scale.device) EndScale();
     if (device == cas.device) ReleaseCas();
@@ -2543,7 +2546,8 @@ bool LiveActive()
 
 bool ScenePostProcessing()
 {
-    return LiveActive() || indirectLightEnabled || occlusionEnabled || screenReflectionsEnabled || casStrength > 0.0f;
+    return backendProbe.enabled || LiveActive() || indirectLightEnabled || occlusionEnabled ||
+        screenReflectionsEnabled || casStrength > 0.0f;
 }
 
 // FusionFix's sharp textures: while FSR runs, the mips the render scale would give at the output size, and
@@ -2711,7 +2715,8 @@ void LiveProbe(IDirect3DDevice9* device)
             if (reads) CopySceneDepth(device);
         }
     }
-    const bool wantsInputs = LiveActive() || indirectLightEnabled || occlusionEnabled || contactEnabled || screenReflectionsEnabled;
+    const bool wantsInputs = backendProbe.enabled || LiveActive() || indirectLightEnabled || occlusionEnabled ||
+        contactEnabled || screenReflectionsEnabled;
     const bool wantsCamera = wantsInputs && !live.cameraSeen;
     const bool wantsFallback = (contactEnabled || screenReflectionsEnabled || rtEnabled) &&
         !live.packedDepth && !contactDepthFallback;
@@ -4325,6 +4330,9 @@ void LiveSceneEnd(IDirect3DDevice9* device)
 {
     live.sceneCopied = false;
     IDirect3DSurface9* source = live.backBuffer;
+    if (live.sceneDepthFresh && backendProbe.WantsTextures(device, Log)) {
+        backendProbe.Inspect(device, CopyNativeColor(device, source), SceneDepth(), Log);
+    }
     const bool liveActive = LiveActive();
     auto* nativeColor = liveActive && live.packedDepth && live.cameraSeen &&
         (rtBounce || rtReflections || rtView == 4 || rtView == 5) ? CopyNativeColor(device, source) : nullptr;
@@ -4986,7 +4994,9 @@ HRESULT WINAPI ObservePresent(IDirect3DDevice9* device, const RECT* source, cons
     LiveBeforePresent(device);
     ScalePresent(device);
     FrameBoundary(device, true);
-    return original.Present(device, source, destination, window, dirtyRegion);
+    const HRESULT result = original.Present(device, source, destination, window, dirtyRegion);
+    backendProbe.Present(device, result, Log);
+    return result;
 }
 
 // Clear writes every bound render target: the motion target must not be one of them
@@ -7346,6 +7356,7 @@ DWORD WINAPI Initialize(void* self)
 
     if (SiblingPath(pluginModule, L"FEAR.RenderDiagnostics.ini", path)) {
         QueryPerformanceFrequency(&live.frequency);
+        backendProbe.enabled = GetPrivateProfileIntW(L"Diagnostics", L"BackendProbe", 0, path) != 0;
         wchar_t sharpness[32]{};
         GetPrivateProfileStringW(L"FSR", L"Sharpness", L"0", sharpness, 32, path);
         const float value = std::wcstof(sharpness, nullptr);
