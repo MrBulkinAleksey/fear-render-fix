@@ -6830,7 +6830,7 @@ const shader_bytecode::Metadata* RtAmbientMaterial(IDirect3DDevice9* device)
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return nullptr;
     const auto& metadata = LookupShader(shader);
     if ((metadata.diffuseSampler < 0 && metadata.emissiveSampler < 0) || !metadata.hash || metadata.depthEncodeRG ||
-        metadata.inverseLightRadius >= 0 ||
+        metadata.inverseLightRadius >= 0 || metadata.fillLight ||
         detail_texture::Glass(metadata.hash) || shader_bytecode::SikkmodSkyMaterial(metadata.hash)) return nullptr;
     DWORD blend = TRUE;
     if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || blend) return nullptr;
@@ -6841,17 +6841,17 @@ const shader_bytecode::Metadata* RtAmbientMaterial(IDirect3DDevice9* device)
     return mainScene ? &metadata : nullptr;
 }
 
-// A glowing layer drawn over a surface after its ambient pass: additive (source alpha or one onto one), not a lamp's
-// light. A vending machine's lit panel is one (picked in game: ambient pass, lamp, then this layer with SRCALPHA/ONE),
-// and taking materials from the ambient pass alone left the level without emitters: the traced bounce had no glow
+// An additive layer can supply an authored emissive map to the surface underneath it. Sikkmod's PointFill pass
+// also uses SRCALPHA/ONE, with the surface's diffuse map and vObjectFillLightColor.
 const shader_bytecode::Metadata* RtGlowLayer(IDirect3DDevice9* device)
 {
     if (live.evaluated || !LiveActive() || (!rtBounce && !rtReflections && rtView != 4 && rtView != 5)) return nullptr;
     IDirect3DPixelShader9* shader = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &shader)) || !shader) return nullptr;
     const auto& metadata = LookupShader(shader);
-    if ((metadata.diffuseSampler < 0 && metadata.emissiveSampler < 0) || !metadata.hash || metadata.depthEncodeRG ||
-        metadata.inverseLightRadius >= 0 || shader_bytecode::SikkmodSkyMaterial(metadata.hash)) return nullptr;
+    if (metadata.emissiveSampler < 0 || !metadata.hash || metadata.depthEncodeRG ||
+        metadata.inverseLightRadius >= 0 || metadata.fillLight || detail_texture::Glass(metadata.hash) ||
+        shader_bytecode::SikkmodSkyMaterial(metadata.hash)) return nullptr;
     DWORD blend = FALSE, source = 0, destination = 0, operation = 0;
     if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||
         FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_SRCBLEND, &source)) ||
@@ -6921,25 +6921,24 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     instance.startIndex = start;
     instance.triangleCount = count;
     if (glowShader) {
-        // Its texture as the emissive map of the same geometry's material, if it glows at all
-        const int sampler = glowShader->emissiveSampler >= 0 ? glowShader->emissiveSampler : glowShader->diffuseSampler;
-        const std::uint32_t glow = ReadRtTexture(device, sampler);
-        const auto texture = glow ? rtLink.textures.find(glow) : rtLink.textures.end();
-        if (texture == rtLink.textures.end() || !texture->second.emits) return;
-        // The same shader passes over walls with their own diffuse map, which lit the whole level as emitters (136
-        // materials, a white frame): only a texture of its own, over a surface whose ambient pass was seen, glows
-        auto& ranges = rtLink.materials[rt_scene::MaterialRangeKey(instance)];
+        const auto group = rtLink.materials.find(rt_scene::MaterialRangeKey(instance));
+        if (group == rtLink.materials.end()) return;
+        auto& ranges = group->second;
         const auto found = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) {
             return range.start == start && range.triangles == count;
         });
-        static unsigned taken = 0, refused = 0;
-        if (found == ranges.end() || !found->material.diffuse || found->material.diffuse == glow) {
-            if (++refused % 2000 == 1) Log("status stage=rt-glow-layer refused=%u taken=%u", refused, taken);
-            return;
-        }
-        if (found->material.emissive != glow && taken++ < 16)
+        if (found == ranges.end() || !found->material.diffuse) return;
+
+        const std::uint32_t glow = ReadRtTexture(device, glowShader->emissiveSampler);
+        const auto texture = glow ? rtLink.textures.find(glow) : rtLink.textures.end();
+        if (texture == rtLink.textures.end() || !texture->second.emits) return;
+        if (found->material.emissive == glow) return;
+        static unsigned logged = 0;
+        if (logged < 16) {
             Log("status stage=rt-glow-layer shader=0x%016llX texture=%u diffuse=%u", static_cast<unsigned long long>(glowShader->hash),
                 glow, found->material.diffuse);
+            ++logged;
+        }
         found->material.emissive = glow;
         return;
     }

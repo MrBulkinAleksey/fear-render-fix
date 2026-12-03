@@ -33,6 +33,7 @@ struct Metadata {
     int objectToWorld = -1;
     int objectSpaceLight = -1;
     int inverseLightRadius = -1;
+    bool fillLight = false;
     int lightColor = -1;
     bool lightColorLinear = false;
     int spotSampler = -1;
@@ -144,6 +145,7 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
         if (registerSet == 2 && slot < 256 && registerCount == 1 && !std::strcmp(name, "vObjectSpaceLightPos"))
             result.objectSpaceLight = slot;
         if (registerSet == 2 && slot + registerCount <= 256) {
+            if (!std::strcmp(name, "vObjectFillLightColor")) result.fillLight = true;
             if (registerCount == 4 && !std::strcmp(name, "mSpotProjector_LightTransform")) result.spotProjection = slot;
             if (registerCount == 3 && !std::strcmp(name, "mCubeProjector_LightTransform")) result.cubeProjection = slot;
             if (registerCount == 1 && !std::strcmp(name, "vSpotProjector_ClipNear")) result.spotNear = slot;
@@ -152,9 +154,9 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
     if (environmentMask && result.depthSampler >= 0) result.reflectionSceneSampler = lastFrameSampler;
 }
 
-// Sikkmod's compiled light shaders convert vObjectLightColor in a D3DX preshader. The pixel shader reads
-// the resulting register directly. Match the RGB multiply at the end of that conversion in the FXLC block.
-inline int PreshaderLightColor(std::span<const std::uint32_t> comment)
+// Sikkmod's light colours can be inputs to a D3DX preshader. Record the fill-light input and match the RGB
+// multiply in the FXLC block to find the constant the direct-light pixel shader actually reads.
+inline int ReadPreshaderLighting(std::span<const std::uint32_t> comment, Metadata& metadata)
 {
     constexpr std::uint32_t Pres = 0x53455250, Ctab = 0x42415443, Fxlc = 0x434c5846;
     if (comment.size() < 3 || comment[0] != Pres) return -1;
@@ -166,7 +168,10 @@ inline int PreshaderLightColor(std::span<const std::uint32_t> comment)
         if ((token & 0xffff) != 0xfffe || !length || length > comment.size() - offset) break;
         const auto block = comment.subspan(offset, length);
         offset += length;
-        if (block[0] == Ctab) ReadConstants(block, inputs);
+        if (block[0] == Ctab) {
+            ReadConstants(block, inputs);
+            metadata.fillLight |= inputs.fillLight;
+        }
         if (block[0] != Fxlc) continue;
 
         // mul cN.xyz, r1.x, r3.xyz, with no array addressing on those operands
@@ -232,7 +237,7 @@ inline Metadata Inspect(std::span<const std::uint32_t> shader)
             const auto comment = shader.subspan(offset + 1, length - 1);
             ReadConstants(comment, result);
             if (type == 0xffff) {
-                const int color = PreshaderLightColor(comment);
+                const int color = ReadPreshaderLighting(comment, result);
                 if (color >= 0) preshaderColor = color;
             }
         } else {
