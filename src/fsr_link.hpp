@@ -23,8 +23,8 @@ enum class Status : std::uint32_t { Pending, Ok, Failed };
 
 // Color through Output carry the bytes of D3D9's A8R8G8B8/X8R8G8B8 in R8G8B8A8_UNORM. ObjectMotion holds
 // object_motion.hlsl's encoding. NativeColor is the scene before our lighting and effects. Lighting outputs are
-// R16G16B16A16_FLOAT. Occlusion, Bounce and Reflection are
-// half resolution with view depth in alpha. LampShadows holds four radial depth maps in a fixed-size cube atlas.
+// R16G16B16A16_FLOAT. Occlusion and Bounce are half resolution, Reflection the render size, all
+// with view depth in alpha. LampShadows holds four radial depth maps in a fixed-size cube atlas.
 enum Texture : unsigned {
     Color, PackedDepth, ObjectMotion, ReflectionNormals, ReflectionSpecular, NativeColor, ReflectionSource,
     Output, Occlusion, Bounce, Reflection, LampShadows, TextureCount

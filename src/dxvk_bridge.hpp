@@ -225,10 +225,12 @@ public:
         ReleaseImports();
         bool ok = true;
         for (unsigned i = 0; i < fsr_link::TextureCount && ok; ++i) {
-            const bool output = i == fsr_link::Output, lighting = i >= fsr_link::Occlusion, shadows = i == fsr_link::LampShadows;
+            // The occlusion and the bounce at half the render size, the reflections at the render size (fsr_server.hpp)
+            const bool output = i == fsr_link::Output, shadows = i == fsr_link::LampShadows;
+            const bool lighting = i >= fsr_link::Occlusion, half = lighting && !shadows && i != fsr_link::Reflection;
             ok = ImportImage(images_[i], reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.textureHandles[i])),
-                shadows ? rt_link::ShadowWidth : output ? outputWidth : lighting ? (width + 1) / 2 : width,
-                shadows ? rt_link::ShadowHeight : output ? outputHeight : lighting ? (height + 1) / 2 : height,
+                shadows ? rt_link::ShadowWidth : output ? outputWidth : half ? (width + 1) / 2 : width,
+                shadows ? rt_link::ShadowHeight : output ? outputHeight : half ? (height + 1) / 2 : height,
                 lighting ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM);
         }
         ok = ok && ImportFence(inputSemaphore_, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.inputFenceHandle))) &&
@@ -281,8 +283,9 @@ public:
             auto& image = lightingImages[i];
             if (!GetGameImage(lighting[i], image)) return Fail("game-lighting-image");
             const bool shadows = fsr_link::Occlusion + i == fsr_link::LampShadows;
-            const uint32_t width = shadows ? rt_link::ShadowWidth : (width_ + 1) / 2;
-            const uint32_t height = shadows ? rt_link::ShadowHeight : (height_ + 1) / 2;
+            const bool full = fsr_link::Occlusion + i == fsr_link::Reflection;
+            const uint32_t width = shadows ? rt_link::ShadowWidth : full ? width_ : (width_ + 1) / 2;
+            const uint32_t height = shadows ? rt_link::ShadowHeight : full ? height_ : (height_ + 1) / 2;
             if (image.info.format != VK_FORMAT_R16G16B16A16_SFLOAT || image.info.extent.width != width ||
                 image.info.extent.height != height) {
                 result = static_cast<int>(image.info.format);
