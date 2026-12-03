@@ -5606,7 +5606,8 @@ void SyncEngineLights(ULONGLONG now)
 
 // The frame's lamps into the level registry, and the lamps for the rays into candidates: first those the game drew
 // this frame (LightDrawn), then, with LampLight, the kept lamps whose reach comes within LightRadius of the eye and the
-// moving or brief ones for a few seconds after their last draw, fading. Gives the count drawn.
+// moving or brief ones for a few seconds after their last draw, fading. Gives how many of the drawn ones, first in the
+// list, may have traced shadows: all but those near the eye (the flashlight)
 std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const double* eye)
 {
     auto& registry = rtLink.levelLights;
@@ -5716,6 +5717,19 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
         candidates.push_back(light);
     }
     const std::size_t drawn = candidates.size();
+    // The flashlight shines from the eye and moves with it: its traced shadow map, made from where the lamp was a frame
+    // or two before, cut its beam or blacked it out while walking back or sideways (the old place inside a wall), and
+    // the game casts its stencil shadow already. A drawn lamp near the eye goes after the others and gets no shadow slot
+    std::size_t shadowed = drawn;
+    if (eye) {
+        const auto far = [&](const rt_link::Light& light) {
+            double sum = 0;
+            for (unsigned axis = 0; axis < 3; ++axis) sum += (light.position[axis] - eye[axis]) * (light.position[axis] - eye[axis]);
+            return sum >= 64.0 * 64.0;
+        };
+        shadowed = std::size_t(std::stable_partition(candidates.begin(), candidates.begin() + std::ptrdiff_t(drawn), far) -
+            candidates.begin());
+    }
 
     rtLink.lightsKept = 0;
     for (const auto& entry : registry) {
@@ -5750,7 +5764,7 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
             };
             return reach(a) < reach(b);
         });
-    return drawn;
+    return shadowed;
 }
 
 // The memory search for the engine's own lamp list (light_scan.hpp) with the kept lamps nearest the eye
