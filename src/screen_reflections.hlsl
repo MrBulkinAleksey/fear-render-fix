@@ -70,6 +70,28 @@ float3 HitRadiance(float2 uv, float z, float distance, float roughness, bool ski
     return sum / weight;
 }
 
+// The G-buffer's normal averaged over 5x5 pixels of the same surface, as the DXR ray's (rt_trace.hlsl ReflectionNormal):
+// per pixel a brushed partition's normal map made the reflection shimmer under FSR's shift and FSR smeared it
+float3 ReflectionSurfaceNormal(float2 uv, float3 p)
+{
+    float3 centre = SurfaceNormal(uv, p);
+    if (GBuffer.x <= 0 || dot(centre, centre) < 0.5) return centre;
+    float3 sum = centre;
+    [unroll]
+    for (int i = 0; i < 9; ++i) {
+        if (i == 4) continue;
+        float2 tapUV = uv + float2(i % 3 - 1, i / 3 - 1) * 2 * Frame.xy;
+        float4 stored = tex2Dlod(GBufferNormal, float4(tapUV, 0, 0));
+        if (stored.a <= 0.5) continue;
+        float3 world = stored.xyz * 2 - 1;
+        float3 n = float3(dot(WorldToView[0].xyz, world), dot(WorldToView[1].xyz, world), dot(WorldToView[2].xyz, world));
+        n *= rsqrt(max(dot(n, n), 1e-6));
+        if (dot(n, p) > 0) n = -n;
+        if (dot(n, centre) > 0.7) sum += n;
+    }
+    return normalize(sum);
+}
+
 float4 ReflectionTrace(float2 traceUV : TEXCOORD0) : COLOR0
 {
     const float2 pixel = floor(traceUV / Frame.xy);
@@ -84,7 +106,7 @@ float4 ReflectionTrace(float2 traceUV : TEXCOORD0) : COLOR0
     if (max(spec.r, max(spec.g, spec.b)) < 0.02) return miss;
 
     float3 p = ViewPosition(uv, z);
-    float3 n = SurfaceNormal(uv, p);
+    float3 n = ReflectionSurfaceNormal(uv, p);
     if (dot(n, n) < 0.5) return miss;
     float3 ray = reflect(normalize(p), n);
 

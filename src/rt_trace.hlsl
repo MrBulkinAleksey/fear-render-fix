@@ -825,14 +825,35 @@ float3 SampleEmitter(float3 origin, float3 normal, inout uint state)
     return emission * (min(weight, 8) * falloff);
 }
 
+float3 StoredNormal(int2 pixel, out bool written)
+{
+    pixel = clamp(pixel, int2(0, 0), int2(renderSize) - 1);
+    const float4 encoded = reflectionNormals[pixel];
+    written = encoded.a > 0.5;
+    float3 value = encoded.bgr;
+    if (reflectionNormalMode == 2) value = DecodeSrgb(value);
+    return normalize(value * 2 - 1);
+}
+
+// The normal map's normal averaged over 5x5 pixels of the same surface (nine taps two pixels apart, those within 45
+// degrees of the centre's). Per pixel, a brushed partition's normal map sent each pixel's ray its own way, and FSR's
+// shift gave a pixel another texel of it every frame: the reflection shimmered, and FSR's averaging turned that into
+// a smear softer than the history it came from. Relief larger than the window stays
 float3 ReflectionNormal(int2 pixel, float3 geometric)
 {
     [branch] if (reflectionNormalMode == 0) return geometric;
-    const float4 encoded = reflectionNormals[pixel];
-    if (encoded.a <= 0.5) return 0;
-    float3 value = encoded.bgr;
-    if (reflectionNormalMode == 2) value = DecodeSrgb(value);
-    const float3 shading = normalize(value * 2 - 1);
+    bool written;
+    const float3 centre = StoredNormal(pixel, written);
+    if (!written) return 0;
+    float3 sum = centre;
+    [unroll]
+    for (int i = 0; i < 9; ++i) {
+        if (i == 4) continue;
+        bool tapWritten;
+        const float3 tap = StoredNormal(pixel + int2(i % 3 - 1, i / 3 - 1) * 2, tapWritten);
+        if (tapWritten && dot(tap, centre) > 0.7) sum += tap;
+    }
+    const float3 shading = normalize(sum);
     return dot(shading, geometric) > 0.15 ? shading : geometric;
 }
 
