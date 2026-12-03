@@ -345,11 +345,18 @@ float4 IndirectLight(float2 uv : TEXCOORD0) : COLOR0
         // The DXR bounce is HDR light (rt_trace.hlsl reads the scene through UnpackHdr): added to the scene unpacked
         // the same way and packed back, so a bright bounce rolls off instead of clipping and an untouched pixel stays
         // exactly as it was
-        float3 added = min(bounce, 64.0) * receiver * Settings.y * fade;
-        // The game's ambient light already stands in for bounced light: the traced bounce lights the surface only
-        // beyond a share of it, so a corner the game left dark stays near as dark. All of it took a vending machine's
-        // green glow, weaker than the floor's ambient, away too
+        const float3 incoming = min(bounce, 64.0);
+        const float lowest = min(incoming.r, min(incoming.g, incoming.b));
+        const float peak = max(incoming.r, max(incoming.g, incoming.b));
+        const float saturation = (peak - lowest) / max(peak, 1e-4);
+        // The bounce buffer already sees coloured glows from the lit scene, even where no emissive map was captured.
+        // Give strong colour its own gain before tinting it by the receiver.
+        const float3 colored = (incoming - lowest) * smoothstep(0.25, 0.60, saturation);
+        const float3 response = receiver * Settings.y * fade;
+        float3 added = (incoming - colored) * response;
+        // The game's ambient already stands in for the rest of the bounce. Keep its subtraction out of the glow.
         if (Ambient.x > 0) added = max(added - Ambient.x * UnpackHdr(tex2Dlod(AmbientOnly, float4(uv, 0, 0)).rgb), 0);
+        added += colored * response * 6.0;
         float3 lit = UnpackHdr(base.rgb) * darken + added;
         return float4(PackHdr(lit), base.a);
     }
