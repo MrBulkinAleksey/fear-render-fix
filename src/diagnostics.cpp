@@ -6926,22 +6926,21 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
         const std::uint32_t glow = ReadRtTexture(device, sampler);
         const auto texture = glow ? rtLink.textures.find(glow) : rtLink.textures.end();
         if (texture == rtLink.textures.end() || !texture->second.emits) return;
+        // The same shader passes over walls with their own diffuse map, which lit the whole level as emitters (136
+        // materials, a white frame): only a texture of its own, over a surface whose ambient pass was seen, glows
         auto& ranges = rtLink.materials[rt_scene::MaterialRangeKey(instance)];
         const auto found = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) {
             return range.start == start && range.triangles == count;
         });
-        if (found == ranges.end()) {
-            RtLink::Material material{};
-            material.emissive = glow;
-            ranges.push_back({start, count, material});
-        } else {
-            found->material.emissive = glow;
+        static unsigned taken = 0, refused = 0;
+        if (found == ranges.end() || !found->material.diffuse || found->material.diffuse == glow) {
+            if (++refused % 2000 == 1) Log("status stage=rt-glow-layer refused=%u taken=%u", refused, taken);
+            return;
         }
-        static bool reported = false;
-        if (!reported) {
-            Log("status stage=rt-glow-layer shader=0x%016llX", static_cast<unsigned long long>(glowShader->hash));
-            reported = true;
-        }
+        if (found->material.emissive != glow && taken++ < 16)
+            Log("status stage=rt-glow-layer shader=0x%016llX texture=%u diffuse=%u", static_cast<unsigned long long>(glowShader->hash),
+                glow, found->material.diffuse);
+        found->material.emissive = glow;
         return;
     }
     if (!depthPass) {
