@@ -101,6 +101,15 @@ float4 LampVisibility(float2 pixel : VPOS) : COLOR0
     float3 ray = float3(dot(ClipToWorld[0].xyz, offset), dot(ClipToWorld[1].xyz, offset), dot(ClipToWorld[2].xyz, offset));
     float distance = length(ray);
     if (distance <= 44) return 1;
+    // Not on the arms and weapon in hand, whose shadow the game casts (as the flashlight's 48 units leave them out):
+    // they move with the eye, so while walking their pixels fell in atlas blocks the helper had not traced for this
+    // frame (MarkShadows saw an earlier frame's arms), and the last trace there, maybe another lamp's, put black specks
+    // on the hands. In from 64 units of the eye to 80 (the clip position is the offset from the eye)
+    float3 viewPosition = ClipPosition(pixel, z);
+    float3 fromEye = float3(dot(ClipToWorld[0].xyz, viewPosition), dot(ClipToWorld[1].xyz, viewPosition),
+        dot(ClipToWorld[2].xyz, viewPosition));
+    float eyeFade = saturate((length(fromEye) - 64.0) / 16.0);
+    if (eyeFade <= 0) return 1;
     float3 axis = abs(ray);
     float face;
     float2 uv;
@@ -131,5 +140,5 @@ float4 LampVisibility(float2 pixel : VPOS) : COLOR0
         float2 w = lerp(1 - weight, weight, tap);
         visible += w.x * w.y * step(receiver, dot(depths, channel));
     }
-    return 1 - (1 - visible) * Contact.w * saturate((distance - 44.0) / 12.0);
+    return 1 - (1 - visible) * Contact.w * saturate((distance - 44.0) / 12.0) * eyeFade;
 }

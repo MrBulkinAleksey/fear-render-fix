@@ -1232,6 +1232,8 @@ void MarkShadows(uint3 id : SV_DispatchThreadID)
     bool valid;
     const float3 world = WorldAt(PixelOf(id.xy), valid);
     if (!valid) return;
+    // The arms and weapon in hand get no traced lamp shadow (contact_shadows.hlsl LampVisibility, within 64 units)
+    if (length(world - Eye()) < 64) return;
     const int blocksPerFace = int(shadowFaceSize / 8);
     [loop]
     for (uint i = 0; i < shadowLightCount; ++i) {
