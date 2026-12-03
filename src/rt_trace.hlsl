@@ -721,14 +721,34 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
             // Off screen the cache holds what the screen showed there when it was seen; the world's light fills what
             // it does not cover. Reflections once took the world's light alone with the lamps on: where the lamps are
             // not known (or voted dark) hits off screen came out black and the reflection changed with the view
-            float3 cached;
-            float weight = ReadRadiance(key, table, cached) ? 1 : 0;
-            if (weight <= 0) {
-                const float3 offset = cellPosition - cell;
-                const float3 axis = abs(offset);
-                const int3 neighbour = axis.x >= max(axis.y, axis.z) ? int3(sign(offset.x), 0, 0) :
-                    axis.y >= axis.z ? int3(0, sign(offset.y), 0) : int3(0, 0, sign(offset.z));
-                weight = ReadRadiance(RadianceKey(cell + neighbour, surface), table, cached) ? 0.6 : 0;
+            // The cell and its neighbour on each axis towards the hit, weighted by where the hit lies in the cell, so
+            // the light runs smoothly across cells: the cell alone lit a floor off screen in flat 6-unit squares,
+            // a staircase in a partition's reflection
+            const float3 offset = cellPosition - cell;
+            const float3 toward = abs(offset);
+            float3 cached = 0;
+            float found = 0;
+            float3 value;
+            const float centreWeight = (1 - toward.x) * (1 - toward.y) * (1 - toward.z);
+            if (ReadRadiance(key, table, value)) {
+                cached += value * centreWeight;
+                found += centreWeight;
+            }
+            [unroll]
+            for (uint a = 0; a < 3; ++a) {
+                int3 across = 0;
+                across[a] = offset[a] >= 0 ? 1 : -1;
+                const float w = centreWeight / max(1 - toward[a], 1e-3) * toward[a];
+                if (w > 0.01 && ReadRadiance(RadianceKey(cell + across, surface), table, value)) {
+                    cached += value * w;
+                    found += w;
+                }
+            }
+            const float possible = centreWeight + dot(centreWeight / max(1 - toward, 1e-3), toward);
+            float weight = 0;
+            if (found > 0) {
+                cached /= found;
+                weight = saturate(found / max(possible, 1e-3) * 1.25);
             }
             weight *= 1 - visible;
             measured += cached * albedo * weight;
@@ -953,8 +973,11 @@ void Trace(uint3 id : SV_DispatchThreadID)
     // lacks it (characters out of the scene, the weapon in hand).
     const float distance = length(position - eye);
     const float3 forward = (position - eye) / distance;
+    // Every anchor every frame: a quarter of them (1/16 of the screen on the full grid) left a turn's reflections of
+    // places just off screen blotched for seconds while the cache's cells filled in. The reflections' call alone has
+    // the full grid; the diffuse call keeps a quarter of its texels
     const bool observeRadiance = (wantReflection || wantBounce) && (colorInputs & 1u) && anchor &&
-        ((cell.x & 1) | ((cell.y & 1) << 1)) == (frame & 3);
+        (FullReflectionGrid() || ((cell.x & 1) | ((cell.y & 1) << 1)) == (frame & 3));
     // A quarter of the texels a frame look for lamps the game left out although this surface is in their reach
     const bool countLamps = wantLampLight != 0 && lightCount != 0 && anchor && ((cell.x + cell.y * 3 + frame) & 3) == 0;
     const float viewDepth = dot(worldToClip[3], float4(position, 1));
