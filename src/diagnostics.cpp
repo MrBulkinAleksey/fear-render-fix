@@ -349,6 +349,15 @@ float screenReflectionStrength = 1.0f;
 float screenReflectionFullRoughness = 0.6f;
 // [Lighting] ScreenReflectionsBlur: how much a receiver's roughness blurs its screen reflection (0 sharp, 1 full lobe)
 float screenReflectionBlur = 0.0f;
+
+// Below this roughness a receiver traces its own reflection ray, SSR's and DXR's; above it one at every second pixel both
+// ways, spread over the rest. That only holds while the hits blur by roughness: with [Lighting] ScreenReflectionsBlur 0
+// a rough partition's reflection is as sharp as a mirror's, and the half-size grid showed as a 2x2 checker with a
+// dotted edge (a brushed partition at roughness 0.66). Then every receiver traces its own ray
+float ReflectionFullRoughness()
+{
+    return screenReflectionBlur < 0.05f ? 2.0f : screenReflectionFullRoughness;
+}
 reflection_filter::SceneCopy reflectionScene;
 
 using live_server::SiblingPath;
@@ -868,7 +877,7 @@ void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source,
     // Both passes must agree on the radiance encoding. The trace stores HDR hits when the composite blends in DXR.
     // A ray up to 4000 units (its confidence fading over the last 30 %): at 850, fading from 600, a partition missed the
     // logo on the room's far wall that Sikkmod's native reflection, bound only by the screen, shows
-    const float settings[4] = {screenReflectionStrength, 4000, traced ? 1.0f : 0.0f, screenReflectionFullRoughness};
+    const float settings[4] = {screenReflectionStrength, 4000, traced ? 1.0f : 0.0f, ReflectionFullRoughness()};
     IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 13);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbuffer, 1);
     IDirect3DDevice9_SetPixelShaderConstantF(device, 15, settings, 1);
@@ -4223,7 +4232,7 @@ void ProbeGBuffer(IDirect3DDevice9* device)
         Log("status stage=gbuffer-probe x=%u y=%u normal=%08lX albedo=%08lX specular=%08lX read=%d%d%d specular_srgb=%d gloss=%.3f "
             "roughness=%.3f full_res=%d blur=%.2f", unsigned(point >> 32) - 1, unsigned(point & 0xffffffffu) - 1,
             static_cast<unsigned long>(texels[i][0]), static_cast<unsigned long>(texels[i][1]), static_cast<unsigned long>(specular),
-            read[0], read[1], read[2], g.specularSrgb, gloss, roughness, roughness < screenReflectionFullRoughness, screenReflectionBlur);
+            read[0], read[1], read[2], g.specularSrgb, gloss, roughness, roughness < ReflectionFullRoughness(), screenReflectionBlur);
     }
 }
 
@@ -4300,7 +4309,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     shared.jitterX = live.jitterPixels[0];
     shared.jitterY = live.jitterPixels[1];
     shared.objectMotion = objectMotion != nullptr;
-    shared.reflectionFullRoughness = screenReflectionFullRoughness;
+    shared.reflectionFullRoughness = ReflectionFullRoughness();
     shared.rtView = (!diffuseOnly && rtEnabled ? rtView : 0) | (rtOcclusion ? fsr_link::RtOcclusionForGame : 0) |
         (rtBounced ? fsr_link::RtBounceForGame : 0) | (rtReflection ? fsr_link::RtReflectionForGame : 0) |
         (rtShadows ? fsr_link::RtLampShadowsForGame : 0) | (rtLampLight ? fsr_link::RtLampLight : 0) |
