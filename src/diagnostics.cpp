@@ -5763,12 +5763,13 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
     // the game casts its stencil shadow already. A drawn lamp near the eye goes after the others and gets no shadow slot
     std::size_t shadowed = drawn;
     if (eye) {
-        const auto far = [&](const rt_link::Light& light) {
+        // ('far' is a macro of windows.h: the build failed on b33ee44's lambda of that name)
+        const auto awayFromEye = [&](const rt_link::Light& light) {
             double sum = 0;
             for (unsigned axis = 0; axis < 3; ++axis) sum += (light.position[axis] - eye[axis]) * (light.position[axis] - eye[axis]);
             return sum >= 64.0 * 64.0;
         };
-        shadowed = std::size_t(std::stable_partition(candidates.begin(), candidates.begin() + std::ptrdiff_t(drawn), far) -
+        shadowed = std::size_t(std::stable_partition(candidates.begin(), candidates.begin() + std::ptrdiff_t(drawn), awayFromEye) -
             candidates.begin());
     }
 
