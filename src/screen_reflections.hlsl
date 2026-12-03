@@ -8,7 +8,7 @@ sampler2D Reflections : register(s2); // premultiplied hit radiance, confidence 
 sampler2D GBufferNormal : register(s6);
 sampler2D GBufferAlbedo : register(s7); // alpha is the receiver coverage mask
 sampler2D GBufferSpecular : register(s8); // specular colour (material encoding), gloss in alpha
-sampler2D RayReflections : register(s9);  // reprojected DXR radiance, receiver depth
+sampler2D RayReflections : register(s9);  // last frame's DXR radiance and receiver depth, at the scene's size
 float4 Frame : register(c0); // inverse scene size, packed Z scale, Z intercept
 float4 Project : register(c1); // reciprocal projection scale X/Y, projection center X/Y
 float4 Settings : register(c2); // clip Z slope, unused, unused, max view distance
@@ -217,13 +217,15 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
             float3 raySum = 0;
             float rayWeight = 0;
             if (all(source > 0) && all(source < 1)) {
-                const float2 oldQ = max(0, (source / Frame.xy - 0.5) * 0.5);
+                // The DXR texture is at the scene's size (a smooth receiver's own ray, a rough one's filled in between
+                // the anchors by rt_trace.hlsl FillReflection): bilinear over its pixels
+                const float2 oldQ = max(0, source / Frame.xy - 0.5);
                 const float2 oldBase = floor(oldQ), oldF = frac(oldQ);
                 [unroll]
                 for (int j = 0; j < 4; ++j) {
                     const float2 corner = float2(j % 2, j / 2);
-                    const float2 tap = min(oldBase + corner, rcp(Temporal.zw) - 1);
-                    const float4 sample = tex2Dlod(RayReflections, float4((tap + 0.5) * Temporal.zw, 0, 0));
+                    const float2 tap = min(oldBase + corner, rcp(Frame.xy) - 1);
+                    const float4 sample = tex2Dlod(RayReflections, float4((tap + 0.5) * Frame.xy, 0, 0));
                     const float2 w = lerp(1 - oldF, oldF, corner);
                     const float depthWeight = saturate(1 - abs(sample.a - old.w) / max(4, old.w * 0.025));
                     const float weight = sample.a > 0 ? w.x * w.y * depthWeight : 0;
@@ -245,11 +247,11 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                 float anyCount = 0;
                 [loop]
                 for (int ring = 1; ring <= 7 && rayWeight <= 0; ++ring) {
-                    const float radius = exp2(ring); // 2 to 128 trace texels
+                    const float radius = exp2(ring + 1); // 4 to 256 pixels, as 2 to 128 texels at half size
                     const float tolerance = max(8, old.w * 0.04 * ring);
                     [unroll]
                     for (int k = 0; k < 8; ++k) {
-                        const float2 tapUV = centre + directions[k] * radius * Temporal.zw;
+                        const float2 tapUV = centre + directions[k] * radius * Frame.xy;
                         if (any(tapUV <= 0) || any(tapUV >= 1)) continue;
                         const float4 sample = tex2Dlod(RayReflections, float4(tapUV, 0, 0));
                         if (sample.a <= 0) continue;

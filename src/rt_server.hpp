@@ -105,6 +105,7 @@ public:
         std::uint32_t lightCount = 0;
         std::uint32_t shadowLightCount = 0;
         rt_link::Light lights[rt_link::MaxLights]{};
+        float reflectionFullRoughness = 0.6f; // the game's [Lighting] ScreenReflectionsFullRes
     };
 
     // gameOcclusion and gameBounce, if given, also get the results with their view depth (fsr_link::Occlusion and
@@ -116,25 +117,51 @@ public:
         ID3D12Resource* reflectionSpecular = nullptr, ID3D12Resource* reflectionSource = nullptr)
     {
         if (!built_ || !depth || !color || !width || !height) return false;
-        const std::uint32_t traceWidth = (width + 1) / 2, traceHeight = (height + 1) / 2;
+        // The occlusion and the bounce at half the render size; the reflections at the render size, where a smooth
+        // receiver traces its own ray and a rough one only at its 2x2 block's anchor (rt_trace.hlsl FillReflection). At
+        // half size for all, the reflection DXR fills in for SSR was blockier and softer than SSR's, which is full size
+        // on smooth receivers. The two grids need calls of their own: the frame's main call carries the occlusion or
+        // the bounce only for a view of them before the diffuse call had one, and then traces them first on their own
+        if (settings.reflection && (settings.occlusion || settings.bounce || (settings.view >= 1 && settings.view <= 4))) {
+            auto diffuse = settings;
+            diffuse.reflection = false;
+            const bool traced = Trace(list, depth, color, clipToWorld, width, height, diffuse, gameOcclusion, gameBounce,
+                nullptr, gameShadows, nullptr, nativeColor);
+            auto reflection = settings;
+            reflection.occlusion = false;
+            reflection.bounce = false;
+            reflection.view = 0;
+            return Trace(list, depth, color, clipToWorld, width, height, reflection, nullptr, nullptr, gameReflection, nullptr,
+                reflectionNormals, nativeColor, reflectionSpecular, reflectionSource) && traced;
+        }
+        const std::uint32_t halfWidth = (width + 1) / 2, halfHeight = (height + 1) / 2;
+        const std::uint32_t traceWidth = settings.reflection ? width : halfWidth, traceHeight = settings.reflection ? height : halfHeight;
         bool fresh = false;
-        if (!occlusion_ || traceWidth != traceWidth_ || traceHeight != traceHeight_) {
+        if (!reflectionRaw_ || width != reflectionWidth_ || height != reflectionHeight_) {
             constexpr auto half4 = DXGI_FORMAT_R16G16B16A16_FLOAT;
-            occlusion_ = Texture(traceWidth, traceHeight, DXGI_FORMAT_R16_FLOAT);
-            raw_ = Texture(traceWidth, traceHeight, DXGI_FORMAT_R16_FLOAT);
-            history_[0] = Texture(traceWidth, traceHeight, half4);
-            history_[1] = Texture(traceWidth, traceHeight, half4);
-            bounceRaw_ = Texture(traceWidth, traceHeight, half4);
-            bounce_[0] = Texture(traceWidth, traceHeight, half4);
-            bounce_[1] = Texture(traceWidth, traceHeight, half4);
-            reflectionRaw_ = Texture(traceWidth, traceHeight, half4);
-            reflectionGuide_ = Texture(traceWidth, traceHeight, half4);
+            reflectionRaw_ = Texture(width, height, half4);
+            reflectionGuide_ = Texture(width, height, half4);
             for (unsigned i = 0; i < 2; ++i) {
-                reflectionHistory_[i] = Texture(traceWidth, traceHeight, half4);
-                reflectionGeometry_[i] = Texture(traceWidth, traceHeight, half4);
+                reflectionHistory_[i] = Texture(width, height, half4);
+                reflectionGeometry_[i] = Texture(width, height, half4);
                 WriteView(reflectionHistory_[i].Get(), half4, Descriptor(ReflectionHistoryA + i));
                 WriteView(reflectionGeometry_[i].Get(), half4, Descriptor(ReflectionGeometryA + i));
             }
+            WriteView(reflectionRaw_.Get(), half4, ReflectionRaw);
+            WriteView(reflectionGuide_.Get(), half4, ReflectionGuide);
+            reflectionWidth_ = width;
+            reflectionHeight_ = height;
+            lastReflectionFrame_ = 0; // no history at the new size
+        }
+        if (!occlusion_ || halfWidth != traceWidth_ || halfHeight != traceHeight_) {
+            constexpr auto half4 = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            occlusion_ = Texture(halfWidth, halfHeight, DXGI_FORMAT_R16_FLOAT);
+            raw_ = Texture(halfWidth, halfHeight, DXGI_FORMAT_R16_FLOAT);
+            history_[0] = Texture(halfWidth, halfHeight, half4);
+            history_[1] = Texture(halfWidth, halfHeight, half4);
+            bounceRaw_ = Texture(halfWidth, halfHeight, half4);
+            bounce_[0] = Texture(halfWidth, halfHeight, half4);
+            bounce_[1] = Texture(halfWidth, halfHeight, half4);
             WriteView(occlusion_.Get(), DXGI_FORMAT_R16_FLOAT, OcclusionWrite);
             WriteView(raw_.Get(), DXGI_FORMAT_R16_FLOAT, RawWrite);
             WriteView(history_[0].Get(), half4, HistoryA);
@@ -142,10 +169,8 @@ public:
             WriteView(bounceRaw_.Get(), half4, BounceRaw);
             WriteView(bounce_[0].Get(), half4, BounceA);
             WriteView(bounce_[1].Get(), half4, BounceB);
-            WriteView(reflectionRaw_.Get(), half4, ReflectionRaw);
-            WriteView(reflectionGuide_.Get(), half4, ReflectionGuide);
-            traceWidth_ = traceWidth;
-            traceHeight_ = traceHeight;
+            traceWidth_ = halfWidth;
+            traceHeight_ = halfHeight;
             fresh = true;
         }
         if (gameOcclusion && gameOcclusion != gameView_) {
@@ -236,6 +261,7 @@ public:
             !fresh && !reflectionColorChanged && !reflectionSourceChanged;
         std::copy_n(settings.previousJitter, 2, constants.previousJitter);
         constants.emitterCount = settings.bounce ? activeEmitterCount_ : 0;
+        constants.reflectionFullRoughness = settings.reflectionFullRoughness;
         std::copy_n(activeEmitters_.begin(), constants.emitterCount, constants.emitters);
         const bool cacheRadiance = (settings.reflection || settings.bounce) && useNativeColor;
         const bool clearRadiance = cacheRadiance && (!reflectionRadianceValid_ || !settings.historyValid || fresh || reflectionSourceChanged);
@@ -305,6 +331,12 @@ public:
             return true;
         }
         Barrier(list);
+        if (settings.reflection) {
+            // The rough receivers' texels between the anchors, before Temporal reads them as this frame's rays
+            list->SetPipelineState(fillReflection_.Get());
+            list->Dispatch(groupsX, groupsY, 1);
+            Barrier(list);
+        }
         mark();
         list->SetPipelineState(temporal_.Get());
         list->Dispatch(groupsX, groupsY, 1);
@@ -420,8 +452,9 @@ public:
         }
         Barrier(list);
         TraceConstants constants{};
-        constants.traceSize[0] = traceWidth_;
-        constants.traceSize[1] = traceHeight_;
+        // The reflection's history is at the render size
+        constants.traceSize[0] = view == 5 ? reflectionWidth_ : traceWidth_;
+        constants.traceSize[1] = view == 5 ? reflectionHeight_ : traceHeight_;
         constants.outputSize[0] = width;
         constants.outputSize[1] = height;
         constants.view = view;
@@ -683,6 +716,8 @@ private:
         float previousJitter[2];
         std::uint32_t atrousStep;
         std::uint32_t atrousPass;
+        float reflectionFullRoughness; // a receiver smoother than this traces its own reflection ray on the full grid
+        std::uint32_t padding[3];
     };
     static_assert(offsetof(TraceConstants, lights) == 20 * 16);
     static_assert(rt_link::MaxLights == 48 && rt_link::ShadowLights == 4); // rt_trace.hlsl's cbuffer and atlas channels
@@ -745,6 +780,9 @@ private:
         pipeline.pRootSignature = root_.Get();
         pipeline.CS = {RtTraceShader, sizeof(RtTraceShader)};
         Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(trace_.GetAddressOf())), "Create the trace pipeline");
+        pipeline.CS = {RtFillReflectionShader, sizeof(RtFillReflectionShader)};
+        Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(fillReflection_.GetAddressOf())),
+            "Create the reflection fill pipeline");
         pipeline.CS = {RtTemporalShader, sizeof(RtTemporalShader)};
         Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(temporal_.GetAddressOf())), "Create the temporal pipeline");
         pipeline.CS = {RtSpatialShader, sizeof(RtSpatialShader)};
@@ -904,7 +942,7 @@ private:
     }
 
     ComPtr<ID3D12RootSignature> root_;
-    ComPtr<ID3D12PipelineState> trace_, temporal_, spatial_, show_, shadowMaps_, atrous_, markShadows_;
+    ComPtr<ID3D12PipelineState> trace_, fillReflection_, temporal_, spatial_, show_, shadowMaps_, atrous_, markShadows_;
     ComPtr<ID3D12DescriptorHeap> heap_;
     ComPtr<ID3D12DescriptorHeap> radianceClearHeap_;
     UINT descriptorSize_ = 0;
@@ -923,7 +961,8 @@ private:
     bool diffuseNativeColor_ = false, reflectionNativeColor_ = false;
     std::uint32_t parity_ = 0;
     std::uint64_t lastDiffuseFrame_ = 0, lastReflectionFrame_ = 0, lastSweepFrame_ = 0;
-    std::uint32_t traceWidth_ = 0, traceHeight_ = 0;
+    std::uint32_t traceWidth_ = 0, traceHeight_ = 0;          // the occlusion's and the bounce's, half the render size
+    std::uint32_t reflectionWidth_ = 0, reflectionHeight_ = 0; // the reflections', the render size
     ID3D12Resource* depthView_ = nullptr;
     ID3D12Resource* outputView_ = nullptr;
     ID3D12Resource* gameView_ = nullptr;

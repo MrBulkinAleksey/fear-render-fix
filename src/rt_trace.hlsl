@@ -84,6 +84,8 @@ cbuffer Constants : register(b0)
     float2 previousJitter;
     uint atrousStep;    // Atrous: this pass's tap spacing in trace texels (1, 2, 4, 8); after the passes, non-zero
     uint atrousPass;    // Atrous: 0-3, which buffers it reads and writes
+    float reflectionFullRoughness; // a receiver smoother than this traces its own reflection ray on the full grid
+    uint3 constantsPadding;
 };
 
 RaytracingAccelerationStructure scene : register(t0);
@@ -148,6 +150,25 @@ float3 WorldAt(int2 pixel, out bool valid)
 int2 PixelOf(uint2 texel)
 {
     return int2((texel * renderSize) / traceSize);
+}
+
+// The reflections' call traces at the render size (rt_server.hpp Trace): a smooth receiver gets a ray of its own, a
+// rough one only at its 2x2 block's top-left pixel, the anchor, which FillReflection spreads over the rest of the block
+bool FullReflectionGrid()
+{
+    return wantReflection != 0 && all(traceSize == renderSize);
+}
+
+bool ReflectionAnchor(uint2 texel)
+{
+    return !FullReflectionGrid() || all((texel & 1) == 0);
+}
+
+// The texel takes its reflection from the anchors around it: a rough receiver off the anchor of its block
+bool ReflectionSkipped(uint2 texel, int2 pixel)
+{
+    if (ReflectionAnchor(texel) || reflectionNormalMode == 0) return false;
+    return MaterialRoughness(reflectionSpecular[pixel].a) >= reflectionFullRoughness;
 }
 
 float3 Eye()
@@ -870,10 +891,14 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const int2 pixel = PixelOf(id.xy);
     bool valid;
     const float3 position = WorldAt(pixel, valid);
-    if (!valid) {
+    if (!valid || ReflectionSkipped(id.xy, pixel)) {
         ClearTrace(id.xy);
         return;
     }
+    // On the full grid the rarer work below (radiance observations, lamp receivers) runs at the anchors only, on the
+    // half-size grid of the anchors, as dense as at half size
+    const bool anchor = ReflectionAnchor(id.xy);
+    const uint2 cell = FullReflectionGrid() ? id.xy >> 1 : id.xy;
     // The normal from the nearer neighbour on each axis, so edges take the surface the pixel is on
     bool rightValid, leftValid, downValid, upValid;
     const float3 right = WorldAt(pixel + int2(1, 0), rightValid) - position;
@@ -898,8 +923,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
     // lacks it (characters out of the scene, the weapon in hand).
     const float distance = length(position - eye);
     const float3 forward = (position - eye) / distance;
-    const bool observeRadiance = (wantReflection || wantBounce) && (colorInputs & 1u) &&
-        ((id.x & 1) | ((id.y & 1) << 1)) == (frame & 3);
+    const bool observeRadiance = (wantReflection || wantBounce) && (colorInputs & 1u) && anchor &&
+        ((cell.x & 1) | ((cell.y & 1) << 1)) == (frame & 3);
     HitSurface primary;
     float hit;
     {
@@ -929,7 +954,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 origin = surface + normal * (onScene ? bias : bias + 0.01 * distance);
 
     // A quarter of the texels a frame look for lamps the game left out although this surface is in their reach
-    if (wantLampLight != 0 && lightCount != 0 && ((id.x + id.y * 3 + frame) & 3) == 0) CountLampReceivers(surface, normal);
+    if (wantLampLight != 0 && lightCount != 0 && anchor && ((cell.x + cell.y * 3 + frame) & 3) == 0) CountLampReceivers(surface, normal);
 
     uint rotationState = Hash(id.x * 1973 + id.y * 9277 + 1);
     const float viewDepth = dot(worldToClip[3], float4(position, 1));
@@ -1000,6 +1025,55 @@ void Trace(uint3 id : SV_DispatchThreadID)
     bounceRaw[id.xy] = float4(bounce, min(viewDepth, 65504));
 }
 
+// The reflection of a rough receiver's texel off its block's anchor (ReflectionSkipped): bilinear from the anchors of
+// the blocks around it on the same receiver (view depth, roughness). Trace has written every anchor and this writes
+// none, so the reads and writes never meet. The hit decides by weight: a texel between a hit and a miss takes the
+// side with more weight, as the history then treats it (a miss lowers the coverage, not the colour)
+[numthreads(8, 8, 1)]
+void FillReflection(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= traceSize)) return;
+    const int2 pixel = PixelOf(id.xy);
+    if (!ReflectionSkipped(id.xy, pixel)) return;
+    bool valid;
+    const float3 position = WorldAt(pixel, valid);
+    if (!valid) return; // Trace cleared it
+    const float viewDepth = dot(worldToClip[3], float4(position, 1));
+    if (viewDepth <= 0 || viewDepth > 65504) return;
+    const float rough = MaterialRoughness(reflectionSpecular[pixel].a);
+    const float tolerance = max(3, 0.015 * viewDepth);
+    const int2 base = int2(id.xy) & ~1;
+    const float2 f = float2(int2(id.xy) - base) * 0.5;
+    float3 sum = 0;
+    float total = 0, hitSum = 0, hitWeight = 0, best = 0;
+    float2 normal = 0;
+    [unroll]
+    for (int i = 0; i < 4; ++i) {
+        const int2 corner = int2(i & 1, i >> 1);
+        const int2 tap = base + corner * 2;
+        const float2 weights = lerp(1 - f, f, float2(corner));
+        const float weight = weights.x * weights.y;
+        if (weight <= 0 || any(tap >= int2(traceSize))) continue;
+        const float4 value = reflectionRaw[tap];
+        const float4 guide = reflectionGuide[tap];
+        if (value.a <= 0 || abs(value.a - viewDepth) > tolerance || abs(guide.w - rough) > 0.12 || !all(isfinite(value))) continue;
+        total += weight;
+        if (weight > best) {
+            best = weight;
+            normal = guide.xy;
+        }
+        if (guide.z > 0) {
+            sum += value.rgb * weight;
+            hitSum += guide.z * weight;
+            hitWeight += weight;
+        }
+    }
+    if (total <= 0) return;
+    const bool hit = hitWeight * 2 >= total;
+    reflectionRaw[id.xy] = float4(hit ? sum / hitWeight : 0, viewDepth);
+    reflectionGuide[id.xy] = float4(normal, hit ? hitSum / hitWeight : -1, rough);
+}
+
 float3 CubeDirection(uint face, float2 uv)
 {
     if (face == 0) return float3(1, -uv.y, -uv.x);
@@ -1024,7 +1098,8 @@ uint ShadowBlock(uint2 block)
 [numthreads(8, 8, 1)]
 void MarkShadows(uint3 id : SV_DispatchThreadID)
 {
-    if (any(id.xy >= traceSize)) return;
+    // On the reflections' full grid the anchors alone, as many pixels as at half size
+    if (any(id.xy >= traceSize) || !ReflectionAnchor(id.xy)) return;
     bool valid;
     const float3 world = WorldAt(PixelOf(id.xy), valid);
     if (!valid) return;

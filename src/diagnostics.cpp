@@ -856,7 +856,7 @@ void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source,
     const auto bind = [&](DWORD stage, IDirect3DTexture9* texture, DWORD filter, bool srgb = false) {
         BindSceneSampler(device, stage, reinterpret_cast<IDirect3DBaseTexture9*>(texture), filter, srgb);
     };
-    auto* traced = RtReflectionToApply((desc.Width + 1) / 2, (desc.Height + 1) / 2);
+    auto* traced = RtReflectionToApply(desc.Width, desc.Height);
     bind(0, cas.input, D3DTEXF_LINEAR);
     bind(1, depth, D3DTEXF_POINT);
     bind(2, nullptr, D3DTEXF_POINT);
@@ -3150,7 +3150,7 @@ void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source, con
             indirectAppliedThisFrame = true;
         }
         if (reflections && !(indirectLighting && skinScatterMask && gbufferTargets.skinnedDraws)) {
-            if (RtReflectionToApply(halfWidth, halfHeight)) {
+            if (RtReflectionToApply(live.width, live.height)) {
                 // Reproject the current receiver into the frame that produced the DXR texture.
                 const auto previous = fsr_live::Multiply(rtLightingPreviousCamera, clipToWorld);
                 for (unsigned row = 0; row < 4; ++row)
@@ -4300,6 +4300,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     shared.jitterX = live.jitterPixels[0];
     shared.jitterY = live.jitterPixels[1];
     shared.objectMotion = objectMotion != nullptr;
+    shared.reflectionFullRoughness = screenReflectionFullRoughness;
     shared.rtView = (!diffuseOnly && rtEnabled ? rtView : 0) | (rtOcclusion ? fsr_link::RtOcclusionForGame : 0) |
         (rtBounced ? fsr_link::RtBounceForGame : 0) | (rtReflection ? fsr_link::RtReflectionForGame : 0) |
         (rtShadows ? fsr_link::RtLampShadowsForGame : 0) | (rtLampLight ? fsr_link::RtLampLight : 0) |
@@ -6389,8 +6390,9 @@ IDirect3DTexture9* RtBounceForFrame(IDirect3DDevice9* device)
 
 IDirect3DTexture9* RtReflectionForFrame(IDirect3DDevice9* device)
 {
+    // At the render size: the helper traces the reflections there (rt_server.hpp Trace)
     return RtCopyForFrame(rtReflectionCopy, device, rtReflections && rtView != 3 && gbufferTargets.specularWritten,
-        (live.width + 1) / 2, (live.height + 1) / 2);
+        live.width, live.height);
 }
 
 IDirect3DTexture9* RtShadowsForFrame(IDirect3DDevice9* device)
@@ -6419,7 +6421,7 @@ void RtCopied(bool reflection, bool shadows)
     }
 }
 
-// The last frame's copy for the indirect light at this half size, once one has landed
+// The last frame's copy of a ray-traced result at this size, once one has landed
 IDirect3DTexture9* RtCopyToApply(const RtCopy& copy, bool wanted, UINT width, UINT height)
 {
     // The copy of a frame is queued behind the helper's work: two frames in, the first has surely landed

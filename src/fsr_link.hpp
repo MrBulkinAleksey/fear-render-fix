@@ -16,7 +16,7 @@
 namespace fsr_link {
 
 constexpr std::uint32_t Magic = 0x314b4c46; // FLK1, little endian
-constexpr std::uint32_t Version = 14;
+constexpr std::uint32_t Version = 15;
 
 enum class Command : std::uint32_t { None, Configure, Evaluate, Shutdown, TraceDiffuse };
 enum class Status : std::uint32_t { Pending, Ok, Failed };
@@ -81,12 +81,14 @@ struct Shared {
     std::uint32_t rtView;         // Evaluate: 1 the ray-traced occlusion over the left half of the output, 2 over all of it,
                                   // 3 the alignment check, 4 the bounce; RtOcclusionForGame, RtBounceForGame: into the
                                   // shared Occlusion, Bounce as well
+    float reflectionFullRoughness; // Evaluate: a receiver smoother than this traces its own reflection ray (the game's
+                                   // [Lighting] ScreenReflectionsFullRes), a rougher one at every second pixel both ways
 };
 
 // The same layout in the 32-bit plugin and the 64-bit helper
 static_assert(offsetof(Shared, fenceValue) == 56 && offsetof(Shared, camera) == 64);
 static_assert(offsetof(Shared, responseSerial) == 180 && offsetof(Shared, textureHandles) == 192);
 static_assert(offsetof(Shared, message) == 304 && offsetof(Shared, jitterX) == 560 && offsetof(Shared, objectMotion) == 568 &&
-    sizeof(Shared) == 576);
+    offsetof(Shared, reflectionFullRoughness) == 576 && sizeof(Shared) == 584);
 
 } // namespace fsr_link

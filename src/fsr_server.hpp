@@ -479,10 +479,11 @@ private:
         sharedTextures_[fsr_link::ReflectionSource] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::NativeColor] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::Output] = Texture2D(outputWidth, outputHeight, rgba, true, true, D3D12_RESOURCE_STATE_COMMON);
+        // The occlusion and the bounce at half the render size, the reflections at the render size (rt_server.hpp Trace)
         for (auto texture : {fsr_link::Occlusion, fsr_link::Bounce, fsr_link::Reflection, fsr_link::LampShadows}) {
-            const bool shadows = texture == fsr_link::LampShadows;
-            sharedTextures_[texture] = Texture2D(shadows ? rt_link::ShadowWidth : (width + 1) / 2,
-                shadows ? rt_link::ShadowHeight : (height + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, true, true,
+            const bool shadows = texture == fsr_link::LampShadows, full = texture == fsr_link::Reflection;
+            sharedTextures_[texture] = Texture2D(shadows ? rt_link::ShadowWidth : full ? width : (width + 1) / 2,
+                shadows ? rt_link::ShadowHeight : full ? height : (height + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, true, true,
                 D3D12_RESOURCE_STATE_COMMON);
         }
         constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -736,6 +737,7 @@ private:
                 settings.occlusion = rtForGame || traceView == 1 || traceView == 2;
                 settings.reflection = reflectionForGame || rtView == 5;
                 settings.reflectionNormalsSrgb = (shared_->rtView & fsr_link::RtReflectionNormalsSrgb) != 0;
+                settings.reflectionFullRoughness = shared_->reflectionFullRoughness;
                 settings.lampLight = (shared_->rtView & fsr_link::RtLampLight) != 0;
                 if (lampShadows || settings.lampLight) {
                     const auto& header = *reinterpret_cast<const rt_link::Header*>(sceneView_);
