@@ -604,7 +604,7 @@ public:
         const std::uint32_t count = std::min<std::uint32_t>(header.instanceCount, std::uint32_t(rt_link::MaxInstances));
         std::array<std::uint32_t, rt_link::MaxInstances> tlasIndices;
         const auto emitterCount = std::min(header.emitterCount, rt_link::MaxEmitters);
-        std::array<unsigned, FixtureLights> fixtureCounts{}, nearCounts{};
+        std::array<unsigned, FixtureLights> fixtureCounts{}, stripCounts{}, nearCounts{};
         UINT placed = 0;
         for (std::uint32_t i = 0; i < count; ++i) {
             const auto found = blas_.find(records[i].geometry);
@@ -619,7 +619,7 @@ public:
             const unsigned propFlag = !level && !found->second.dynamic ? rt_link::PropHit : 0u;
             bool fixture = false;
             desc.InstanceMask = (records[i].flags & rt_link::OwnInstance) ? OwnBodyMask :
-                LampInstanceMask(found->second, records[i], header, fixtureCounts, nearCounts, fixture);
+                LampInstanceMask(found->second, records[i], header, fixtureCounts, stripCounts, nearCounts, fixture);
             desc.InstanceContributionToHitGroupIndex = found->second.surface | levelFlag | propFlag |
                 (fixture ? rt_link::FixtureHit : 0u);
             // A pose placed is in use (a body at rest out of view keeps its last pose without sending it again)
@@ -683,8 +683,8 @@ public:
                 materialStats_[3], materialStats_[4], materialStats_[5], textureSlots_.size());
             for (unsigned i = 0; i < std::min(header.shadowLightCount, rt_link::ShadowLights); ++i) {
                 const auto& light = header.lights[i];
-                log_("Lamp shadow (%g,%g,%g) channel %u: excluded %u fixture meshes, %u other compact meshes within 150 units",
-                    light.position[0], light.position[1], light.position[2], i, fixtureCounts[i], nearCounts[i]);
+                log_("Lamp shadow (%g,%g,%g) channel %u: excluded %u fixture meshes, %u ceiling strips, %u other compact meshes within 150 units",
+                    light.position[0], light.position[1], light.position[2], i, fixtureCounts[i], stripCounts[i], nearCounts[i]);
             }
             statsPayloads_ = statsBuilt_ = 0;
             statsMs_ = statsMaxMs_ = 0;
@@ -1034,10 +1034,10 @@ private:
     static constexpr unsigned FixtureLights = 6, OwnBodyMask = 1u << 6;
     static_assert(rt_link::ShadowLights <= FixtureLights);
     static unsigned LampInstanceMask(const Bottom& mesh, const rt_link::InstanceRecord& instance,
-        const rt_link::Header& header, std::array<unsigned, FixtureLights>& counts, std::array<unsigned, FixtureLights>& nearby,
-        bool& fixture)
+        const rt_link::Header& header, std::array<unsigned, FixtureLights>& counts,
+        std::array<unsigned, FixtureLights>& strips, std::array<unsigned, FixtureLights>& nearby, bool& fixture)
     {
-        if (mesh.dynamic || mesh.alphaIndex || (!mesh.emissiveSlot && (instance.flags & rt_link::LevelInstance)))
+        if (mesh.dynamic || mesh.alphaIndex)
             return 0xff;
         float center[3], extent[3];
         for (unsigned i = 0; i < 3; ++i) {
@@ -1049,29 +1049,45 @@ private:
                 extent[i] += std::abs(row[j]) * mesh.extent[j];
             }
         }
-        // The FEAR light is a point inside or just above its fixture. A broad shade can be hit at
-        // a grazing angle well beyond the ray's 20-unit start bias. Limit the exclusion to compact
-        // meshes at the source, so a nearby wall or a fence still casts into the light's atlas.
-        if (std::max({extent[0], extent[1], extent[2]}) > 96.0f) return 0xff;
+        const bool compact = std::max({extent[0], extent[1], extent[2]}) <= 96.0f &&
+            (mesh.emissiveSlot || !(instance.flags & rt_link::LevelInstance));
+        // A fluorescent housing can be part of the static level with no emission map. Match a thin, narrow strip
+        // directly above the light so a point standing in for the tube cannot project its housing along the ceiling.
+        // A ceiling, wall, grate or pipe run ordinarily exceeds these width, height or length limits.
+        const unsigned along = extent[0] > extent[2] ? 0 : 2;
+        const unsigned across = 2 - along;
+        const bool ceilingStrip = extent[along] >= 50.0f && extent[along] <= 160.0f &&
+            extent[across] >= 5.0f && extent[across] <= 24.0f && extent[along] >= 3.0f * extent[across] &&
+            extent[1] <= 12.0f;
+        if (!compact && !ceilingStrip) return 0xff;
         unsigned mask = 0xff;
         // Every lamp marks its fixture for the bounce (no extra glow gain there); only the first FixtureLights have
         // visibility bits of their own
         for (unsigned i = 0; i < std::min(header.lightCount, rt_link::MaxLights); ++i) {
             const auto& light = header.lights[i];
             float boxDistance2 = 0, centerDistance2 = 0;
-            for (unsigned axis = 0; axis < 3; ++axis) {
+            if (compact) for (unsigned axis = 0; axis < 3; ++axis) {
                 const float offset = center[axis] - light.position[axis];
                 const float outside = std::max(0.0f, std::abs(offset) - extent[axis]);
                 boxDistance2 += outside * outside;
                 centerDistance2 += offset * offset;
             }
-            if (boxDistance2 <= 16 * 16 && (mesh.emissiveSlot || centerDistance2 <= 20 * 20)) {
+            if (compact && boxDistance2 <= 16 * 16 && (mesh.emissiveSlot || centerDistance2 <= 20 * 20)) {
                 fixture = true;
                 if (i < FixtureLights) {
                     mask &= ~(1u << i);
                     ++counts[i];
                 }
-            } else if (i < FixtureLights && centerDistance2 <= 150 * 150) {
+                continue;
+            }
+            if (i >= FixtureLights) continue;
+            const float below = center[1] - extent[1] - light.position[1];
+            if (ceilingStrip && below >= -4.0f && below <= 32.0f &&
+                std::abs(center[along] - light.position[along]) <= extent[along] * 0.8f &&
+                std::abs(center[across] - light.position[across]) <= extent[across] + 4.0f) {
+                mask &= ~(1u << i);
+                ++strips[i];
+            } else if (compact && centerDistance2 <= 150 * 150) {
                 // Not left out but close: a copy of the shade at another place (a swinging lamp) would show here
                 ++nearby[i];
             }
