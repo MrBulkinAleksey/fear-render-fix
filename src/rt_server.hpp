@@ -115,7 +115,8 @@ public:
         std::uint32_t width, std::uint32_t height, const TraceSettings& settings, ID3D12Resource* gameOcclusion = nullptr,
         ID3D12Resource* gameBounce = nullptr, ID3D12Resource* gameReflection = nullptr, ID3D12Resource* gameShadows = nullptr,
         ID3D12Resource* reflectionNormals = nullptr, ID3D12Resource* nativeColor = nullptr,
-        ID3D12Resource* reflectionSpecular = nullptr, ID3D12Resource* reflectionSource = nullptr)
+        ID3D12Resource* reflectionSpecular = nullptr, ID3D12Resource* reflectionSource = nullptr,
+        ID3D12Resource* ambientColor = nullptr)
     {
         if (!built_ || !depth || !color || !width || !height) return false;
         // The occlusion and the bounce at half the render size; the reflections at the render size, where a smooth
@@ -127,7 +128,7 @@ public:
             auto diffuse = settings;
             diffuse.reflection = false;
             const bool traced = Trace(list, depth, color, clipToWorld, width, height, diffuse, gameOcclusion, gameBounce,
-                nullptr, gameShadows, nullptr, nativeColor);
+                nullptr, gameShadows, nullptr, nativeColor, nullptr, nullptr, ambientColor);
             auto reflection = settings;
             reflection.occlusion = false;
             reflection.bounce = false;
@@ -216,10 +217,16 @@ public:
             ReadView(nativeColor, DXGI_FORMAT_R8G8B8A8_UNORM, NativeColorRead);
             nativeColorView_ = nativeColor;
         }
+        if (ambientColor && ambientColor != ambientColorView_) {
+            ReadView(ambientColor, DXGI_FORMAT_R8G8B8A8_UNORM, AmbientColorRead);
+            ambientColorView_ = ambientColor;
+        }
         const bool useNativeColor = settings.nativeColor && nativeColor;
-        const bool diffuseColorChanged = useNativeColor != diffuseNativeColor_;
+        const bool diffuseColorChanged = useNativeColor != diffuseNativeColor_ ||
+            (settings.bounce && (ambientColor != nullptr) != diffuseAmbientColor_);
         const bool reflectionColorChanged = useNativeColor != reflectionNativeColor_;
         if (settings.bounce || settings.occlusion) diffuseNativeColor_ = useNativeColor;
+        if (settings.bounce) diffuseAmbientColor_ = ambientColor != nullptr;
         if (settings.reflection) reflectionNativeColor_ = useNativeColor;
         // The bounce's history starts over when it was not kept up
         const bool bounceFresh = settings.bounce && !bounceKept_;
@@ -256,7 +263,7 @@ public:
         constants.wantOcclusion = settings.occlusion;
         constants.wantLampLight = settings.lampLight;
         constants.reflectionNormalMode = reflectionNormals && reflectionSpecular ? (settings.reflectionNormalsSrgb ? 2 : 1) : 0;
-        constants.colorInputs = (useNativeColor ? 1u : 0u) | (reflectionSource ? 2u : 0u);
+        constants.colorInputs = (useNativeColor ? 1u : 0u) | (reflectionSource ? 2u : 0u) | (ambientColor ? 4u : 0u);
         constants.shadowLightCount = settings.shadowLightCount;
         constants.reflectionHistoryValid = settings.historyValid && lastReflectionFrame_ != 0 && lastReflectionFrame_ + 1 == settings.frame &&
             !fresh && !reflectionColorChanged && !reflectionSourceChanged;
@@ -607,8 +614,10 @@ public:
             std::memcpy(desc.Transform, records[i].objectToWorld, sizeof(desc.Transform));
             // The alpha table's entry (one up), 0 for a solid geometry
             desc.InstanceID = found->second.alphaIndex;
-            desc.InstanceContributionToHitGroupIndex = found->second.surface |
-                ((records[i].flags & rt_link::LevelInstance) ? rt_link::LevelHit : 0u);
+            const bool level = (records[i].flags & rt_link::LevelInstance) != 0;
+            const unsigned levelFlag = level ? rt_link::LevelHit : 0u;
+            const unsigned propFlag = !level && !found->second.dynamic ? rt_link::PropHit : 0u;
+            desc.InstanceContributionToHitGroupIndex = found->second.surface | levelFlag | propFlag;
             desc.InstanceMask = LampInstanceMask(found->second, records[i], header, fixtureCounts, nearCounts);
             // A pose placed is in use (a body at rest out of view keeps its last pose without sending it again)
             if (found->second.dynamic) found->second.lastPose = payloadSerial_;
@@ -745,11 +754,11 @@ private:
     // The table rt_trace.hlsl reads: t1 depth, t2 scene, then u0 occlusion, u1 output, u2 raw, u3 and u4 the
     // histories, u5 the game's occlusion, u6 raw bounce, u7 and u8 its histories, u9 the game's bounce
     enum Descriptor : unsigned { DepthRead, ColorRead, AlphaInfoRead, AlphaUvRead, AlphaTexelsRead, NormalRead, ReflectionNormalRead,
-        MaterialRead, NativeColorRead, ReflectionSpecularRead, ReflectionSourceRead,
+        MaterialRead, NativeColorRead, ReflectionSpecularRead, ReflectionSourceRead, AmbientColorRead,
         OcclusionWrite, OutputWrite, RawWrite, HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce,
         ReflectionRaw, GameReflection, GameShadows, ReflectionRadiance, ReflectionGuide, ReflectionHistoryA, ReflectionHistoryB,
         ReflectionGeometryA, ReflectionGeometryB, LampState, DescriptorCount };
-    static constexpr unsigned ReadDescriptors = ReflectionSourceRead + 1;
+    static constexpr unsigned ReadDescriptors = AmbientColorRead + 1;
 
     void CreateTracing()
     {
@@ -811,6 +820,7 @@ private:
         ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionNormalRead);
         ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionSourceRead);
         ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, NativeColorRead);
+        ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, AmbientColorRead);
         ReadView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, ReflectionSpecularRead);
         WriteView(nullptr, DXGI_FORMAT_R16_FLOAT, OcclusionWrite);
         WriteView(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, OutputWrite);
@@ -962,6 +972,7 @@ private:
     bool bounceKept_ = false;
     bool hadReflectionSource_ = false;
     bool diffuseNativeColor_ = false, reflectionNativeColor_ = false;
+    bool diffuseAmbientColor_ = false;
     std::uint32_t parity_ = 0;
     std::uint64_t lastDiffuseFrame_ = 0, lastReflectionFrame_ = 0, lastSweepFrame_ = 0;
     std::uint32_t traceWidth_ = 0, traceHeight_ = 0;          // the occlusion's and the bounce's, half the render size
@@ -977,6 +988,7 @@ private:
     ID3D12Resource* colorView_ = nullptr;
     ID3D12Resource* nativeColorView_ = nullptr;
     ID3D12Resource* reflectionSourceView_ = nullptr;
+    ID3D12Resource* ambientColorView_ = nullptr;
 
     std::uint64_t payloadSerial_ = 0;
     // Pass timing: marks before the lamp shadow maps, the trace, the temporal pass, the a-trous passes, the spatial
@@ -1066,6 +1078,7 @@ private:
 
     // rt_trace.hlsl indexes the first two tables by one-based surface and texture slots.
     static constexpr unsigned MaxSurfaces = 65536, MaxTextures = 16384;
+    static_assert(MaxSurfaces < rt_link::PropHit);
     static_assert(MaxTextures <= 0xffff); // two texture slots in the surface's third word
     static constexpr std::size_t TextureTable = MaxSurfaces * 16;
     static constexpr std::size_t TexcoordData = TextureTable + MaxTextures * 16;

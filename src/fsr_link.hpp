@@ -16,7 +16,7 @@
 namespace fsr_link {
 
 constexpr std::uint32_t Magic = 0x314b4c46; // FLK1, little endian
-constexpr std::uint32_t Version = 17;
+constexpr std::uint32_t Version = 18;
 
 enum class Command : std::uint32_t { None, Configure, Evaluate, Shutdown, TraceDiffuse };
 enum class Status : std::uint32_t { Pending, Ok, Failed };
@@ -26,7 +26,7 @@ enum class Status : std::uint32_t { Pending, Ok, Failed };
 // R16G16B16A16_FLOAT. Occlusion and Bounce are half resolution, Reflection the render size, all
 // with view depth in alpha. LampShadows holds four radial depth maps in a fixed-size cube atlas.
 enum Texture : unsigned {
-    Color, PackedDepth, ObjectMotion, ReflectionNormals, ReflectionSpecular, NativeColor, ReflectionSource,
+    Color, PackedDepth, ObjectMotion, ReflectionNormals, ReflectionSpecular, NativeColor, ReflectionSource, AmbientColor,
     Output, Occlusion, Bounce, Reflection, LampShadows, TextureCount
 };
 constexpr unsigned LightingTextures = TextureCount - Occlusion;
@@ -43,6 +43,7 @@ constexpr std::uint32_t RtReflectionNormalsSrgb = 512;
 constexpr std::uint32_t RtNativeColor = 1024;
 constexpr std::uint32_t RtReflectionSource = 2048; // SSR input after scene lighting, before reflections and effects
 constexpr std::uint32_t RtDiffuseViewReady = 4096; // Show the diffuse pass already queued for this frame
+constexpr std::uint32_t RtAmbientColor = 8192; // opaque scene before the game's additive light passes
 
 struct Shared {
     // Written once by the game before the helper starts
@@ -92,7 +93,7 @@ struct Shared {
 // The same layout in the 32-bit plugin and the 64-bit helper
 static_assert(offsetof(Shared, fenceValue) == 56 && offsetof(Shared, camera) == 64);
 static_assert(offsetof(Shared, responseSerial) == 180 && offsetof(Shared, textureHandles) == 192);
-static_assert(offsetof(Shared, message) == 304 && offsetof(Shared, jitterX) == 560 && offsetof(Shared, objectMotion) == 568 &&
-    offsetof(Shared, reflectionFullRoughness) == 576 && offsetof(Shared, reflectionReactive) == 580 && offsetof(Shared, bounceEmissive) == 584 && sizeof(Shared) == 592);
+static_assert(offsetof(Shared, message) == 312 && offsetof(Shared, jitterX) == 568 && offsetof(Shared, objectMotion) == 576 &&
+    offsetof(Shared, reflectionFullRoughness) == 584 && offsetof(Shared, reflectionReactive) == 588 && offsetof(Shared, bounceEmissive) == 592 && sizeof(Shared) == 600);
 
 } // namespace fsr_link

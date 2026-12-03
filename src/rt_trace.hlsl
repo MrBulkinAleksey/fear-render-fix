@@ -75,7 +75,7 @@ cbuffer Constants : register(b0)
     uint wantOcclusion;
     uint wantLampLight;
     uint reflectionNormalMode;
-    uint colorInputs; // bit 0: native bounce input, bit 1: lit SSR input
+    uint colorInputs; // bit 0: native bounce input, bit 1: lit SSR input, bit 2: scene before additive lights
     uint shadowLightCount;
     uint reflectionHistoryValid;
     uint emitterCount;
@@ -103,6 +103,7 @@ ByteAddressBuffer materialData : register(t8);
 Texture2D<float4> nativeColor : register(t9);       // D3D9 scene before our lighting and effects, BGR
 Texture2D<float4> reflectionSource : register(t11); // exact BGR input to the SSR trace
 Texture2D<float4> reflectionSpecular : register(t10); // material's specular colour and gloss, BGR and alpha
+Texture2D<float4> ambientColor : register(t12);     // opaque scene before the game's additive light passes, BGR
 RWTexture2D<float> occlusion : register(u0);       // the denoised occlusion
 RWTexture2D<unorm float4> outputBgra : register(u1);
 RWTexture2D<float> raw : register(u2);             // this frame's occlusion rays
@@ -247,6 +248,7 @@ struct HitSurface
     uint4 material;
     uint slot;
     bool level;
+    bool prop;
     bool frontFace;
     uint instance;
     uint primitive;
@@ -272,10 +274,12 @@ float TraceNearest(RayDesc ray, bool readHit, bool readMaterial, out HitSurface 
         surface.primitive = query.CommittedPrimitiveIndex();
         const uint group = query.CommittedInstanceContributionToHitGroupIndex();
         const uint level = 1u << 23; // rt_link::LevelHit
-        const uint slot = group & ~level;
+        const uint prop = 1u << 22;  // rt_link::PropHit
+        const uint slot = group & ~(level | prop);
         if (slot > 0) {
             surface.slot = slot;
             surface.level = (group & level) != 0;
+            surface.prop = (group & prop) != 0;
             if (readMaterial) {
                 surface.material = materialData.Load4((slot - 1) * 16);
                 surface.barycentrics = query.CommittedTriangleBarycentrics();
@@ -340,9 +344,11 @@ float3 SceneLight(int2 at, bool reflection)
 // or the part of the hemisphere a bounce ray stands for) average the pixels around it as SSR does: four taps at that
 // radius in pixels (at most 10) on the same surface, the centre counted twice. A bounce ray thus reads the light of the
 // patch it represents rather than one pixel, which is most of a ray's noise.
-float LightAt(float3 world, float3 eye, bool reflection, float spread, out float3 light)
+float LightAt(float3 world, float3 eye, bool reflection, float spread, bool readAmbient, out float3 light,
+    out float3 beforeLamps)
 {
     light = 0;
+    beforeLamps = 0;
     const float4 clip = mul(worldToClip, float4(world, 1));
     if (clip.w <= 1e-3) return 0;
     const float2 ndc = clip.xy / clip.w;
@@ -354,7 +360,9 @@ float LightAt(float3 world, float3 eye, bool reflection, float spread, out float
     const float3 seen = WorldAt(at, valid);
     const float expected = length(world - eye);
     const float tolerance = reflection ? max(2, 0.01 * expected) : 0.03 * expected + 4;
-    if (!valid || abs(length(seen - eye) - expected) > tolerance) return 0;
+    const float mismatch = abs(length(seen - eye) - expected);
+    if (!valid || mismatch > tolerance) return 0;
+    if (readAmbient && mismatch <= max(2, 0.01 * expected)) beforeLamps = UnpackHdr(ambientColor[at].bgr);
     light = SceneLight(at, reflection);
     // A reflection's hit at least a pixel either way: one trace texel covers two
     const float radius = reflection ? clamp(spread * length(worldToClip[1].xyz) * renderSize.y / clip.w, 1.0, 10.0) :
@@ -703,15 +711,34 @@ float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection
     return rebuilt;
 }
 
-// spreadPerUnit: the reflected lobe's width a unit of hit distance (0 for the bounce)
+bool NearLampFixture(float3 world)
+{
+    [loop]
+    for (uint i = 0; i < lightCount; ++i) {
+        const float3 offset = world - lights[i].position;
+        if (dot(offset, offset) < 96.0 * 96.0) return true;
+    }
+    return false;
+}
+
+float EmissionGain(float3 world)
+{
+    return emissiveBoost > 1 && NearLampFixture(world) ? 1 : emissiveBoost;
+}
+
+// spreadPerUnit: the reflected lobe or diffuse ray footprint per unit of hit distance
 float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit, out float hit)
 {
     HitSurface surface;
     hit = TraceNearest(ray, true, true, surface);
     if (hit < 0) return 0;
     const float3 world = ray.Origin + ray.Direction * hit;
-    float3 shown;
-    const float visible = LightAt(world, eye, reflection, hit * spreadPerUnit, shown);
+    const uint emissive = surface.material.z >> 16;
+    const uint diffuse = surface.material.z & 0xffffu;
+    const bool readAmbient = !reflection && surface.prop && diffuse && !emissive && emissiveBoost > 1 &&
+        lightCount > 0 && (colorInputs & 4u) != 0;
+    float3 shown, beforeLamps;
+    const float visible = LightAt(world, eye, reflection, hit * spreadPerUnit, readAmbient, shown, beforeLamps);
     const uint table = reflection ? 1 : 0;
     float confidence = visible;
     float3 measured = shown * visible;
@@ -770,13 +797,8 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
         }
     }
     const float falloff = 1 - smoothstep(ray.TMax * 0.8, ray.TMax, hit);
-    const uint emissive = surface.material.z >> 16;
-    const uint diffuse = surface.material.z & 0xffffu;
     const float2 uv = surface.material.z ? SurfaceUv(surface) : 0;
     const float3 emitterColor = emissive ? SampleMaterial(emissive, 0, uv, true) : 0;
-    // FEAR's glowing surfaces are LDR textures: at the bounce's physical strength a vending machine's panel threw no
-    // glow you could see on the floor. The bounce takes theirs times emissiveBoost (SampleEmitter likewise)
-    const float emissionScale = reflection ? 1 : emissiveBoost;
     const bool glowing = Luma(emitterColor) > 0.02;
     // One hit in sixteen: on screen it also rebuilds its light from the world, to match the two (WorldGain); off
     // screen it is counted, and counted black where even the matched light leaves it so
@@ -796,7 +818,18 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
         AddGainSample(table, shown, rebuilt, albedo);
     }
     if (reflection && confidence >= 0.999) return measured;
+    if (readAmbient && visible > 0) {
+        // A prop may have a coloured panel without a separate emissive map. Use only its light already
+        // present before the additive passes. A coloured light cast by a lamp on the prop adds no bonus.
+        const float3 source = min(beforeLamps, shown);
+        const float lowest = min(source.r, min(source.g, source.b));
+        const float peak = RadiancePeak(source);
+        const float saturation = (peak - lowest) / max(peak, 1e-4);
+        const float3 tint = min(source - lowest, 0.15) * smoothstep(0.25, 0.60, saturation);
+        if (any(tint > 0) && !NearLampFixture(world)) measured += tint * (emissiveBoost - 1);
+    }
     if (confidence >= 0.999 && !emissive) return measured * falloff;
+    const float emissionScale = reflection || !emissive ? 1 : EmissionGain(world);
     const float3 emission = ExpandLinear(emitterColor) * emissionScale;
     const float3 observed = measured / max(confidence, 1e-4);
     float3 light = reflection ? measured : max(observed, emission) * confidence;
@@ -868,7 +901,7 @@ float3 SampleEmitter(float3 origin, float3 normal, inout uint state)
     const float falloff = 1 - smoothstep(bounceReach * 0.8, bounceReach, distance);
     const float weight = cosine * abs(dot(areaNormal, direction)) * total /
         (3.14159265 * distance * distance * selectedWeight);
-    return emission * (min(weight, 8) * falloff * emissiveBoost);
+    return emission * (min(weight, 8) * falloff * EmissionGain(target));
 }
 
 float3 StoredNormal(int2 pixel, out bool written)

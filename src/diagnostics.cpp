@@ -3842,7 +3842,7 @@ void GatherRayTracedLight(IDirect3DDevice9* device, const shader_bytecode::Metad
 ContactDraw::ContactDraw(IDirect3DDevice9* device)
 {
     auto* depth = live.packedDepth ? live.packedDepth : contactDepthFallback;
-    const bool wantsLamps = rtEnabled && LiveActive() && (rtLampShadows || rtLampLight);
+    const bool wantsLamps = rtEnabled && LiveActive() && (rtLampShadows || rtLampLight || rtBounce || rtView == 4);
     if ((!wantsLamps && ((!contactEnabled && !flashlightShadows) || !depth || live.sceneCopied)) || live.evaluated) return;
     IDirect3DPixelShader9* pixel = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return;
@@ -4412,17 +4412,20 @@ void ProbeGBuffer(IDirect3DDevice9* device)
         Log("status stage=gbuffer-probe result=no-gbuffer written=%d specular=%d", g.written, g.specularWritten);
         return;
     }
-    std::array<std::array<DWORD, 3>, 8> texels{};
-    std::array<bool, 3> read{};
-    for (unsigned target = 0; target < 3; ++target) {
-        if (!g.surfaces[target]) continue;
+    std::array<std::array<DWORD, 4>, 8> texels{};
+    std::array<bool, 4> read{};
+    IDirect3DSurface9* ambientSurface = nullptr;
+    if (auto* ambient = RtAmbientOnlyToApply(g.width, g.height)) IDirect3DTexture9_GetSurfaceLevel(ambient, 0, &ambientSurface);
+    for (unsigned target = 0; target < read.size(); ++target) {
+        auto* surface = target < 3 ? g.surfaces[target] : ambientSurface;
+        if (!surface) continue;
         D3DSURFACE_DESC desc{};
         IDirect3DSurface9* copy = nullptr;
-        if (FAILED(IDirect3DSurface9_GetDesc(g.surfaces[target], &desc)) ||
+        if (FAILED(IDirect3DSurface9_GetDesc(surface, &desc)) ||
             FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(device, desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &copy, nullptr)))
             continue;
         D3DLOCKED_RECT locked{};
-        if (SUCCEEDED(original.GetRenderTargetData(device, g.surfaces[target], copy)) &&
+        if (SUCCEEDED(original.GetRenderTargetData(device, surface, copy)) &&
             SUCCEEDED(IDirect3DSurface9_LockRect(copy, &locked, nullptr, D3DLOCK_READONLY))) {
             for (unsigned i = 0; i < texels.size(); ++i) {
                 const auto point = live_server::gbufferProbePoints[i].load(std::memory_order_relaxed);
@@ -4435,6 +4438,7 @@ void ProbeGBuffer(IDirect3DDevice9* device)
         }
         IDirect3DSurface9_Release(copy);
     }
+    if (ambientSurface) IDirect3DSurface9_Release(ambientSurface);
     for (unsigned i = 0; i < texels.size(); ++i) {
         const auto point = live_server::gbufferProbePoints[i].load(std::memory_order_relaxed);
         if (!point) continue;
@@ -4445,9 +4449,10 @@ void ProbeGBuffer(IDirect3DDevice9* device)
         if (g.specularSrgb) level = level <= 0.04045f ? level / 12.92f : std::pow((level + 0.055f) / 1.055f, 2.4f);
         const float roughness = std::max(0.94f + (0.10f - 0.94f) * gloss, 0.94f + (0.10f - 0.94f) * std::clamp(level * 2, 0.0f, 1.0f));
         Log("status stage=gbuffer-probe x=%u y=%u normal=%08lX albedo=%08lX specular=%08lX read=%d%d%d specular_srgb=%d gloss=%.3f "
-            "roughness=%.3f full_res=%d blur=%.2f", unsigned(point >> 32) - 1, unsigned(point & 0xffffffffu) - 1,
+            "roughness=%.3f full_res=%d blur=%.2f pre_light=%08lX pre_light_read=%d", unsigned(point >> 32) - 1, unsigned(point & 0xffffffffu) - 1,
             static_cast<unsigned long>(texels[i][0]), static_cast<unsigned long>(texels[i][1]), static_cast<unsigned long>(specular),
-            read[0], read[1], read[2], g.specularSrgb, gloss, roughness, roughness < ReflectionFullRoughness(), screenReflectionBlur);
+            read[0], read[1], read[2], g.specularSrgb, gloss, roughness, roughness < ReflectionFullRoughness(), screenReflectionBlur,
+            static_cast<unsigned long>(texels[i][3]), read[3]);
     }
 }
 
@@ -4497,9 +4502,12 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     auto* reflectionNormals = !diffuseOnly && (rtReflection || rtView == 5) && gbufferTargets.specularWritten ? gbufferTargets.textures[0] : nullptr;
     auto* reflectionSpecular = reflectionNormals ? gbufferTargets.textures[2] : nullptr;
     auto* reflectionSource = !diffuseOnly && (rtReflection || rtView == 5) && cas.reflectionHealthy ? cas.input : nullptr;
+    auto* ambientSource = rtBounced || (!diffuseOnly && rtView == 4 && !diffuse.bounce)
+        ? RtAmbientOnlyToApply(live.width, live.height) : nullptr;
     live.bridge->Flush();
     const bool submitted = live.bridge->SubmitFrame(source, SceneDepth(), objectMotion, target, value,
-        {rtOcclusion, rtBounced, rtReflection, rtShadows}, reflectionNormals, nativeColor, reflectionSpecular, reflectionSource);
+        {rtOcclusion, rtBounced, rtReflection, rtShadows}, reflectionNormals, nativeColor, reflectionSpecular, reflectionSource,
+        ambientSource);
     if (!diffuseOnly) RtCopied(submitted && rtReflection, submitted && rtShadows);
     if (target && scaled) IDirect3DSurface9_Release(target);
     if (!submitted) {
@@ -4532,7 +4540,8 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
         (rtShadows ? fsr_link::RtLampShadowsForGame : 0) | (rtLampLight ? fsr_link::RtLampLight : 0) |
         (reflectionNormals ? fsr_link::RtReflectionNormals : 0) |
         (reflectionNormals && gbufferTargets.specularSrgb ? fsr_link::RtReflectionNormalsSrgb : 0) |
-        (nativeColor ? fsr_link::RtNativeColor : 0) | (reflectionSource ? fsr_link::RtReflectionSource : 0);
+        (nativeColor ? fsr_link::RtNativeColor : 0) | (reflectionSource ? fsr_link::RtReflectionSource : 0) |
+        (ambientSource ? fsr_link::RtAmbientColor : 0);
     if (!diffuseOnly && (((rtView == 1 || rtView == 2) && diffuse.occlusion) || (rtView == 4 && diffuse.bounce)))
         shared.rtView |= fsr_link::RtDiffuseViewReady;
     if (diffuseOnly) {
@@ -5771,7 +5780,7 @@ void SyncEngineLights(ULONGLONG now)
 }
 
 // The frame's lamps into the level registry, and the lamps for the rays into candidates: first those the game drew
-// this frame (LightDrawn), then, with LampLight, the kept lamps whose reach comes within LightRadius of the eye and the
+// this frame (LightDrawn), then, for traced lighting, the kept lamps whose reach comes within LightRadius of the eye and the
 // moving or brief ones for a few seconds after their last draw, fading. Gives how many of the drawn ones, first in the
 // list, may have traced shadows: all but those near the eye (the flashlight)
 std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const double* eye)
@@ -5780,7 +5789,8 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
     const auto frame = ++rtLink.lightFrame;
     const ULONGLONG now = GetTickCount64();
     constexpr ULONGLONG hold = 1000, expire = 3000;
-    if (rtLampLight) {
+    const bool useLampRegistry = rtLampLight || rtBounce || rtView == 4;
+    if (useLampRegistry) {
         light_scan::engine::Start();
         SyncEngineLights(now);
     }
@@ -5901,7 +5911,7 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
     rtLink.lightsKept = 0;
     for (const auto& entry : registry) {
         if (entry.Kept()) ++rtLink.lightsKept;
-        if (!rtLampLight || !eye || entry.lastFrame == frame) continue;
+        if (!useLampRegistry || !eye || entry.lastFrame == frame) continue;
         auto light = entry.light;
         light.flags = 0;
         if (entry.Kept()) {
@@ -6672,13 +6682,14 @@ IDirect3DTexture9* RtCopyForFrame(RtCopy& copy, IDirect3DDevice9* device, bool w
 // only smaller there, never darker than the game.
 void CaptureAmbientOnly(IDirect3DDevice9* device)
 {
-    if (rtAmbientOnlyCopied || rtBounceOverAmbient <= 0 || !rtBounce || !gbufferTargets.written || live.evaluated ||
+    if (rtAmbientOnlyCopied || (!rtBounce && rtView != 4) || !gbufferTargets.written || live.evaluated ||
         !LiveActive() || !live.backBuffer) return;
-    // At a lamp's light pass: a glowing layer (SRCALPHA/ONE, a vending machine's panel) comes right after its surface's
-    // ambient pass, before the rest of the ambient pass
+    // Take the copy as the first additive light begins. PointFill has no inverse radius, but is light as well.
     {
         IDirect3DPixelShader9* pixel = nullptr;
-        if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel || LookupShader(pixel).inverseLightRadius < 0) return;
+        if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return;
+        const auto& shader = LookupShader(pixel);
+        if (shader.inverseLightRadius < 0 && !shader.fillLight) return;
     }
     DWORD blend = FALSE, destination = 0, operation = 0;
     if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||

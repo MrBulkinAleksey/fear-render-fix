@@ -482,6 +482,7 @@ private:
         sharedTextures_[fsr_link::ReflectionSpecular] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::ReflectionSource] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::NativeColor] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
+        sharedTextures_[fsr_link::AmbientColor] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::Output] = Texture2D(outputWidth, outputHeight, rgba, true, true, D3D12_RESOURCE_STATE_COMMON);
         // The occlusion and the bounce at half the render size, the reflections at the render size (rt_server.hpp Trace)
         for (auto texture : {fsr_link::Occlusion, fsr_link::Bounce, fsr_link::Reflection, fsr_link::LampShadows}) {
@@ -743,7 +744,7 @@ private:
         bool traced = false;
         if ((traceView || rtForGame || bounceForGame || reflectionForGame || lampShadows) && sceneView_ && scene_.Ready() &&
             reinterpret_cast<const rt_link::Header*>(sceneView_)->state == rt_link::State::Ready) {
-            D3D12_RESOURCE_BARRIER handOver[fsr_link::LightingTextures + 4];
+            D3D12_RESOURCE_BARRIER handOver[fsr_link::LightingTextures + 5];
             unsigned handed = 0;
             try {
                 const fsr_live::Matrix clipToWorld = fsr_live::Inverse(camera.viewProjection);
@@ -760,7 +761,7 @@ private:
                 settings.reflectionFullRoughness = shared_->reflectionFullRoughness;
                 settings.emissiveBoost = std::isfinite(shared_->bounceEmissive) ? std::clamp(shared_->bounceEmissive, 0.0f, 64.0f) : 4.0f;
                 settings.lampLight = (shared_->rtView & fsr_link::RtLampLight) != 0;
-                if (lampShadows || settings.lampLight) {
+                if (lampShadows || settings.lampLight || settings.bounce) {
                     const auto& header = *reinterpret_cast<const rt_link::Header*>(sceneView_);
                     settings.lightCount = std::min(header.lightCount, rt_link::MaxLights);
                     settings.shadowLightCount = std::min({header.shadowLightCount, settings.lightCount, rt_link::ShadowLights});
@@ -792,6 +793,8 @@ private:
                 ID3D12Resource* nativeColor = sharedTextures_[fsr_link::NativeColor].Get();
                 const bool hasReflectionSource = (shared_->rtView & fsr_link::RtReflectionSource) != 0;
                 auto* reflectionSource = hasReflectionSource ? sharedTextures_[fsr_link::ReflectionSource].Get() : nullptr;
+                auto* ambientColor = settings.bounce && (shared_->rtView & fsr_link::RtAmbientColor)
+                    ? sharedTextures_[fsr_link::AmbientColor].Get() : nullptr;
                 settings.nativeColor = (shared_->rtView & fsr_link::RtNativeColor) != 0;
                 for (unsigned row = 0; row < 4; ++row)
                     for (unsigned col = 0; col < 4; ++col)
@@ -802,9 +805,11 @@ private:
                 if (reflectionSpecular) Transition(handOver[handed++], reflectionSpecular, common, read);
                 if (reflectionSource) Transition(handOver[handed++], reflectionSource, common, read);
                 if (settings.nativeColor) Transition(handOver[handed++], nativeColor, common, read);
+                if (ambientColor) Transition(handOver[handed++], ambientColor, common, read);
                 if (handed) list->ResourceBarrier(handed, handOver);
                 traced = scene_.Trace(list, depth_.Get(), color_.Get(), matrix, width_, height_, settings,
-                    gameOcclusion, gameBounce, gameReflection, gameShadows, reflectionNormals, nativeColor, reflectionSpecular, reflectionSource);
+                    gameOcclusion, gameBounce, gameReflection, gameShadows, reflectionNormals, nativeColor, reflectionSpecular,
+                    reflectionSource, ambientColor);
             } catch (const std::runtime_error& error) {
                 static unsigned reported = 0;
                 if (reported++ < 5) Log("Trace failed: %s", error.what());

@@ -266,15 +266,17 @@ public:
     template <typename Surface, typename Texture>
     bool SubmitFrame(Surface* scene, Texture* packedDepth, Texture* objectMotion, Surface* target, uint64_t value,
         const std::array<Texture*, fsr_link::LightingTextures>& lighting = {}, Texture* reflectionNormals = nullptr,
-        Texture* nativeColor = nullptr, Texture* reflectionSpecular = nullptr, Texture* reflectionSource = nullptr)
+        Texture* nativeColor = nullptr, Texture* reflectionSpecular = nullptr, Texture* reflectionSource = nullptr,
+        Texture* ambientColor = nullptr)
     {
-        GameImage color, depth, moving, destination, normals, native, specular, reflected;
+        GameImage color, depth, moving, destination, normals, native, specular, reflected, ambient;
         std::array<GameImage, fsr_link::LightingTextures> lightingImages{};
         if (!GetGameImage(scene, color) || !GetGameImage(packedDepth, depth) || (target && !GetGameImage(target, destination)) ||
             (objectMotion && !GetGameImage(objectMotion, moving)) ||
             (reflectionNormals && !GetGameImage(reflectionNormals, normals)) ||
             (reflectionSpecular && !GetGameImage(reflectionSpecular, specular)) ||
             (reflectionSource && !GetGameImage(reflectionSource, reflected)) ||
+            (ambientColor && !GetGameImage(ambientColor, ambient)) ||
             (nativeColor && !GetGameImage(nativeColor, native))) {
             return Fail("game-image-lookup");
         }
@@ -297,6 +299,7 @@ public:
             (reflectionNormals && !Matches(normals, width_, height_)) ||
             (reflectionSpecular && !Matches(specular, width_, height_)) ||
             (reflectionSource && !Matches(reflected, width_, height_)) ||
+            (ambientColor && !Matches(ambient, width_, height_)) ||
             (nativeColor && !Matches(native, width_, height_)) || (target && !Matches(destination, outputWidth_, outputHeight_))) {
             result = static_cast<int>(color.info.format) * 1000 + static_cast<int>(depth.info.format);
             return Fail("game-image-format");
@@ -325,6 +328,7 @@ public:
         if (reflectionSpecular) shareInput(specular, fsr_link::ReflectionSpecular);
         if (reflectionSource) shareInput(reflected, fsr_link::ReflectionSource);
         if (nativeColor) shareInput(native, fsr_link::NativeColor);
+        if (ambientColor) shareInput(ambient, fsr_link::AmbientColor);
         vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
             0, nullptr, count, before);
         const VkImageCopy inputCopy = FullCopy(width_, height_);
@@ -351,6 +355,10 @@ public:
         if (nativeColor) {
             vk_.vkCmdCopyImage(inputs, native.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 images_[fsr_link::NativeColor].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inputCopy);
+        }
+        if (ambientColor) {
+            vk_.vkCmdCopyImage(inputs, ambient.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                images_[fsr_link::AmbientColor].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inputCopy);
         }
         vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
             0, nullptr, count, after);

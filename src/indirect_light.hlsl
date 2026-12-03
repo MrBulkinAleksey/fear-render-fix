@@ -345,23 +345,9 @@ float4 IndirectLight(float2 uv : TEXCOORD0) : COLOR0
         // The DXR bounce is HDR light (rt_trace.hlsl reads the scene through UnpackHdr): added to the scene unpacked
         // the same way and packed back, so a bright bounce rolls off instead of clipping and an untouched pixel stays
         // exactly as it was
-        const float3 incoming = min(bounce, 64.0);
-        const float lowest = min(incoming.r, min(incoming.g, incoming.b));
-        const float peak = max(incoming.r, max(incoming.g, incoming.b));
-        const float saturation = (peak - lowest) / max(peak, 1e-4);
-        // The bounce buffer already sees coloured glows from the lit scene, even where no emissive map was captured.
-        // Give strong colour its own gain before tinting it by the receiver.
-        const float3 colored = (incoming - lowest) * smoothstep(0.25, 0.60, saturation);
-        const float3 response = receiver * Settings.y * fade;
-        const float glowGain = 6.0, glowLimit = 0.012;
-        float3 glow = colored * response;
-        const float glowPeak = max(glow.r, max(glow.g, glow.b));
-        // Bound the light exempt from ambient subtraction. The weak vending glow fits within this range.
-        glow *= min(1, glowLimit / max(glowGain * glowPeak, 1e-4));
-        float3 added = incoming * response - glow;
-        // The game's ambient already stands in for the rest of the bounce. Keep its subtraction out of the glow.
+        float3 added = min(bounce, 64.0) * receiver * Settings.y * fade;
+        // The game's ambient already stands in for some of the bounce. Emitter gain is applied at the ray hit.
         if (Ambient.x > 0) added = max(added - Ambient.x * UnpackHdr(tex2Dlod(AmbientOnly, float4(uv, 0, 0)).rgb), 0);
-        added += glow * glowGain;
         float3 lit = UnpackHdr(base.rgb) * darken + added;
         return float4(PackHdr(lit), base.a);
     }
