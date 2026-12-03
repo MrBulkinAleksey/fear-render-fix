@@ -329,7 +329,7 @@ bool skinScatterMask = false;     // debug view: skin in red, the rest dimmed
 float indirectLightStrength = 8.0f;
 // [RayTracing] BounceStrength: the DXR bounce's in the composite. It is HDR light matched to the screen's brightness,
 // so near 1 is the physical amount; [Lighting] IndirectLight stays for the much dimmer screen-space bounce
-float rtBounceStrength = 2.0f;
+float rtBounceStrength = 0.5f;
 // The indirect light's trace: rays marched through the depth (IndirectRayTrace) or taps around the pixel (IndirectTrace)
 bool indirectRays = true;
 float indirectRayLength = 300.0f;    // game units (100 = 1 m)
@@ -7012,7 +7012,7 @@ DWORD WINAPI Initialize(void* self)
             const float value = std::wcstof(radius, nullptr);
             if (std::isfinite(value)) rtLightRadius = std::clamp(value, 0.0f, 100000.0f);
             light_scan::autoScan = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LightScan", 0, path) != 0;
-            GetPrivateProfileStringW(L"RayTracing", L"BounceStrength", L"2", radius, 32, path);
+            GetPrivateProfileStringW(L"RayTracing", L"BounceStrength", L"0.5", radius, 32, path);
             const float strength = std::wcstof(radius, nullptr);
             if (std::isfinite(strength)) rtBounceStrength = std::clamp(strength, 0.0f, 16.0f);
             Log("status stage=rt-bounce strength=%.3f", rtBounceStrength);
