@@ -7397,6 +7397,76 @@ void WINAPI OnD3D9On12Device(IDirect3DDevice9* device)
     InstallDeviceHooks(device->lpVtbl, nullptr);
 }
 
+// The Steam FEAR renderer's device and its calls to the BeginScene and Present helpers.
+constexpr std::uintptr_t NativeRendererDevice = 0x176ff0;
+constexpr std::uintptr_t NativeBeginSceneCall = 0x0f3b37;
+constexpr std::uintptr_t NativePresentCall = 0x0f3d51;
+constexpr std::uintptr_t NativeBeginScene = 0x0f8640;
+constexpr std::uintptr_t NativePresent = 0x0f8730;
+bool (__cdecl* gameBeginScene)() = nullptr;
+IDirect3DDevice9** gameRendererDevice = nullptr;
+
+bool __cdecl ObserveGameBeginScene()
+{
+    const bool begun = gameBeginScene();
+    if (begun) {
+        auto* device = *gameRendererDevice;
+        if (device && device->lpVtbl->Present != ObservePresent) InstallDeviceHooks(device->lpVtbl, nullptr);
+    }
+    return begun;
+}
+
+HRESULT __fastcall ObserveGamePresent(IDirect3DDevice9** rendererDevice, void*)
+{
+    auto* device = *rendererDevice;
+    if (!device) return D3DERR_INVALIDCALL;
+    if (device->lpVtbl->Present != ObservePresent) InstallDeviceHooks(device->lpVtbl, nullptr);
+    return ObservePresent(device, nullptr, nullptr, nullptr, nullptr);
+}
+
+bool RedirectGameCall(std::uint8_t* instruction, std::uintptr_t replacement)
+{
+    DWORD protection;
+    if (!VirtualProtect(instruction, 5, PAGE_EXECUTE_READWRITE, &protection)) return false;
+    const auto displacement = static_cast<std::uint32_t>(replacement - reinterpret_cast<std::uintptr_t>(instruction + 5));
+    std::memcpy(instruction + 1, &displacement, sizeof(displacement));
+    FlushInstructionCache(GetCurrentProcess(), instruction, 5);
+    DWORD ignored;
+    VirtualProtect(instruction, 5, protection, &ignored);
+    return true;
+}
+
+void HookNativeRendererCalls()
+{
+    auto* image = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
+    std::uint32_t imageSize = 0;
+    if (reinterpret_cast<std::uintptr_t>(image) == 0x400000) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew >= static_cast<LONG>(sizeof(*dos)) &&
+            dos->e_lfanew <= 0x1000 - static_cast<LONG>(sizeof(IMAGE_NT_HEADERS))) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) imageSize = nt->OptionalHeader.SizeOfImage;
+        }
+    }
+    constexpr std::uint8_t beginCall[]{0xe8, 0x04, 0x4b, 0x00, 0x00};
+    constexpr std::uint8_t presentCall[]{0xb9, 0xf0, 0x6f, 0x57, 0x00, 0xe8, 0xda, 0x49, 0x00, 0x00};
+    constexpr std::uint8_t beginCode[]{0xa0, 0x40, 0x71, 0x57, 0x00, 0x84, 0xc0, 0x75, 0x1e, 0xa1, 0xf0, 0x6f, 0x57, 0x00};
+    constexpr std::uint8_t presentCode[]{0x8b, 0x01, 0x8b, 0x08, 0x6a, 0x00, 0x6a, 0x00, 0x6a, 0x00, 0x6a, 0x00, 0x50, 0xff, 0x51, 0x44, 0xc3};
+    if (imageSize != 0x19d000 ||
+        std::memcmp(image + NativeBeginSceneCall, beginCall, sizeof(beginCall)) != 0 ||
+        std::memcmp(image + NativePresentCall - 5, presentCall, sizeof(presentCall)) != 0 ||
+        std::memcmp(image + NativeBeginScene, beginCode, sizeof(beginCode)) != 0 ||
+        std::memcmp(image + NativePresent, presentCode, sizeof(presentCode)) != 0) {
+        Log("error stage=d3d9on12-renderer-hooks reason=unsupported-executable");
+        return;
+    }
+    gameBeginScene = reinterpret_cast<decltype(gameBeginScene)>(image + NativeBeginScene);
+    gameRendererDevice = reinterpret_cast<IDirect3DDevice9**>(image + NativeRendererDevice);
+    const bool begin = RedirectGameCall(image + NativeBeginSceneCall, reinterpret_cast<std::uintptr_t>(&ObserveGameBeginScene));
+    const bool present = RedirectGameCall(image + NativePresentCall, reinterpret_cast<std::uintptr_t>(&ObserveGamePresent));
+    Log("%s stage=d3d9on12-renderer-hooks begin_scene=%d present=%d", begin && present ? "status" : "error", begin, present);
+}
+
 DWORD WINAPI Initialize(void* self)
 {
     wchar_t path[MAX_PATH];
@@ -7595,6 +7665,7 @@ DWORD WINAPI Initialize(void* self)
     if (registerDeviceObserver) {
         Log("status stage=d3d9on12-observer backend_probe=%d", backendProbe.enabled);
         registerDeviceObserver(OnD3D9On12Device);
+        if (backendProbe.enabled) HookNativeRendererCalls();
     } else {
         HookDxvkDevice(d3d9);
     }
