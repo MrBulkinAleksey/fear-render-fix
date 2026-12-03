@@ -925,6 +925,28 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 forward = (position - eye) / distance;
     const bool observeRadiance = (wantReflection || wantBounce) && (colorInputs & 1u) && anchor &&
         ((cell.x & 1) | ((cell.y & 1) << 1)) == (frame & 3);
+    // A quarter of the texels a frame look for lamps the game left out although this surface is in their reach
+    const bool countLamps = wantLampLight != 0 && lightCount != 0 && anchor && ((cell.x + cell.y * 3 + frame) & 3) == 0;
+    const float viewDepth = dot(worldToClip[3], float4(position, 1));
+    // Whether the receiver reflects, before the view ray: on the reflections' full grid most texels are walls and floors
+    // that do not, and a texel with nothing else to do (no occlusion or bounce in this call, no observation, no lamp
+    // count) leaves without tracing it
+    float3 shading = 0, specColor = 0;
+    float specGloss = 1;
+    bool reflective = false;
+    if (wantReflection != 0) {
+        shading = ReflectionNormal(pixel, normal);
+        float4 spec = 1;
+        [branch] if (reflectionNormalMode) spec = reflectionSpecular[pixel];
+        specColor = reflectionNormalMode == 2 ? DecodeSrgb(spec.rgb) : spec.rgb;
+        specGloss = spec.a;
+        reflective = viewDepth > 0 && viewDepth <= 65504 && dot(shading, shading) > 0.5 && dot(-forward, shading) > 0 &&
+            max(specColor.r, max(specColor.g, specColor.b)) >= 0.02;
+    }
+    if (view != 3 && wantOcclusion == 0 && wantBounce == 0 && !reflective && !observeRadiance && !countLamps) {
+        ClearTrace(id.xy);
+        return;
+    }
     HitSurface primary;
     float hit;
     {
@@ -953,22 +975,14 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 bitangent = cross(normal, tangent);
     const float3 origin = surface + normal * (onScene ? bias : bias + 0.01 * distance);
 
-    // A quarter of the texels a frame look for lamps the game left out although this surface is in their reach
-    if (wantLampLight != 0 && lightCount != 0 && anchor && ((cell.x + cell.y * 3 + frame) & 3) == 0) CountLampReceivers(surface, normal);
+    if (countLamps) CountLampReceivers(surface, normal);
 
     uint rotationState = Hash(id.x * 1973 + id.y * 9277 + 1);
-    const float viewDepth = dot(worldToClip[3], float4(position, 1));
     if (wantReflection != 0) {
-        const float3 shading = ReflectionNormal(pixel, normal);
-        float4 spec = 1;
-        [branch] if (reflectionNormalMode) spec = reflectionSpecular[pixel];
-        const float3 specColor = reflectionNormalMode == 2 ? DecodeSrgb(spec.rgb) : spec.rgb;
-        const bool reflective = viewDepth > 0 && viewDepth <= 65504 && dot(shading, shading) > 0.5 && dot(-forward, shading) > 0 &&
-            max(specColor.r, max(specColor.g, specColor.b)) >= 0.02;
         reflectionRaw[id.xy] = 0;
         reflectionGuide[id.xy] = 0;
         if (reflective) {
-            const float rough = reflectionNormalMode ? MaterialRoughness(spec.a) : 0;
+            const float rough = reflectionNormalMode ? MaterialRoughness(specGloss) : 0;
             // Match the SSR ray at the seam. Roughness changes the hit footprint and receiver filter.
             RayDesc ray;
             ray.Origin = origin;
@@ -979,7 +993,6 @@ void Trace(uint3 id : SV_DispatchThreadID)
             float3 reflection = 0;
             const float cosine = dot(ray.Direction, shading);
             // No masking term: the composite's Fresnel and roughness fade already stand for it, as they do for SSR
-            // The hit's light is averaged over the full lobe's width there, as SSR averages its hit
             // The hit's light over a third of the lobe's width (LightAt keeps at least a pixel either way): the full width
             // smeared the floor next to the sharp screen reflection, none left each half-size texel's hit snapping between
             // screen pixels with FSR's shift, a noise the history took long to settle
