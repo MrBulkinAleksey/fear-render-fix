@@ -67,8 +67,10 @@ inline std::size_t NativeReflectionMix(std::span<const DWORD> source, int sample
     return mix;
 }
 
+// defaultSpecular: the specular map bound is a white placeholder (see diagnostics.cpp GBufferDraw), so oC3 gets the
+// default material as for a shader without a specular map
 inline std::vector<DWORD> Link(std::span<const DWORD> source, const shader_bytecode::Metadata& material, float albedoMark,
-    bool reflections, bool replaceNative = false)
+    bool reflections, bool replaceNative = false, bool defaultSpecular = false)
 {
     constexpr DWORD Version = 0xffff0300, End = 0xffff;
     if (source.size() < 2 || source[0] != Version || material.diffuseSampler < 0) return {};
@@ -199,6 +201,7 @@ inline std::vector<DWORD> Link(std::span<const DWORD> source, const shader_bytec
     };
     const DWORD temp = frame ? scratch(frame) : 0;
     if (temp >= 32) return {};
+    if (defaultSpecular) specularSite = 0;
     const bool fullSpecular = specularSite && ((source[specularSite + 1] >> 16) & 0xf) == 0xf;
     const DWORD specularTemp = specularSite && !fullSpecular ? scratch(specularSite) : 32;
     if (specularTemp >= 32 && !fullSpecular) specularSite = 0;
@@ -280,27 +283,28 @@ public:
 
     // A skinned model's draw gets its own copy, which marks its albedo with SkinnedMark
     IDirect3DPixelShader9* Get(IDirect3DDevice9* device, IDirect3DPixelShader9* source, const shader_bytecode::Metadata& metadata,
-        bool skinned, bool reflections, bool replaceNative)
+        bool skinned, bool reflections, bool replaceNative, bool defaultSpecular = false)
     {
         if (device != device_) {
             Reset();
             device_ = device;
         }
-        auto [entry, inserted] = patches_.try_emplace(std::tuple{metadata.hash, skinned, reflections, replaceNative}, nullptr);
+        auto [entry, inserted] = patches_.try_emplace(std::tuple{metadata.hash, skinned, reflections, replaceNative, defaultSpecular},
+            nullptr);
         if (!inserted) return entry->second;
         UINT size = 0;
         if (FAILED(IDirect3DPixelShader9_GetFunction(source, nullptr, &size)) || !size || size > 65536 || size % sizeof(DWORD))
             return nullptr;
         std::vector<DWORD> original(size / sizeof(DWORD));
         if (FAILED(IDirect3DPixelShader9_GetFunction(source, original.data(), &size))) return nullptr;
-        const auto patched = Link(original, metadata, skinned ? SkinnedMark : 1.0f, reflections, replaceNative);
+        const auto patched = Link(original, metadata, skinned ? SkinnedMark : 1.0f, reflections, replaceNative, defaultSpecular);
         if (patched.empty() || FAILED(IDirect3DDevice9_CreatePixelShader(device, patched.data(), &entry->second)))
             entry->second = nullptr;
         return entry->second;
     }
 
 private:
-    std::map<std::tuple<std::uint64_t, bool, bool, bool>, IDirect3DPixelShader9*> patches_;
+    std::map<std::tuple<std::uint64_t, bool, bool, bool, bool>, IDirect3DPixelShader9*> patches_;
     IDirect3DDevice9* device_ = nullptr;
 };
 

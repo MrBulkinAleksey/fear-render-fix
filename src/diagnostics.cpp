@@ -2975,8 +2975,32 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
     IDirect3DVertexShader9* vertex = nullptr;
     const bool skinned = SUCCEEDED(IDirect3DDevice9_GetVertexShader(device, &vertex)) && vertex && LookupShader(vertex).skinned;
     // After the targets: making them anew forgets the shader copies too
+    // A white specular map with full alpha is the placeholder FEAR binds to a material without its own (a cardboard box
+    // had white FFFFFD at alpha 1, beside one with its real map at 0x32 and 0.4): Sikkmod's roughness falls with the
+    // map's level, so the box became a mirror of the room. Such a map gets the default material, as a shader without one
+    bool defaultSpecular = false;
+    if (reflections && metadata.specularSampler >= 0) {
+        IDirect3DBaseTexture9* texture = nullptr;
+        if (SUCCEEDED(IDirect3DDevice9_GetTexture(device, metadata.specularSampler, &texture)) && texture) {
+            bool fresh = false;
+            if (const auto* measured = detailScores.Get(texture, fresh); measured && measured->readable) {
+                defaultSpecular = measured->shine >= 0.9f && measured->gloss >= 0.98f;
+                static unsigned logged = 0;
+                if (fresh && defaultSpecular && logged < 32) {
+                    ++logged;
+                    D3DSURFACE_DESC level{};
+                    if (IDirect3DBaseTexture9_GetType(texture) == D3DRTYPE_TEXTURE)
+                        IDirect3DTexture9_GetLevelDesc(reinterpret_cast<IDirect3DTexture9*>(texture), 0, &level);
+                    Log("status stage=gbuffer-white-specular texture=%p size=%ux%u format=0x%08X shine=%.3f gloss=%.3f shader=0x%016llX",
+                        static_cast<void*>(texture), level.Width, level.Height, unsigned(level.Format), measured->shine,
+                        measured->gloss, static_cast<unsigned long long>(metadata.hash));
+                }
+            }
+            IDirect3DBaseTexture9_Release(texture);
+        }
+    }
     auto* patched = g.shaders.Get(device, shader, metadata, skinned, reflections,
-        replaceNative && metadata.reflectionSceneSampler >= 0);
+        replaceNative && metadata.reflectionSceneSampler >= 0, defaultSpecular);
     if (!patched) {
         static std::array<std::uint64_t, 16> logged{};
         const std::uint64_t key = metadata.hash ^ (skinned ? 1 : 0);
