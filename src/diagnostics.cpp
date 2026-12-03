@@ -31,6 +31,7 @@
 #include "light_scan.hpp"
 #include "material_filtering.hpp"
 #include "object_motion.hpp"
+#include "process_memory.hpp"
 #include "reflection_filter.hpp"
 #include "rt_link.hpp"
 #include "rt_color.hpp"
@@ -5439,7 +5440,11 @@ struct RtLink {
     std::vector<Body> bodies;
     std::uint64_t bodySerial = 0;
     unsigned skinKept = 0;
-    std::unordered_map<std::uint64_t, rt_scene::SkinnedMesh> skinMeshes; // a piece's unposed mesh, by its geometry key
+    struct SkinMesh {
+        rt_scene::SkinnedMesh mesh;
+        std::vector<std::uint64_t> idlePoseKeys;
+    };
+    std::unordered_map<std::uint64_t, SkinMesh> skinMeshes; // by geometry key
     std::vector<std::uint32_t> freeLightSlots;
     std::uint32_t nextLightSlot = 1, lightGeneration = 0;
     unsigned engineGeneration = 0, engineEpoch = 0;
@@ -5671,8 +5676,7 @@ void CacheRtEmitters(const rt_scene::Instance& instance, std::uint64_t key, cons
     std::partial_sort(triangles.begin(), triangles.begin() + kept, triangles.end(), [](const auto& a, const auto& b) {
         return EmitterArea(a) * a.power > EmitterArea(b) * b.power;
     });
-    triangles.resize(kept);
-    if (kept) rtLink.emissiveGeometry.emplace(key, std::move(triangles));
+    if (kept) rtLink.emissiveGeometry.try_emplace(key, triangles.begin(), triangles.begin() + kept);
 }
 
 const RtLink::MaterialRange* RtMaterialFor(const rt_scene::Instance& instance)
@@ -6265,6 +6269,7 @@ void RtWritePayload()
         ++rtLink.epochs;
         rtLink.sent.clear();
         rtLink.bodies.clear();
+        rtLink.bodySerial = 0;
         rtLink.skinMeshes.clear();
         rtLink.level.clear();
         rtLink.alphaTextures.clear();
@@ -6420,7 +6425,14 @@ void RtWritePayload()
                 if (bodies.size() >= 512) continue;
                 RtLink::Body fresh;
                 fresh.key = key;
-                fresh.dynamicKey = (key ^ (++rtLink.bodySerial * 0x9e3779b97f4a7c15ull)) | 1;
+                auto& idleKeys = rtLink.skinMeshes[key].idlePoseKeys;
+                if (idleKeys.empty()) {
+                    fresh.dynamicKey = (key ^ (++rtLink.bodySerial * 0x9e3779b97f4a7c15ull)) | 1;
+                } else {
+                    // This mesh already has a surface and UVs for the key. Its new body must send a fresh pose.
+                    fresh.dynamicKey = idleKeys.back();
+                    idleKeys.pop_back();
+                }
                 bodies.push_back(fresh);
                 match = std::ptrdiff_t(bodies.size() - 1);
             }
@@ -6445,7 +6457,7 @@ void RtWritePayload()
                 ++rtLink.skinReused;
                 continue;
             }
-            auto& mesh = rtLink.skinMeshes[key];
+            auto& mesh = rtLink.skinMeshes[key].mesh;
             if (!mesh.valid && !mesh.indices.empty()) { // built before and failed: not again this epoch
                 ++rtLink.skinExtract;
                 continue;
@@ -6548,16 +6560,22 @@ void RtWritePayload()
         const auto& depth = propDepth;
         std::erase_if(rtLink.bodies, [&](auto& body) {
             if (body.lastFrame == payload) return false;
-            if (body.own) return true;
-            if (body.still < BodyRestPayloads || !body.lastPose) return payload - body.lastFrame > 5;
-            bool known = false;
-            if (depth.ready && body.lastDepthFrame < depth.readyFrame &&
-                SightedInDepth({body.instance.objectToWorld[0][3], body.instance.objectToWorld[1][3], body.instance.objectToWorld[2][3]}, known) &&
-                ++body.missed >= BodyMissFrames)
-                return true;
-            place(body.instance, body.dynamicKey);
-            ++rtLink.skinKept;
-            return false;
+            if (!body.own) {
+                if (body.still >= BodyRestPayloads && body.lastPose) {
+                    bool known = false;
+                    if (!depth.ready || body.lastDepthFrame >= depth.readyFrame ||
+                        !SightedInDepth({body.instance.objectToWorld[0][3], body.instance.objectToWorld[1][3],
+                            body.instance.objectToWorld[2][3]}, known) || ++body.missed < BodyMissFrames) {
+                        place(body.instance, body.dynamicKey);
+                        ++rtLink.skinKept;
+                        return false;
+                    }
+                } else if (payload - body.lastFrame <= 5) {
+                    return false;
+                }
+            }
+            rtLink.skinMeshes.at(body.key).idlePoseKeys.push_back(body.dynamicKey);
+            return true;
         });
     }
     for (const auto& [sourceKey, instance] : rtLink.level) {
@@ -7190,6 +7208,23 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
 
 void RtSceneEndFrame()
 {
+    const ULONGLONG now = GetTickCount64();
+    static ULONGLONG lastMemoryLog = 0;
+    static unsigned framesSinceMemoryLog = 0;
+    ++framesSinceMemoryLog;
+    if (!lastMemoryLog || now - lastMemoryLog >= 10000) {
+        const auto memory = process_memory::Read();
+        std::size_t alphaBytes = 0;
+        for (const auto& entry : rtLink.alphaTextures) alphaBytes += entry.second.image.texels.capacity();
+        const double fps = lastMemoryLog ? framesSinceMemoryLog * 1000.0 / double(now - lastMemoryLog) : 0.0;
+        Log("status stage=memory process=fear pid=%lu private_mib=%.1f working_set_mib=%.1f handles=%lu fps=%.1f "
+            "epoch=%u pose_slots=%llu alpha_cache_mib=%.1f color_cache_mib=%.1f",
+            GetCurrentProcessId(), memory.privateMiB, memory.workingSetMiB, memory.handles, fps, rtLink.epoch,
+            static_cast<unsigned long long>(rtLink.bodySerial), double(alphaBytes) / process_memory::BytesPerMiB,
+            double(rtLink.textureCacheBytes) / process_memory::BytesPerMiB);
+        lastMemoryLog = now;
+        framesSinceMemoryLog = 0;
+    }
     if (!buffer_census::copyBuffers) return;
     fsr_live::Matrix clipToWorld{};
     bool camera = false;
@@ -7252,7 +7287,6 @@ void RtSceneEndFrame()
     rtGather.last = rtGather.frame.Finish(buffer_census::store, camera ? &clipToWorld : nullptr);
     ++rtGather.frames;
 
-    const ULONGLONG now = GetTickCount64();
     if (now - rtGather.lastLog < 10000 || !rtGather.depthDraws) return;
     rtGather.lastLog = now;
     rtGather.sampleNext = true;

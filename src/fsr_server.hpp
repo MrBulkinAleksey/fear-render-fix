@@ -43,6 +43,7 @@ public:
             CreatePipelines();
             StartScene();
             Respond(serial, true, "%s", adapterName_);
+            LogMemory();
         } catch (const std::exception& error) {
             Log("Start failed: %s", error.what());
             Respond(serial, false, "%s", error.what());
@@ -84,6 +85,7 @@ public:
                 if (command == fsr_link::Command::Evaluate || command == fsr_link::Command::TraceDiffuse) LetGo(shared_->fenceValue);
                 Respond(serial, false, "%s", error.what());
             }
+            LogMemory();
         }
         Log("Stopped after %llu frames", static_cast<unsigned long long>(frames_));
         return 0;
@@ -168,6 +170,8 @@ private:
     }
 
     ComPtr<ID3D12Device> device_;
+    ComPtr<IDXGIAdapter3> memoryAdapter_;
+    ULONGLONG lastMemoryLog_ = 0;
     ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<ID3D12CommandAllocator> allocators_[Slots];
     ComPtr<ID3D12GraphicsCommandList> list_;
@@ -264,6 +268,25 @@ private:
         std::fflush(stdout);
     }
 
+    void LogMemory()
+    {
+        const auto now = GetTickCount64();
+        if (lastMemoryLog_ && now - lastMemoryLog_ < 10000) return;
+        lastMemoryLog_ = now;
+        const auto memory = process_memory::Read();
+        DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonLocal{};
+        const bool haveLocal = memoryAdapter_ &&
+            SUCCEEDED(memoryAdapter_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local));
+        const bool haveNonLocal = memoryAdapter_ &&
+            SUCCEEDED(memoryAdapter_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocal));
+        constexpr double mib = process_memory::BytesPerMiB;
+        Log("status stage=memory process=helper pid=%lu private_mib=%.1f working_set_mib=%.1f handles=%lu "
+            "gpu_local_mib=%.1f gpu_local_budget_mib=%.1f gpu_non_local_mib=%.1f gpu_non_local_budget_mib=%.1f",
+            GetCurrentProcessId(), memory.privateMiB, memory.workingSetMiB, memory.handles,
+            haveLocal ? double(local.CurrentUsage) / mib : -1.0, haveLocal ? double(local.Budget) / mib : -1.0,
+            haveNonLocal ? double(nonLocal.CurrentUsage) / mib : -1.0, haveNonLocal ? double(nonLocal.Budget) / mib : -1.0);
+    }
+
     void Respond(std::uint32_t serial, bool ok, const char* format, ...)
     {
         va_list args;
@@ -283,6 +306,7 @@ private:
         const LUID luid{shared_->adapterLuidLow, shared_->adapterLuidHigh};
         ComPtr<IDXGIAdapter1> adapter;
         Check(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(adapter.GetAddressOf())), "Find the game's adapter");
+        adapter.As(&memoryAdapter_);
         DXGI_ADAPTER_DESC1 description{};
         adapter->GetDesc1(&description);
         std::snprintf(adapterName_, sizeof(adapterName_), "%ls", description.Description);
