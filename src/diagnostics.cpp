@@ -7279,20 +7279,21 @@ void BufferCensusTick()
     Log("status stage=buffer-census fvf_vertex_buffers=%u", fvfBuffers.load(std::memory_order_relaxed));
 }
 
-IDirect3DDevice9Vtbl* GetDeviceTable(HMODULE d3d9, IDirect3D9Vtbl*& d3dTable)
+void InstallDeviceHooks(IDirect3DDevice9Vtbl* table, IDirect3D9Vtbl* d3dTable);
+
+void HookDxvkDevice(HMODULE d3d9)
 {
     auto createD3d = reinterpret_cast<IDirect3D9* (WINAPI*)(UINT)>(GetProcAddress(d3d9, "Direct3DCreate9"));
-    if (!createD3d) return nullptr;
+    if (!createD3d) return;
     IDirect3D9* d3d = createD3d(D3D_SDK_VERSION);
-    if (!d3d) return nullptr;
-    d3dTable = d3d->lpVtbl;
+    if (!d3d) return;
 
     // DXVK shares the COM table between devices. A hidden device finds it even if FEAR has already created its device.
     HWND window = CreateWindowExW(0, L"STATIC", L"FEAR Render Diagnostics", WS_POPUP,
         0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!window) {
         IDirect3D9_Release(d3d);
-        return nullptr;
+        return;
     }
     D3DPRESENT_PARAMETERS params{};
     params.BackBufferWidth = 64;
@@ -7304,15 +7305,67 @@ IDirect3DDevice9Vtbl* GetDeviceTable(HMODULE d3d9, IDirect3D9Vtbl*& d3dTable)
     IDirect3DDevice9* device = nullptr;
     HRESULT result = IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
         D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE, &params, &device);
-    IDirect3DDevice9Vtbl* table = nullptr;
     if (SUCCEEDED(result) && device) {
-        table = device->lpVtbl;
+        InstallDeviceHooks(device->lpVtbl, d3d->lpVtbl);
         IDirect3DDevice9_Release(device);
+    } else {
+        Log("error stage=create-probe hresult=0x%08X", unsigned(result));
     }
     DestroyWindow(window);
     IDirect3D9_Release(d3d);
-    if (!table) Log("error stage=create-probe hresult=0x%08X", unsigned(result));
-    return table;
+}
+
+void InstallDeviceHooks(IDirect3DDevice9Vtbl* table, IDirect3D9Vtbl* d3dTable)
+{
+    AcquireSRWLockExclusive(&captureLock);
+    static bool installed = false;
+    if (installed && table->Present == ObservePresent) {
+        ReleaseSRWLockExclusive(&captureLock);
+        return;
+    }
+    if (installed && std::memcmp(&original, table, sizeof(original)) != 0) {
+        Log("error stage=device-hooks reason=different-device-vtable");
+        ReleaseSRWLockExclusive(&captureLock);
+        return;
+    }
+    if (!installed) {
+        original = *table;
+        installed = true;
+    }
+    const bool reset = InstallHook(table->Reset, original.Reset, ObserveReset);
+    const bool backBuffer = InstallHook(table->GetBackBuffer, original.GetBackBuffer, ObserveGetBackBuffer);
+    const bool getTarget = InstallHook(table->GetRenderTarget, original.GetRenderTarget, ObserveGetRenderTarget);
+    bool create = false;
+    if (d3dTable) {
+        originalD3d = *d3dTable;
+        create = InstallHook(d3dTable->CreateDevice, originalD3d.CreateDevice, ObserveCreateDevice);
+    }
+    Log("status stage=scale-hooks create_device=%d reset=%d get_back_buffer=%d get_render_target=%d", create, reset, backBuffer, getTarget);
+    const bool rt = InstallHook(table->SetRenderTarget, original.SetRenderTarget, ObserveRenderTarget);
+    const bool depth = InstallHook(table->SetDepthStencilSurface, original.SetDepthStencilSurface, ObserveDepthStencil);
+    const bool texture = InstallHook(table->SetTexture, original.SetTexture, ObserveTexture);
+    const bool copy = InstallHook(table->StretchRect, original.StretchRect, ObserveCopy);
+    const bool draw = InstallHook(table->DrawPrimitive, original.DrawPrimitive, ObserveDrawPrimitive);
+    const bool indexed = InstallHook(table->DrawIndexedPrimitive, original.DrawIndexedPrimitive, ObserveDrawIndexedPrimitive);
+    const bool up = InstallHook(table->DrawPrimitiveUP, original.DrawPrimitiveUP, ObserveDrawPrimitiveUP);
+    const bool indexedUp = InstallHook(table->DrawIndexedPrimitiveUP, original.DrawIndexedPrimitiveUP, ObserveDrawIndexedPrimitiveUP);
+    const bool end = InstallHook(table->EndScene, original.EndScene, ObserveEndScene);
+    const bool clear = InstallHook(table->Clear, original.Clear, ObserveClear);
+    Log("status stage=clear-hook installed=%d", clear);
+    const bool vertexBuffers = InstallHook(table->CreateVertexBuffer, original.CreateVertexBuffer, ObserveCreateVertexBuffer);
+    const bool indexBuffers = InstallHook(table->CreateIndexBuffer, original.CreateIndexBuffer, ObserveCreateIndexBuffer);
+    Log("status stage=buffer-census-hooks vertex=%d index=%d", vertexBuffers, indexBuffers);
+    const bool present = InstallHook(table->Present, original.Present, ObservePresent);
+    Log("status stage=hooks render_target=%d depth=%d texture=%d copy=%d present=%d endscene=%d",
+        rt, depth, texture, copy, present, end);
+    Log("status stage=draw-hooks draw=%d indexed=%d up=%d indexed_up=%d", draw, indexed, up, indexedUp);
+    ReleaseSRWLockExclusive(&captureLock);
+}
+
+void WINAPI OnD3D9On12Device(IDirect3DDevice9* device)
+{
+    Log("status stage=d3d9on12-game-device");
+    InstallDeviceHooks(device->lpVtbl, nullptr);
 }
 
 DWORD WINAPI Initialize(void* self)
@@ -7340,12 +7393,9 @@ DWORD WINAPI Initialize(void* self)
         return 0;
     }
 
-    IDirect3D9Vtbl* d3dTable = nullptr;
-    IDirect3DDevice9Vtbl* table = GetDeviceTable(d3d9, d3dTable);
-    if (!table) {
-        FreeLibrary(d3d9);
-        return 0;
-    }
+    using RegisterDeviceObserver = void (WINAPI*)(decltype(&OnD3D9On12Device));
+    auto registerDeviceObserver = reinterpret_cast<RegisterDeviceObserver>(
+        GetProcAddress(d3d9, "FearObserveD3D9On12Devices"));
     HMODULE pinned;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
         reinterpret_cast<LPCWSTR>(&Initialize), &pinned)) {
@@ -7513,33 +7563,12 @@ DWORD WINAPI Initialize(void* self)
             indirectLightEnabled, indirectLightStrength, reflectionFilterEnabled);
     }
 
-    AcquireSRWLockExclusive(&captureLock);
-    original = *table;
-    originalD3d = *d3dTable;
-    const bool reset = InstallHook(table->Reset, original.Reset, ObserveReset);
-    const bool backBuffer = InstallHook(table->GetBackBuffer, original.GetBackBuffer, ObserveGetBackBuffer);
-    const bool getTarget = InstallHook(table->GetRenderTarget, original.GetRenderTarget, ObserveGetRenderTarget);
-    const bool create = InstallHook(d3dTable->CreateDevice, originalD3d.CreateDevice, ObserveCreateDevice);
-    Log("status stage=scale-hooks create_device=%d reset=%d get_back_buffer=%d get_render_target=%d", create, reset, backBuffer, getTarget);
-    const bool rt = InstallHook(table->SetRenderTarget, original.SetRenderTarget, ObserveRenderTarget);
-    const bool depth = InstallHook(table->SetDepthStencilSurface, original.SetDepthStencilSurface, ObserveDepthStencil);
-    const bool texture = InstallHook(table->SetTexture, original.SetTexture, ObserveTexture);
-    const bool copy = InstallHook(table->StretchRect, original.StretchRect, ObserveCopy);
-    const bool draw = InstallHook(table->DrawPrimitive, original.DrawPrimitive, ObserveDrawPrimitive);
-    const bool indexed = InstallHook(table->DrawIndexedPrimitive, original.DrawIndexedPrimitive, ObserveDrawIndexedPrimitive);
-    const bool up = InstallHook(table->DrawPrimitiveUP, original.DrawPrimitiveUP, ObserveDrawPrimitiveUP);
-    const bool indexedUp = InstallHook(table->DrawIndexedPrimitiveUP, original.DrawIndexedPrimitiveUP, ObserveDrawIndexedPrimitiveUP);
-    const bool end = InstallHook(table->EndScene, original.EndScene, ObserveEndScene);
-    const bool clear = InstallHook(table->Clear, original.Clear, ObserveClear);
-    Log("status stage=clear-hook installed=%d", clear);
-    const bool vertexBuffers = InstallHook(table->CreateVertexBuffer, original.CreateVertexBuffer, ObserveCreateVertexBuffer);
-    const bool indexBuffers = InstallHook(table->CreateIndexBuffer, original.CreateIndexBuffer, ObserveCreateIndexBuffer);
-    Log("status stage=buffer-census-hooks vertex=%d index=%d", vertexBuffers, indexBuffers);
-    const bool present = InstallHook(table->Present, original.Present, ObservePresent);
-    Log("status stage=hooks render_target=%d depth=%d texture=%d copy=%d present=%d endscene=%d",
-        rt, depth, texture, copy, present, end);
-    Log("status stage=draw-hooks draw=%d indexed=%d up=%d indexed_up=%d", draw, indexed, up, indexedUp);
-    ReleaseSRWLockExclusive(&captureLock);
+    if (registerDeviceObserver) {
+        Log("status stage=d3d9on12-observer");
+        registerDeviceObserver(OnD3D9On12Device);
+    } else {
+        HookDxvkDevice(d3d9);
+    }
 
     if (SiblingPath(pluginModule, L"FEAR.RenderDiagnostics.ini", path)) {
         const unsigned port = GetPrivateProfileIntW(L"Live", L"Port", 0, path);

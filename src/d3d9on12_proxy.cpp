@@ -1,4 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
+#define CINTERFACE
+#define COBJMACROS
 #include <windows.h>
 #include <d3d9.h>
 
@@ -37,14 +39,80 @@ struct On12Args {
     UINT nodeMask;
 };
 
+using DeviceObserver = void (WINAPI*)(IDirect3DDevice9*);
+SRWLOCK observerLock = SRWLOCK_INIT;
+decltype(IDirect3D9Vtbl::CreateDevice) originalCreateDevice = nullptr;
+DeviceObserver deviceObserver = nullptr;
+IDirect3DDevice9* pendingDevice = nullptr;
+
+HRESULT WINAPI ObserveCreateDevice(IDirect3D9* factory, UINT adapter, D3DDEVTYPE type, HWND window, DWORD flags,
+    D3DPRESENT_PARAMETERS* params, IDirect3DDevice9** device)
+{
+    AcquireSRWLockShared(&observerLock);
+    const auto create = originalCreateDevice;
+    ReleaseSRWLockShared(&observerLock);
+    const HRESULT result = create(factory, adapter, type, window, flags, params, device);
+    if (FAILED(result) || !device || !*device) return result;
+
+    auto* retained = GetModuleHandleW(L"FEAR.RenderDiagnostics.asi") ? *device : nullptr;
+    if (retained) IDirect3DDevice9_AddRef(retained);
+    AcquireSRWLockExclusive(&observerLock);
+    const auto observer = deviceObserver;
+    if (!observer && retained) {
+        // The ASI's worker may still be reading settings. Keep the device valid until it registers.
+        auto* previous = pendingDevice;
+        pendingDevice = retained;
+        retained = previous;
+    }
+    ReleaseSRWLockExclusive(&observerLock);
+    if (observer) observer(*device);
+    if (retained) IDirect3DDevice9_Release(retained);
+    return result;
+}
+
+void HookFactory(IDirect3D9* factory)
+{
+    // FEAR imports Direct3DCreate9. Watch its real factory instead of opening a second device on a worker thread.
+    AcquireSRWLockExclusive(&observerLock);
+    auto& create = factory->lpVtbl->CreateDevice;
+    if (create != ObserveCreateDevice && (!originalCreateDevice || originalCreateDevice == create)) {
+        DWORD protection;
+        if (VirtualProtect(&create, sizeof(create), PAGE_READWRITE, &protection)) {
+            const auto original = create;
+            if (InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(&create),
+                reinterpret_cast<void*>(ObserveCreateDevice), reinterpret_cast<void*>(original)) == reinterpret_cast<void*>(original)) {
+                originalCreateDevice = original;
+            }
+            DWORD ignored;
+            VirtualProtect(&create, sizeof(create), protection, &ignored);
+        }
+    }
+    ReleaseSRWLockExclusive(&observerLock);
+}
+
 } // namespace
+
+extern "C" void WINAPI FearObserveD3D9On12Devices(DeviceObserver observer)
+{
+    AcquireSRWLockExclusive(&observerLock);
+    deviceObserver = observer;
+    auto* device = pendingDevice;
+    pendingDevice = nullptr;
+    ReleaseSRWLockExclusive(&observerLock);
+    if (device) {
+        if (observer) observer(device);
+        IDirect3DDevice9_Release(device);
+    }
+}
 
 extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT version)
 {
     static const auto create = Resolve<IDirect3D9* (WINAPI*)(UINT, On12Args*, UINT)>("Direct3DCreate9On12");
     On12Args args{};
     args.enable = TRUE;
-    return create ? create(version, &args, 1) : nullptr;
+    auto* factory = create ? create(version, &args, 1) : nullptr;
+    if (factory) HookFactory(factory);
+    return factory;
 }
 
 extern "C" HRESULT WINAPI Direct3DCreate9Ex(UINT version, IDirect3D9Ex** d3d)

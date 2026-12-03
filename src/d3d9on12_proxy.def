@@ -2,6 +2,7 @@ LIBRARY d3d9.dll
 EXPORTS
     Direct3DCreate9=Direct3DCreate9@4
     Direct3DCreate9Ex=Direct3DCreate9Ex@8
+    FearObserveD3D9On12Devices=FearObserveD3D9On12Devices@4
     Direct3DShaderValidatorCreate9=Direct3DShaderValidatorCreate9@0
     D3DPERF_BeginEvent=D3DPERF_BeginEvent@8
     D3DPERF_EndEvent=D3DPERF_EndEvent@0

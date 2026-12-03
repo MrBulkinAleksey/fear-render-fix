@@ -61,9 +61,10 @@ jobs:
             /\[Ordinal\/Name Pointer\] Table/ { export_table = 1 }
             export_table && $NF == "Direct3DCreate9" { create = 1 }
             export_table && $NF == "Direct3DCreate9Ex" { create_ex = 1 }
+            export_table && $NF == "FearObserveD3D9On12Devices" { observer = 1 }
             END {
-              if (!create || !create_ex) {
-                print "D3D9On12 proxy lacks undecorated factory exports" > "/dev/stderr"
+              if (!create || !create_ex || !observer) {
+                print "D3D9On12 proxy lacks undecorated startup exports" > "/dev/stderr"
                 exit 1
               }
             }'

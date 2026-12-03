@@ -22,7 +22,7 @@ Each BMP is top-down and stores unmodified BGRA bytes. Shader variants can omit 
 
 1. With the game closed, enable `[Diagnostics] BackendProbe = 1`. For both runs, set `[FSR] Enabled = 0`, `[FSR] Upscale = 0`, `[Effects] Enabled = 0`, and `[RayTracing] Enabled = 0`. Keep Sikkmod v3 soft shadows enabled so the scene has a packed depth texture.
 2. With the existing DXVK DLL, load a save in a room with a shadowed light. Keep the camera, resolution, VSync and frame cap fixed. Wait for several `stage=render-pacing` lines, then take a `Ctrl+Shift+F8` capture. Exit and keep the DXVK log and capture files.
-3. Keep a backup of the game's DXVK `d3d9.dll` and put `optional/d3d9on12/d3d9.dll` from the ZIP beside `FEAR.exe` in its place. Repeat the run from the same save with identical settings. Restore the DXVK DLL after the comparison.
+3. Keep a backup of the game's DXVK `d3d9.dll` and put `optional/d3d9on12/d3d9.dll` from the ZIP beside `FEAR.exe` in its place. Use the `plugins/FEAR.RenderDiagnostics.asi` from the same ZIP. Repeat the run from the same save with identical settings. Restore the DXVK DLL after the comparison.
 
 `stage=render-backend d3d9on12=1` confirms D3D9On12 on the game's device. `stage=d3d9on12-dxr` records that device's DXR tier. `stage=d3d9on12-interop color=1 packed_depth=1` means the pre-HUD scene color and Sikkmod packed depth were obtained as D3D12 resources and returned successfully. Compare the captured images and the median and p95 Present intervals from gameplay batches taken before the capture. These are elapsed frame intervals, including any frame limiter or VSync wait. FSR, DXR and the Vulkan effects runtime are outside this first compatibility check.
 
