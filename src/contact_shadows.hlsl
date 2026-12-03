@@ -3,8 +3,11 @@ sampler2D PackedDepth : register(s15);
 float4 FrameDepth : register(c210);   // inverse render size, clip depth scale, clip Z intercept
 float4 Light : register(c211);        // light clip X, Y, W, and the slope of clip Z from W
 float4 ClipToWorld[3] : register(c212); // maps clip X/Y/W differences to game units; [0].w: the frame's noise turn,
-                                        // [1].w: 1 / the steps that make a full shadow
-float4 Contact : register(c215);      // length, thickness, strength, surface offset in game units
+                                        // [1].w: 1 / the steps that make a full shadow, [2].w: ContactVisibility: game
+                                        // units next to the light left untraced (12; the flashlight's 48 leave the
+                                        // arms and weapon in hand out, whose shadow the game casts)
+float4 Contact : register(c215);      // ContactVisibility: length, thickness, strength, steps (12; up to 24 for the
+                                      // flashlight's trace all the way to it); LampVisibility: see there
 
 float ClipW(float2 uv)
 {
@@ -53,20 +56,21 @@ float4 ContactVisibility(float2 pixel : VPOS) : COLOR0
     float distance = length(worldRay);
     // Keep the fixture and neighbouring receiver pixels clear, then fade the effect in over 12 units.
     float sourceFade = saturate((distance - 44.0) / 12.0);
-    float reach = min(Contact.x, distance - 12.0);
-    if (sourceFade <= 0 || reach <= Contact.w) return 1;
+    const float offset = 1.25; // game units off the receiver
+    float reach = min(Contact.x, distance - ClipToWorld[2].w);
+    if (sourceFade <= 0 || reach <= offset) return 1;
     ray /= distance;
     float3 normal = ReceiverNormal(pixel, receiverUV, start);
     bool hasPlane = dot(normal, normal) > 0.5;
 
-    const int samples = 12;
-    float stepSize = (reach - Contact.w) / samples;
+    float stepSize = (reach - offset) / Contact.w;
     // Moves every frame while FSR accumulates frames, so FSR averages the steps out
     float phase = frac(52.982918 * frac(dot(pixel, float2(0.06711056, 0.00583715))) + ClipToWorld[0].w);
     float occlusion = 0;
     [loop]
-    for (int i = 0; i < samples; ++i) {
-        float t = Contact.w + (i + phase) * stepSize;
+    for (int i = 0; i < 24; ++i) {
+        if (i >= Contact.w) break;
+        float t = offset + (i + phase) * stepSize;
         float3 sample = start + t * ray;
         if (sample.z <= 0) break;
         float2 uv = (sample.xy / sample.z - clipOrigin) / screenToClip + 0.5 * FrameDepth.xy;

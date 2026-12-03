@@ -12,6 +12,16 @@ else
 fi
 python3 tools/embed_pixel_shader.py "$indirect_pso" build/indirect_composite_bytecode.hpp IndirectLightPixelShader
 
+# The SSR passes and the contact and lamp shadows, compiled by the same job: their headers in src/ rebuilt from them
+if [ -n "${FEAR_SHADER_DIR:-}" ]; then
+    python3 tools/embed_pixel_shader.py "$FEAR_SHADER_DIR/ReflectionTrace.pso" build/reflection_trace.hpp ReflectionTracePixelShader
+    python3 tools/embed_pixel_shader.py "$FEAR_SHADER_DIR/ReflectionComposite.pso" build/reflection_composite.hpp \
+        ReflectionCompositePixelShader
+    { cat build/reflection_trace.hpp; tail -n +4 build/reflection_composite.hpp; } > src/screen_reflections_bytecode.hpp
+    python3 tools/embed_contact_shader.py "$FEAR_SHADER_DIR/ContactVisibility.pso" src/contact_shadow_bytecode.hpp
+    python3 tools/embed_contact_shader.py --lamp "$FEAR_SHADER_DIR/LampVisibility.pso" src/lamp_shadow_bytecode.hpp
+fi
+
 # Vulkan headers for the DXVK bridge, pinned to the Vulkan-Headers v1.4.357 release archive
 python3 - <<'PY'
 import hashlib

@@ -43,6 +43,8 @@ inline std::atomic<DWORD> lastFrame = 0;
 inline std::atomic<int> fsrRequest = -1;
 inline std::atomic<int> fsrState = 0;
 inline std::atomic<int> contactShadowRequest = -1;
+// flashlight-shadows on|off: screen-space shadows of the flashlight's light ([ContactShadows] Flashlight)
+inline std::atomic<int> flashlightShadowRequest = -1;
 // Enabled in bit 0, affected draws in bits 1–32, then distinct lights in the last frame.
 inline std::atomic<std::uint64_t> contactShadowStatus = 0;
 inline std::atomic<int> indirectLightRequest = -1;
@@ -428,6 +430,9 @@ inline void Serve(SOCKET client)
             SendStatus(client, true);
         } else if (command == "contact-shadows on" || command == "contact-shadows off") {
             contactShadowRequest.store(command == "contact-shadows on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command == "flashlight-shadows on" || command == "flashlight-shadows off") {
+            flashlightShadowRequest.store(command == "flashlight-shadows on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);
         } else if (command.starts_with("contact-light ")) {
             SelectContactLight(client, command.substr(14));

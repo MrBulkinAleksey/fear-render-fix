@@ -211,6 +211,12 @@ DWORD capturedAnisotropy = 0;
 bool contactEnabled = false;
 float contactStrength = 0.9f;  // how dark a full contact shadow makes the light's own contribution
 float contactLength = 32.0f;   // game units traced towards the light
+// [ContactShadows] Flashlight: the flashlight's light (a lamp within FlashlightReach of the eye) traced through the depth
+// all the way to it, so things cast their shadow in its beam; live flashlight-shadows on|off
+bool flashlightShadows = true;
+constexpr float FlashlightReach = 64.0f;
+std::array<double, 3> contactEye{}; // this frame's eye, for telling the flashlight from the other lamps
+bool contactEyeKnown = false;
 unsigned contactShadowDraws = 0;
 std::uint64_t contactTarget = live_server::AllContactLights;
 std::array<std::array<float, 3>, 256> contactSources{};
@@ -3630,7 +3636,14 @@ bool PrepareContactConstants(const LocalLightTransforms& light, IDirect3DTexture
         // Clip Z changes by zFromW times a change in W. The intercept cancels for a difference.
         contactConstants[row + 2] = {float(inverse[0]), float(inverse[1]), float(inverse[2] * camera.zFromW + inverse[3]), 0};
     }
-    contactConstants[5] = {contactLength, 2.8f, contactStrength, 1.25f};
+    // Length, thickness, strength, steps; 12 units next to the light left untraced
+    contactConstants[5] = {contactLength, 2.8f, contactStrength, 12.0f};
+    contactConstants[4][3] = 12.0f;
+    contactEyeKnown = false;
+    if (std::abs(clipToWorld[3][2]) > 1e-12) {
+        for (unsigned i = 0; i < 3; ++i) contactEye[i] = clipToWorld[i][2] / clipToWorld[3][2];
+        contactEyeKnown = std::isfinite(contactEye[0]) && std::isfinite(contactEye[1]) && std::isfinite(contactEye[2]);
+    }
     // The trace's step noise turns every frame while FSR accumulates frames, as Sikkmod's noise does
     contactConstants[2][3] = temporalNoiseEnabled && live.jitter ? temporal_noise::Offset(live.jitterIndex) : 0.0f;
     contactConstants[3][3] = live.jitter ? 1.0f / 1.5f : 1.0f / 3.0f;
@@ -3717,7 +3730,7 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
 {
     auto* depth = live.packedDepth ? live.packedDepth : contactDepthFallback;
     const bool wantsLamps = rtEnabled && LiveActive() && (rtLampShadows || rtLampLight);
-    if ((!wantsLamps && (!contactEnabled || !depth || live.sceneCopied)) || live.evaluated) return;
+    if ((!wantsLamps && ((!contactEnabled && !flashlightShadows) || !depth || live.sceneCopied)) || live.evaluated) return;
     IDirect3DPixelShader9* pixel = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return;
     // LookupShader takes the returned reference. The device keeps this shader alive until the draw override.
@@ -3767,7 +3780,7 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
         }
         if (channel == rtShadowLightCount) atlas = nullptr;
     }
-    if (!depth || (!atlas && (!contactEnabled || live.sceneCopied))) return;
+    if (!depth || (!atlas && ((!contactEnabled && !flashlightShadows) || live.sceneCopied))) return;
     if (!atlas && contactTarget != live_server::AllContactLights) {
         const auto position = live_server::UnpackLightPosition(contactTarget);
         if (!SameLightPosition(light.world, {float(position[0]), float(position[1]), float(position[2])})) return;
@@ -3781,6 +3794,16 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
         }
         if (!contactConstantsReady) return;
     }
+
+    // The flashlight shines from next to the eye: its traced shadow map would trail it (b33ee44 gives it none), and
+    // nearly everything that shadows its beam as seen from the eye is on screen, so the depth tells it well
+    bool flashlight = false;
+    if (flashlightShadows && contactEyeKnown) {
+        double distance = 0;
+        for (unsigned axis = 0; axis < 3; ++axis) distance += (light.world[axis] - contactEye[axis]) * (light.world[axis] - contactEye[axis]);
+        flashlight = distance < double(FlashlightReach) * FlashlightReach;
+    }
+    if (flashlight) atlas = nullptr;
 
     // A first-person item may use a different projection on the same target. Its clip-space light
     // would not line up with the scene depth. Test the transform before sharing this frame's camera.
@@ -3817,13 +3840,26 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
         }
         if (!contactEnabled || live.sceneCopied || contactTarget != live_server::AllContactLights) return;
     }
+    if (!flashlight && !contactEnabled) return;
     auto* patched = contactShaders.Get(device, pixel, metadata.hash, result);
     if (!patched) {
         if (FAILED(result)) Log("status stage=contact-shadow-shader-skipped shader=0x%016llX hresult=0x%08X",
             static_cast<unsigned long long>(metadata.hash), unsigned(result));
         return;
     }
-    if (!binding_.Apply(device, pixel, patched, depth, contactConstants)) {
+    auto constants = contactConstants;
+    if (flashlight) {
+        // All the way to it, leaving out the 48 units next to it (the arms and weapon in hand, whose shadow the game
+        // casts), in twice the steps, thick enough for steps this far apart
+        constants[5] = {4000.0f, 24.0f, contactStrength, 24.0f};
+        constants[4][3] = 48.0f;
+        static bool reported = false;
+        if (!reported) {
+            Log("status stage=flashlight-shadows-active shader=0x%016llX", static_cast<unsigned long long>(metadata.hash));
+            reported = true;
+        }
+    }
+    if (!binding_.Apply(device, pixel, patched, depth, constants)) {
         if (!contactBindingError) Log("error stage=contact-shadow-bind");
         contactBindingError = true;
         return;
@@ -4509,6 +4545,11 @@ void EndContactShadowFrame(bool togglePressed)
             const auto position = live_server::UnpackLightPosition(selected);
             Log("status stage=contact-shadow-target world=%d,%d,%d", position[0], position[1], position[2]);
         }
+    }
+    if (const int flash = live_server::flashlightShadowRequest.exchange(-1, std::memory_order_relaxed);
+        flash >= 0 && bool(flash) != flashlightShadows) {
+        flashlightShadows = flash != 0;
+        Log("status stage=flashlight-shadows enabled=%d", flashlightShadows);
     }
     if (togglePressed) requested = contactEnabled ? 0 : 1;
     if (requested >= 0 && bool(requested) != contactEnabled) {
@@ -7149,6 +7190,8 @@ DWORD WINAPI Initialize(void* self)
         GetPrivateProfileStringW(L"ContactShadows", L"Length", L"32", sharpness, 32, path);
         const float length = std::wcstof(sharpness, nullptr);
         if (std::isfinite(length)) contactLength = std::clamp(length, 8.0f, 96.0f);
+        flashlightShadows = GetPrivateProfileIntW(L"ContactShadows", L"Flashlight", 1, path) != 0;
+        Log("status stage=flashlight-shadows enabled=%d", flashlightShadows);
         Log("status stage=contact-shadow-settings strength=%.2f length=%.1f", contactStrength, contactLength);
         live_server::contactShadowStatus.store(unsigned(contactEnabled), std::memory_order_relaxed);
         Log("status stage=contact-shadows enabled=%d toggle=Ctrl+Shift+F7", contactEnabled);

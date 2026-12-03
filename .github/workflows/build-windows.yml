@@ -44,9 +44,18 @@ jobs:
       - name: Build and check the package
         env:
           INDIRECT_PSO_BASE64: ${{ needs.fsr-replay.outputs.indirect-pso }}
+          REFLECTION_TRACE_PSO_BASE64: ${{ needs.fsr-replay.outputs.reflection-trace-pso }}
+          REFLECTION_COMPOSITE_PSO_BASE64: ${{ needs.fsr-replay.outputs.reflection-composite-pso }}
+          CONTACT_PSO_BASE64: ${{ needs.fsr-replay.outputs.contact-pso }}
+          LAMP_PSO_BASE64: ${{ needs.fsr-replay.outputs.lamp-pso }}
         run: |
           echo "$INDIRECT_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/IndirectLight.pso"
-          FEAR_INDIRECT_PSO="$RUNNER_TEMP/IndirectLight.pso" sh build.sh
+          mkdir -p "$RUNNER_TEMP/shaders"
+          echo "$REFLECTION_TRACE_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ReflectionTrace.pso"
+          echo "$REFLECTION_COMPOSITE_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ReflectionComposite.pso"
+          echo "$CONTACT_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ContactVisibility.pso"
+          echo "$LAMP_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/LampVisibility.pso"
+          FEAR_INDIRECT_PSO="$RUNNER_TEMP/IndirectLight.pso" FEAR_SHADER_DIR="$RUNNER_TEMP/shaders" sh build.sh
           python3 -m zipfile -t dist/FEAR.RenderDiagnostics.zip
 
       - name: Upload the Windows package
@@ -59,6 +68,10 @@ jobs:
   fsr-replay:
     outputs:
       indirect-pso: ${{ steps.compile.outputs.indirect-pso }}
+      reflection-trace-pso: ${{ steps.compile.outputs.reflection-trace-pso }}
+      reflection-composite-pso: ${{ steps.compile.outputs.reflection-composite-pso }}
+      contact-pso: ${{ steps.compile.outputs.contact-pso }}
+      lamp-pso: ${{ steps.compile.outputs.lamp-pso }}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -79,6 +92,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $shader = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:RUNNER_TEMP/IndirectLight.pso"))
           "indirect-pso=$shader" >> $env:GITHUB_OUTPUT
+          # The other D3D9 shaders whose bytecode the plugin embeds: build.sh rebuilds their headers from these, so an
+          # edit of their HLSL reaches the package (the headers in src/ were committed fxc output and went stale)
+          $entries = @(
+            @('reflection-trace-pso', 'ReflectionTrace', 'src/screen_reflections.hlsl', '/O3'),
+            @('reflection-composite-pso', 'ReflectionComposite', 'src/screen_reflections.hlsl', '/O3'),
+            @('contact-pso', 'ContactVisibility', 'src/contact_shadows.hlsl', '/O1'),
+            @('lamp-pso', 'LampVisibility', 'src/contact_shadows.hlsl', '/O1'))
+          foreach ($entry in $entries) {
+            $output = "$env:RUNNER_TEMP/$($entry[1]).pso"
+            fxc /nologo /T ps_3_0 /E $entry[1] $entry[3] /Fo $output $entry[2]
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $shader = [Convert]::ToBase64String([IO.File]::ReadAllBytes($output))
+            "$($entry[0])=$shader" >> $env:GITHUB_OUTPUT
+          }
           python build_fsr_replay.py
 
       - name: Upload the FSR replay
