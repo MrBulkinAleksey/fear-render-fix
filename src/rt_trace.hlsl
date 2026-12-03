@@ -313,14 +313,27 @@ float TraceAny(RayDesc ray, uint mask = 0xff)
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : -1;
 }
 
+float RadiancePeak(float3 color)
+{
+    return max(color.r, max(color.g, color.b));
+}
+
 float3 SceneLight(int2 at, bool reflection)
 {
     float3 color;
     if (reflection && (colorInputs & 2u)) color = reflectionSource[at].bgr;
     else if (colorInputs & 1u) color = nativeColor[at].bgr;
     else color = sceneColor[at].rgb;
-    // The scene as HDR light, for the bounce and the reflections alike (the SSR composite unpacks the same way)
-    return UnpackHdr(color);
+    const float3 light = UnpackHdr(color);
+    if (reflection) return light;
+
+    // The scene includes clipped lamp highlights and specular. Keep the low range for diffuse transport and
+    // roll off the peaks before a ray spreads them across a wall. Scale RGB together to retain the hit's hue.
+    const float peak = RadiancePeak(light);
+    const float knee = 0.25, headroom = 0.75;
+    const float highlight = max(peak - knee, 0);
+    const float bounded = min(peak, knee) + highlight / (1 + highlight / headroom);
+    return light * (bounded / max(peak, 1e-6));
 }
 
 // The scene's light where a world point is visible. With a spread (world units across the reflected lobe at the hit,
@@ -1242,11 +1255,6 @@ float3 ReadBounce(int2 texel)
 {
     texel = clamp(texel, int2(0, 0), int2(traceSize) - 1);
     return (parity == 0 ? bounceA[texel] : bounceB[texel]).rgb;
-}
-
-float RadiancePeak(float3 color)
-{
-    return max(color.r, max(color.g, color.b));
 }
 
 float3 LimitRadiance(float3 color, float limit)

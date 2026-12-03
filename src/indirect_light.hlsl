@@ -353,10 +353,15 @@ float4 IndirectLight(float2 uv : TEXCOORD0) : COLOR0
         // Give strong colour its own gain before tinting it by the receiver.
         const float3 colored = (incoming - lowest) * smoothstep(0.25, 0.60, saturation);
         const float3 response = receiver * Settings.y * fade;
-        float3 added = (incoming - colored) * response;
+        const float glowGain = 6.0, glowLimit = 0.012;
+        float3 glow = colored * response;
+        const float glowPeak = max(glow.r, max(glow.g, glow.b));
+        // Bound the light exempt from ambient subtraction. The weak vending glow fits within this range.
+        glow *= min(1, glowLimit / max(glowGain * glowPeak, 1e-4));
+        float3 added = incoming * response - glow;
         // The game's ambient already stands in for the rest of the bounce. Keep its subtraction out of the glow.
         if (Ambient.x > 0) added = max(added - Ambient.x * UnpackHdr(tex2Dlod(AmbientOnly, float4(uv, 0, 0)).rgb), 0);
-        added += colored * response * 6.0;
+        added += glow * glowGain;
         float3 lit = UnpackHdr(base.rgb) * darken + added;
         return float4(PackHdr(lit), base.a);
     }
