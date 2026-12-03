@@ -37,6 +37,7 @@ enum LightType : std::uint32_t { Point, Spot, Cube };
 // The game drew the lamp's own lighting this frame. A lamp the game left out while surfaces in its reach are on screen
 // is taken as switched off after a few frames (rt_trace.hlsl LampDark).
 constexpr std::uint32_t LightDrawn = 1;
+constexpr std::uint32_t LightUnstableShadow = 2;
 constexpr std::uint32_t TextureSrgb = 0x80000000u;
 
 struct Light {
@@ -49,7 +50,7 @@ struct Light {
     std::uint32_t texture;     // zero until a projector's image is available
     std::uint32_t slot;        // the level registry's slot, one up; 0 for none
     std::uint32_t generation;  // a new number whenever a slot is given to another lamp
-    std::uint32_t flags;       // LightDrawn
+    std::uint32_t flags;       // LightDrawn, LightUnstableShadow
 };
 static_assert(sizeof(Light) == 128);
 

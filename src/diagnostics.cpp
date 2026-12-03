@@ -3774,12 +3774,17 @@ bool SameRayTracedLight(const rt_link::Light& a, const std::array<float, 3>& pos
         std::abs(a.inverseRadius - inverseRadius) <= inverseRadius * 0.01f;
 }
 
+rt_link::LightType RayTracedLightType(const shader_bytecode::Metadata& shader)
+{
+    return shader.spotSampler >= 0 ? rt_link::Spot : shader.cubeSampler >= 0 ? rt_link::Cube : rt_link::Point;
+}
+
 void GatherRayTracedLight(IDirect3DDevice9* device, const shader_bytecode::Metadata& shader,
     const LocalLightTransforms& transform, float inverseRadius)
 {
     if (inverseRadius < 0.0001f) return;
     const auto& position = transform.world;
-    const auto type = shader.spotSampler >= 0 ? rt_link::Spot : shader.cubeSampler >= 0 ? rt_link::Cube : rt_link::Point;
+    const auto type = RayTracedLightType(shader);
     float source[4]{};
     rt_link::Light light{};
     std::copy(position.begin(), position.end(), light.position);
@@ -3871,7 +3876,9 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
     auto* atlas = RtShadowsToApply();
     unsigned channel = 0;
     if (atlas) {
-        for (; channel < rtShadowLightCount && !SameRayTracedLight(rtShadowLights[channel], light.world, inverseRadius[0]); ++channel) {}
+        const auto type = RayTracedLightType(metadata);
+        for (; channel < rtShadowLightCount; ++channel)
+            if (rtShadowLights[channel].type == type && SameRayTracedLight(rtShadowLights[channel], light.world, inverseRadius[0])) break;
         // The shadows were traced for the last frame's lamps: a swinging lamp moved on since (tens of units a frame at
         // 17 fps), missed the 1-unit match and lost its shadow except at the slow ends of the swing. Then the nearest
         // of the same radius within 96 units, a frame behind
@@ -3879,7 +3886,7 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
             float best = 96.0f * 96.0f;
             for (unsigned i = 0; i < rtShadowLightCount; ++i) {
                 const auto& candidate = rtShadowLights[i];
-                if (std::abs(candidate.inverseRadius - inverseRadius[0]) > inverseRadius[0] * 0.01f) continue;
+                if (candidate.type != type || std::abs(candidate.inverseRadius - inverseRadius[0]) > inverseRadius[0] * 0.01f) continue;
                 float distance = 0;
                 for (unsigned axis = 0; axis < 3; ++axis) {
                     const float offset = candidate.position[axis] - light.world[axis];
@@ -3940,7 +3947,14 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
         if (patched) {
             auto constants = contactConstants;
             constants[0][2] *= 255.0f / 256.0f;
-            constants[5] = {inverseRadius[0], float(channel), float(rt_link::ShadowFaceSize), 1.0f};
+            const auto& tracedLight = rtShadowLights[channel];
+            // Cube face lookup and the stored radial depths must use the same origin and radius as the atlas build.
+            for (unsigned i = 0; i < ClipComponents.size(); ++i) {
+                const auto& row = contactViewProjection[ClipComponents[i]];
+                constants[1][i] = static_cast<float>(row[0] * tracedLight.position[0] + row[1] * tracedLight.position[1] +
+                    row[2] * tracedLight.position[2] + row[3]);
+            }
+            constants[5] = {tracedLight.inverseRadius, float(channel), float(rt_link::ShadowFaceSize), 1.0f};
             if (binding_.Apply(device, pixel, patched, depth, constants, atlas)) {
                 static bool reported = false;
                 if (!reported) {
@@ -5387,6 +5401,8 @@ struct RtLink {
         bool moving = false;
         ULONGLONG lastMoved = 0;       // when it was last followed to a new place
         bool engine = false;           // read from the engine's lamp objects, not yet drawn by the game
+        std::array<float, 3> travel{};
+        ULONGLONG unstableShadowUntil = 0;
         bool Kept() const { return !moving && frames >= 3 && lastSeen - firstSeen >= 125; }
     };
     std::vector<LevelLight> levelLights;
@@ -5855,7 +5871,7 @@ void SyncEngineLights(ULONGLONG now)
 // The frame's lamps into the level registry, and the lamps for the rays into candidates: first those the game drew
 // this frame (LightDrawn), then, for traced lighting, the kept lamps whose reach comes within LightRadius of the eye and the
 // moving or brief ones for a few seconds after their last draw, fading. Gives how many of the drawn ones, first in the
-// list, may have traced shadows: all but those near the eye (the flashlight)
+// list, may have traced shadows: excludes the flashlight and sources whose position changes abruptly.
 std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const double* eye)
 {
     auto& registry = rtLink.levelLights;
@@ -5956,6 +5972,32 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
         light.slot = entry.slot;
         light.generation = entry.generation;
         light.flags = rt_link::LightDrawn;
+        if (entry.frames && now - entry.lastSeen <= 100) {
+            float distance2 = 0, direction = 0;
+            std::array<float, 3> travel{};
+            for (unsigned axis = 0; axis < 3; ++axis) {
+                travel[axis] = light.position[axis] - entry.light.position[axis];
+                distance2 += travel[axis] * travel[axis];
+                direction += travel[axis] * entry.travel[axis];
+            }
+            // Scripted fire lights jump around their flame. A previous frame's depth cube can cut most of the
+            // current light when its origin moves across the rim of a barrel.
+            if (distance2 >= 12.0f * 12.0f || (distance2 >= 4.0f * 4.0f && direction <= -16.0f)) {
+                if (now >= entry.unstableShadowUntil) {
+                    static unsigned logged = 0;
+                    if (logged < 16) {
+                        Log("status stage=rt-unstable-shadow world=%.1f,%.1f,%.1f step=%.1f", light.position[0], light.position[1],
+                            light.position[2], std::sqrt(distance2));
+                        ++logged;
+                    }
+                }
+                entry.unstableShadowUntil = now + 1500;
+            }
+            entry.travel = travel;
+        } else {
+            entry.travel = {};
+        }
+        if (now < entry.unstableShadowUntil) light.flags |= rt_link::LightUnstableShadow;
         entry.light = light;
         entry.lastSeen = now;
         entry.lastFrame = frame;
@@ -5966,20 +6008,20 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
         candidates.push_back(light);
     }
     const std::size_t drawn = candidates.size();
-    // The flashlight shines from the eye and moves with it: its traced shadow map, made from where the lamp was a frame
-    // or two before, cut its beam or blacked it out while walking back or sideways (the old place inside a wall), and
-    // the game casts its stencil shadow already. A drawn lamp near the eye goes after the others and gets no shadow slot
-    std::size_t shadowed = drawn;
-    if (eye) {
-        // ('far' is a macro of windows.h: the build failed on b33ee44's lambda of that name)
-        const auto awayFromEye = [&](const rt_link::Light& light) {
-            double sum = 0;
-            for (unsigned axis = 0; axis < 3; ++axis) sum += (light.position[axis] - eye[axis]) * (light.position[axis] - eye[axis]);
-            return sum >= 64.0 * 64.0;
-        };
-        shadowed = std::size_t(std::stable_partition(candidates.begin(), candidates.begin() + std::ptrdiff_t(drawn), awayFromEye) -
-            candidates.begin());
-    }
+    // The flashlight's previous shadow position can lie inside a wall. It uses the game's own shadow and the
+    // screen-space pass. Keep the shadow-eligible lamps in the prefix the helper uses to build the atlas.
+    const auto shadowEligible = [&](const rt_link::Light& light) {
+        if (light.flags & rt_link::LightUnstableShadow) return false;
+        if (!eye) return true;
+        double sum = 0;
+        for (unsigned axis = 0; axis < 3; ++axis) {
+            const double offset = light.position[axis] - eye[axis];
+            sum += offset * offset;
+        }
+        return sum >= 64.0 * 64.0;
+    };
+    const auto shadowed = std::size_t(std::stable_partition(candidates.begin(), candidates.begin() + std::ptrdiff_t(drawn),
+        shadowEligible) - candidates.begin());
 
     rtLink.lightsKept = 0;
     for (const auto& entry : registry) {
