@@ -731,9 +731,10 @@ private:
         std::uint32_t skip; // live rt-skip: trace parts left out for a cost measurement
     };
     static_assert(offsetof(TraceConstants, lights) == 20 * 16);
-    static_assert(rt_link::MaxLights == 48 && rt_link::ShadowLights == 4); // rt_trace.hlsl's cbuffer and atlas channels
-    static_assert(rt_link::MaxEmitters == 32 && offsetof(TraceConstants, emitters) == 20 * 16 + 48 * 128 &&
-        offsetof(TraceConstants, previousJitter) == 20 * 16 + 48 * 128 + 32 * 48);
+    static_assert(rt_link::MaxLights == 256 && rt_link::ShadowLights == 4); // rt_trace.hlsl's cbuffer and atlas channels
+    static_assert(rt_link::MaxEmitters == 32 && offsetof(TraceConstants, emitters) == 20 * 16 + 256 * 128 &&
+        offsetof(TraceConstants, previousJitter) == 20 * 16 + 256 * 128 + 32 * 48);
+    static_assert(sizeof(TraceConstants) <= 65536); // a constant buffer view's limit
     // rt_trace.hlsl's lampState: 16 bytes a registry slot (generation, frames judged dark, receivers seen this frame),
     // then the world light match of the bounce and the reflections (64 bytes each: this frame's sums, gain, ambient),
     // then the last frame's copy of both, which is read back for the log

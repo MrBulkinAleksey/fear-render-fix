@@ -14,9 +14,9 @@
 namespace rt_link {
 
 constexpr std::uint32_t Magic = 0x31545246; // FRT1, little endian
-constexpr std::uint32_t Version = 10;
+constexpr std::uint32_t Version = 11;
 
-constexpr std::size_t HeaderBytes = 12288;
+constexpr std::size_t HeaderBytes = 40960;
 constexpr std::size_t MaxInstances = 16384;
 constexpr std::size_t GeometryBytes = 16u << 20;
 constexpr std::size_t TextureBytes = 4u << 20;
@@ -24,8 +24,11 @@ constexpr std::size_t MaterialBytes = 4u << 20;
 // A hit's texture: at 256 a side a near reflection off screen showed blurred textures
 constexpr unsigned MaxTextureSide = 512;
 constexpr unsigned MaxCubeSide = 128;
-// The lamps of the level near the eye (rt_link::Light::slot): those the game drew this frame and those it drew before
-constexpr unsigned MaxLights = 48;
+// The lamps of the level near the eye (rt_link::Light::slot): those the game drew this frame and those it drew before.
+// 48 left most of a level's lamps and fill lamps out (222 known, 48 sent in an office): hits off screen got no light
+// from them, the world light match made up for it from whatever was on screen, and a room off screen brightened and
+// dimmed with the view. All of them fit in the trace's constant buffer (32 KB of its 64)
+constexpr unsigned MaxLights = 256;
 // Slots of the game's level lamp registry; the helper keeps a state per slot (rt_trace.hlsl LampStateSlots)
 constexpr unsigned LightSlots = 1024;
 constexpr unsigned MaxEmitters = 32;

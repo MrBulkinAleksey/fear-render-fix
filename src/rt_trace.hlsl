@@ -79,7 +79,7 @@ cbuffer Constants : register(b0)
     uint shadowLightCount;
     uint reflectionHistoryValid;
     uint emitterCount;
-    PointLight lights[48];
+    PointLight lights[256]; // rt_link::MaxLights
     Emitter emitters[32];
     float2 previousJitter;
     uint atrousStep;    // Atrous: this pass's tap spacing in trace texels (1, 2, 4, 8); after the passes, non-zero
