@@ -462,8 +462,9 @@ void StoreRadiance(uint key, float3 color, uint table)
 bool ReadRadiance(uint key, uint table, out float3 color)
 {
     const uint2 at = RadianceTexel(key, table);
-    uint packed;
-    InterlockedOr(reflectionRadiance[at], 0, packed);
+    // A plain load: a 32-bit word is never torn, and an entry another thread replaces this frame is as good either way
+    // (a hit off screen reads up to four cells, each an atomic before)
+    const uint packed = reflectionRadiance[at];
     const float3 rgb = float3(packed & 63, (packed >> 6) & 127, (packed >> 13) & 63) / float3(63, 127, 63);
     color = UnpackHdr(rgb);
     return (packed >> 19) == RadianceTag(key);
@@ -676,41 +677,83 @@ void UpdateGains()
     }
 }
 
+// Whether a spot's cone reaches the point at all (its projector image aside): the bound's ranking skips spots aimed
+// elsewhere without reading their image
+bool SpotCovers(PointLight light, float3 world)
+{
+    if (light.type != 1) return true;
+    const float4 worldPosition = float4(world, 1);
+    const float4 projected = mul(light.projection, worldPosition);
+    if (projected.w <= 1e-4 || dot(light.nearPlane, worldPosition) < 0) return false;
+    const float2 uv = projected.xy / projected.w;
+    return all(uv >= 0) && all(uv <= 1);
+}
+
 // An occluded lamp must not use up a reflection's allowance of two contributing sources.
+// The lamps are ranked by an upper bound first (plain colour times falloff, as the projector image only darkens it):
+// reach before the dark vote's buffer read, and the image read for the four best only, not every lamp in reach. Each
+// hit looped all 48 lamps with both, some 1.4 of the helper's 15 ms in hit light
 float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
 {
     if (dot(normal, normal) < 0.5) return 0;
     uint4 best = 0;
     float4 rank = 0;
-    float3 colors[4] = {(float3)0, (float3)0, (float3)0, (float3)0};
+    float4 bound = 0;
+    float attenuations[4] = {0, 0, 0, 0};
     [loop]
     for (uint i = 0; i < lightCount; ++i) {
+        const float4 sphere = float4(lights[i].position, lights[i].inverseRadius);
+        const float3 direction = sphere.xyz - world;
+        const float distanceSquared = dot(direction, direction);
+        if (distanceSquared * sphere.w * sphere.w >= 1 || distanceSquared <= 24 * 24) continue;
+        const float facing = dot(normal, direction);
+        if (facing <= 0) continue;
         const PointLight light = lights[i];
-        if (LampDark(light)) continue;
-        const float3 direction = light.position - world;
-        const float distance = length(direction);
+        const float distance = sqrt(distanceSquared);
         const float normalized = distance * light.inverseRadius;
-        if (normalized >= 1 || distance <= 24) continue;
-        const float cosine = saturate(dot(normal, direction) / distance);
-        if (cosine <= 0) continue;
+        const float cosine = saturate(facing / distance);
         const float falloff = 1 - normalized * normalized * normalized * normalized;
         const float meters = distance * 0.01;
-        const float attenuated = cosine * falloff * falloff / ((meters * meters + 2) * light.inverseRadius * 100);
-        float3 color = ProjectedColor(light, world) * attenuated;
-        float score = max(color.r, max(color.g, color.b));
+        float attenuated = cosine * falloff * falloff / ((meters * meters + 2) * light.inverseRadius * 100);
+        float score = max(light.color.r, max(light.color.g, light.color.b)) * attenuated;
+        if (score <= bound[3] || !SpotCovers(light, world) || LampDark(light)) continue;
         uint index = i;
         [unroll]
         for (uint j = 0; j < 4; ++j) {
-            if (score <= rank[j]) continue;
+            if (score <= bound[j]) continue;
             const uint nextIndex = best[j];
-            const float nextScore = rank[j];
-            const float3 nextColor = colors[j];
+            const float nextScore = bound[j];
+            const float nextAttenuated = attenuations[j];
             best[j] = index;
-            rank[j] = score;
-            colors[j] = color;
+            bound[j] = score;
+            attenuations[j] = attenuated;
             index = nextIndex;
             score = nextScore;
-            color = nextColor;
+            attenuated = nextAttenuated;
+        }
+    }
+    // The candidates' real light with their images, best first
+    float3 colors[4] = {(float3)0, (float3)0, (float3)0, (float3)0};
+    [unroll]
+    for (uint c = 0; c < 4; ++c) {
+        if (bound[c] <= 0) continue;
+        colors[c] = ProjectedColor(lights[best[c]], world) * attenuations[c];
+        rank[c] = max(colors[c].r, max(colors[c].g, colors[c].b));
+    }
+    [unroll]
+    for (uint a = 0; a < 3; ++a) {
+        [unroll]
+        for (uint b = 0; b < 3 - a; ++b) {
+            if (rank[b + 1] <= rank[b]) continue;
+            const float r = rank[b];
+            rank[b] = rank[b + 1];
+            rank[b + 1] = r;
+            const uint k = best[b];
+            best[b] = best[b + 1];
+            best[b + 1] = k;
+            const float3 col = colors[b];
+            colors[b] = colors[b + 1];
+            colors[b + 1] = col;
         }
     }
     float3 result = 0;
