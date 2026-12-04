@@ -1066,12 +1066,17 @@ void Trace(uint3 id : SV_DispatchThreadID)
     HitSurface primary;
     float hit;
     {
+        // The ray starts just short of the depth's surface, not at the eye: only a hit within max(4, 3 %) of the depth
+        // counts as the pixel's surface, and a ray across the whole room to find it cost most of the view ray. View 3
+        // measures the scene against the depth over the whole way
+        const float start = view == 3 ? 0 : max(0, distance - max(8.0, 0.06 * distance));
         RayDesc ray;
-        ray.Origin = eye;
+        ray.Origin = eye + forward * start;
         ray.Direction = forward;
         ray.TMin = 0;
-        ray.TMax = distance * 1.05 + 50;
+        ray.TMax = distance * 1.05 + 50 - start;
         hit = TraceNearest(ray, observeRadiance, false, primary);
+        if (hit >= 0) hit += start;
     }
     if (view == 3) {
         // The hit's offset from the depth, a share of the distance (negative: the scene is nearer); 1000 no hit
@@ -1118,22 +1123,26 @@ void Trace(uint3 id : SV_DispatchThreadID)
         }
     }
     if (wantOcclusion == 0 && wantBounce == 0) return;
+    const uint hemisphereRays = bounceRays > 1 && emitterCount > 0 ? bounceRays - 1 : bounceRays;
+    // The bounce's hemisphere rays are drawn as the occlusion's are (cosine-weighted, from the same origin, as far or
+    // further) and their nearest hits count towards the occlusion: of its 8 rays only the rest are traced (8 rays took
+    // some 2.4 of the helper's 15 ms)
+    const bool sharedRays = rays != 0 && wantBounce != 0 && hemisphereRays != 0 && bounceReach >= reach;
+    const uint occlusionRays = sharedRays ? rays - min(rays, hemisphereRays) : rays;
     float occluded = 0;
     const float2 occlusionRotation = float2(GradientNoise(float2(id.xy), frame), GradientNoise(float2(id.yx) + 37, frame + 17));
-    for (uint i = 0; i < rays; ++i) {
+    for (uint i = 0; i < occlusionRays; ++i) {
         RayDesc ray;
         ray.Origin = origin;
-        ray.Direction = Hemisphere(normal, tangent, bitangent, Sequence(frame * rays + i, occlusionRotation));
+        ray.Direction = Hemisphere(normal, tangent, bitangent, Sequence(frame * occlusionRays + i, occlusionRotation));
         ray.TMin = 0;
         ray.TMax = reach;
         const float t = TraceAny(ray);
         if (t >= 0) occluded += 1 - t / reach;
     }
-    raw[id.xy] = 1 - occluded / max(rays, 1u);
 
     float3 bounce = 0;
     if (wantBounce != 0) {
-        const uint hemisphereRays = bounceRays > 1 && emitterCount > 0 ? bounceRays - 1 : bounceRays;
         const float2 bounceRotation = float2(GradientNoise(float2(id.xy) + 71, frame + 29), GradientNoise(float2(id.yx) + 113, frame + 43));
         for (uint i = 0; i < hemisphereRays; ++i) {
             RayDesc ray;
@@ -1144,6 +1153,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
             float distanceHit;
             // A quarter of the hemisphere's width a ray at the hit, narrower with more rays
             bounce += HitRadiance(ray, eye, false, 0.5 * rsqrt(float(max(hemisphereRays, 1u))), distanceHit);
+            if (sharedRays && distanceHit >= 0 && distanceHit < reach) occluded += 1 - distanceHit / reach;
         }
         bounce /= max(hemisphereRays, 1u);
         if (emitterCount > 0 && bounceRays > 0) {
@@ -1151,6 +1161,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
             bounce += SampleEmitter(origin, normal, emitterState);
         }
     }
+    raw[id.xy] = 1 - occluded / max(occlusionRays + (sharedRays ? hemisphereRays : 0u), 1u);
     bounceRaw[id.xy] = float4(bounce, min(viewDepth, 65504));
 }
 
