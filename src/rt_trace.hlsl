@@ -456,8 +456,9 @@ uint RadianceTag(uint key)
 
 void StoreRadiance(uint key, float3 color, uint table)
 {
-    // HDR light, packed as the scene is
-    const float3 encoded = PackHdr(color);
+    // HDR light, packed as the scene is; the reflections' table (light over albedo) a quarter of it, as PackHdr clips at
+    // 25: a dark material under a lamp went past that, and its reflection off screen came back darker than the screen
+    const float3 encoded = PackHdr(table == 1 ? color * 0.25 : color);
     const uint3 rgb = uint3(round(saturate(encoded) * float3(63, 127, 63)));
     const uint packed = (RadianceTag(key) << 19) | (rgb.b << 13) | (rgb.g << 6) | rgb.r;
     const uint2 at = RadianceTexel(key, table);
@@ -474,7 +475,7 @@ float ReadRadiance(uint key, uint table, out float3 color)
     // (a hit off screen reads up to four cells, each an atomic before)
     const uint packed = reflectionRadiance[at];
     const float3 rgb = float3(packed & 63, (packed >> 6) & 127, (packed >> 13) & 63) / float3(63, 127, 63);
-    color = UnpackHdr(rgb);
+    color = UnpackHdr(rgb) * (table == 1 ? 4.0 : 1.0);
     if ((packed >> 19) != RadianceTag(key)) return 0;
     const uint stored = reflectionRadiance[at + uint2(1, 0)];
     if (stored == 0) return 0;
@@ -673,12 +674,11 @@ void UpdateGains()
         float ambient = WorldAmbient(table);
         float gain = WorldGain(table);
         if (first.w >= uint(4 * GainScale)) ambient = lerp(ambient, clamp(float(first.z) / float(first.w), 0.0, 2.0), 0.05);
-        if (first.y >= uint(8 * GainScale)) {
-            const float screen = max(float(first.x) - ambient * float(albedoLit), 0.0);
-            // The reflections' table settled near 15 in game (the lamps' rebuilt light runs dim against the screen):
-            // capped at 8 it left lamp-lit places off screen half as bright as SSR showed them
-            gain = lerp(gain, clamp(screen / float(first.y), 0.25, 32.0), 0.05);
-        }
+        // One gain, the screen over the rebuilt light where both are known (the ambient is in the rebuilt light now, and
+        // is only reported): the ambient fitted beside it took what the lamps lit too and pushed the reflections' gain
+        // to its floor of 0.25, so a reflection off screen dimmed fourfold once its cached light aged. It eases slowly
+        // (2 % a frame) and stays within 0.5 to 8: what is left between the two is mostly the screen's specular
+        if (first.y >= uint(8 * GainScale)) gain = lerp(gain, clamp(float(first.x) / float(first.y), 0.5, 8.0), 0.02);
         lampState.Store4(GainReport + table * 64, first);
         lampState.Store4(GainReport + table * 64 + 16, uint4(asuint(gain), asuint(ambient), counts.x, counts.y));
         const uint4 hits = lampState.Load4(at + 44);
@@ -817,11 +817,14 @@ float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection
     // up to 0.12/0.13/0.14, in linear). The bounce left it to the world light match's ambient, a constant that followed
     // whatever was on screen
     const uint ambient = surface.material.w;
+    // A material whose ambient constant was not read gets Sikkmod's floor, as the game draws it (MIN_AMBIENT): left
+    // black, some 40 % of the hits had no rebuilt light at all, and the world light match fitted an ambient for them
+    // that swallowed the lamps' share
     albedo = diffuse ? SampleMaterial(diffuse, 0, uv, true) : 0.18;
-    if (wantLampLight == 0 && !ambient) return 0;
     float3 rebuilt = 0;
-    if (ambient && diffuse) {
-        const float3 tint = float3(ambient & 255, (ambient >> 8) & 255, (ambient >> 16) & 255) / 255.0;
+    {
+        const float3 tint = ambient ? float3(ambient & 255, (ambient >> 8) & 255, (ambient >> 16) & 255) / 255.0 :
+            float3(0.12, 0.13, 0.14);
         // Approximate the native ambient pass from the material and its own ambient colour.
         rebuilt += albedo * DecodeSrgb(tint);
     }
@@ -954,8 +957,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     float3 light = reflection ? measured : max(observed, emission) * confidence;
     if (confidence < 1) {
         float3 albedo;
-        const float3 rebuilt = RebuiltLight(surface, world, uv, reflection, albedo) * WorldGain(table) +
-            albedo * WorldAmbient(table);
+        const float3 rebuilt = RebuiltLight(surface, world, uv, reflection, albedo) * WorldGain(table);
         if (sampled) {
             uint unused;
             lampState.InterlockedAdd(GainOffset + table * 64 + 32, 1, unused);
