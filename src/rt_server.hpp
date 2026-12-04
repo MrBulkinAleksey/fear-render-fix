@@ -107,6 +107,7 @@ public:
         rt_link::Light lights[rt_link::MaxLights]{};
         float reflectionFullRoughness = 0.6f; // the game's [Lighting] ScreenReflectionsFullRes
         float emissiveBoost = 4.0f;           // the game's [RayTracing] BounceEmissive
+        bool fastReflections = false;         // the game's [RayTracing] FastReflections
     };
 
     // gameOcclusion and gameBounce, if given, also get the results with their view depth (fsr_link::Occlusion and
@@ -271,6 +272,7 @@ public:
         constants.emitterCount = settings.bounce ? activeEmitterCount_ : 0;
         constants.reflectionFullRoughness = settings.reflectionFullRoughness;
         constants.emissiveBoost = settings.emissiveBoost;
+        constants.fastReflections = settings.fastReflections ? 1u : 0u;
         std::copy_n(activeEmitters_.begin(), constants.emitterCount, constants.emitters);
         const bool cacheRadiance = (settings.reflection || settings.bounce) && useNativeColor;
         const bool clearRadiance = cacheRadiance && (!reflectionRadianceValid_ || !settings.historyValid || fresh || reflectionSourceChanged);
@@ -732,7 +734,8 @@ private:
         std::uint32_t atrousPass;
         float reflectionFullRoughness; // a receiver smoother than this traces its own reflection ray on the full grid
         float emissiveBoost;           // the bounce's light from glowing surfaces, times this
-        std::uint32_t padding[2];
+        std::uint32_t fastReflections; // smooth receivers on the full grid in a checkerboard, half of them a frame
+        std::uint32_t padding;
     };
     static_assert(offsetof(TraceConstants, lights) == 20 * 16);
     static_assert(rt_link::MaxLights == 48 && rt_link::ShadowLights == 4); // rt_trace.hlsl's cbuffer and atlas channels

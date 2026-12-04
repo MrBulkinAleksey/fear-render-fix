@@ -181,6 +181,9 @@ float rtBounceEmissive = 4.0f;
 bool rtAmbientOnlyCopied = false; // this frame's scene as the ambient pass left it is in the ambient-only copy
 IDirect3DTexture9* RtAmbientOnlyToApply(UINT width, UINT height);
 bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
+// [RayTracing] FastReflections: on the reflections' full grid smooth receivers trace in a checkerboard, half of them a
+// frame, and with ScreenReflectionsBlur 0 those of roughness 0.75 and over (half faded out) one ray a 2x2 block
+bool rtFastReflections = true;
 bool rtCharacters = true; // [RayTracing] Characters: characters and bodies in the traced scene
 std::vector<rt_link::Light> rtFrameLights;
 // [RayTracing] LightRadius: kept level lamps whose reach comes this close to the eye light the rays (game units)
@@ -371,9 +374,11 @@ float reflectionReactive = 0.5f;
 // ways, spread over the rest. That only holds while the hits blur by roughness: with [Lighting] ScreenReflectionsBlur 0
 // a rough partition's reflection is as sharp as a mirror's, and the half-size grid showed as a 2x2 checker with a
 // dotted edge (a brushed partition at roughness 0.66). Then every receiver traces its own ray
+// With [RayTracing] FastReflections, from 0.75 on (the composite fades reflections out from 0.7 to 0.8, so half shows)
+// the 2x2 grid is kept even when sharp: there it is half hidden, and those receivers are the commonest rough ones
 float ReflectionFullRoughness()
 {
-    return screenReflectionBlur < 0.05f ? 2.0f : screenReflectionFullRoughness;
+    return screenReflectionBlur < 0.05f ? (rtFastReflections ? 0.75f : 2.0f) : screenReflectionFullRoughness;
 }
 reflection_filter::SceneCopy reflectionScene;
 
@@ -4556,7 +4561,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
         (reflectionNormals ? fsr_link::RtReflectionNormals : 0) |
         (reflectionNormals && gbufferTargets.specularSrgb ? fsr_link::RtReflectionNormalsSrgb : 0) |
         (nativeColor ? fsr_link::RtNativeColor : 0) | (reflectionSource ? fsr_link::RtReflectionSource : 0) |
-        (ambientSource ? fsr_link::RtAmbientColor : 0);
+        (ambientSource ? fsr_link::RtAmbientColor : 0) | (rtFastReflections ? fsr_link::RtFastReflections : 0);
     if (!diffuseOnly && (((rtView == 1 || rtView == 2) && diffuse.occlusion) || (rtView == 4 && diffuse.bounce)))
         shared.rtView |= fsr_link::RtDiffuseViewReady;
     if (diffuseOnly) {
@@ -4948,6 +4953,8 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     setRayTracing(live_server::rtReflectionsRequest, live_server::rtReflectionsStatus, rtReflections, "rt-reflections");
     setRayTracing(live_server::rtLampShadowsRequest, live_server::rtLampShadowsStatus, rtLampShadows, "rt-lamp-shadows");
     setRayTracing(live_server::rtLampLightRequest, live_server::rtLampLightStatus, rtLampLight, "rt-lamp-light");
+    setRayTracing(live_server::rtFastReflectionsRequest, live_server::rtFastReflectionsStatus, rtFastReflections,
+        "rt-fast-reflections");
     setRayTracing(live_server::rtCharactersRequest, live_server::rtCharactersStatus, rtCharacters, "rt-characters");
     PollLightScan();
     const bool keyPressed = keyDown && !keyWasDown;
@@ -7534,6 +7541,7 @@ DWORD WINAPI Initialize(void* self)
         rtLampShadows = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampShadows", 0, path) != 0;
         rtLampLight = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampLight", 0, path) != 0;
         rtCharacters = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Characters", 1, path) != 0;
+        rtFastReflections = GetPrivateProfileIntW(L"RayTracing", L"FastReflections", 1, path) != 0;
         {
             wchar_t radius[32]{};
             GetPrivateProfileStringW(L"RayTracing", L"LightRadius", L"3000", radius, 32, path);

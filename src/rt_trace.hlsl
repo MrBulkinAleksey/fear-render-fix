@@ -86,7 +86,8 @@ cbuffer Constants : register(b0)
     uint atrousPass;    // Atrous: 0-3, which buffers it reads and writes
     float reflectionFullRoughness; // a receiver smoother than this traces its own reflection ray on the full grid
     float emissiveBoost;           // the bounce's light from glowing surfaces, times this ([RayTracing] BounceEmissive)
-    uint2 constantsPadding;
+    uint fastReflections;          // [RayTracing] FastReflections: smooth receivers in a checkerboard (ReflectionCheckerSkipped)
+    uint constantsPadding;
 };
 
 RaytracingAccelerationStructure scene : register(t0);
@@ -180,6 +181,18 @@ bool ReflectionSkipped(uint2 texel, int2 pixel)
 {
     if (ReflectionAnchor(texel) || reflectionNormalMode == 0) return false;
     return ReceiverRoughness(pixel) >= reflectionFullRoughness;
+}
+
+// FastReflections: on the full grid a smooth receiver's texel off its block's anchor traces every other frame, in a
+// checkerboard (frame even: the block's diagonal texel; odd: the two beside the anchor). The anchors trace every frame
+// for the rough blocks, the radiance cache and the lamp counts. A skipped texel's four neighbours all trace this frame:
+// FillReflection takes its reflection from them and the history leans on its own past more (ResolveReflection). The
+// reflections' trace took some 5.3 of the helper's 15 ms, most of it smooth receivers since every one has its own ray
+bool ReflectionCheckerSkipped(uint2 texel, int2 pixel)
+{
+    if (fastReflections == 0 || !FullReflectionGrid() || ReflectionAnchor(texel) || reflectionNormalMode == 0) return false;
+    if (((texel.x ^ texel.y ^ frame) & 1u) == 0) return false;
+    return ReceiverRoughness(pixel) < reflectionFullRoughness;
 }
 
 float3 Eye()
@@ -1002,7 +1015,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const int2 pixel = PixelOf(id.xy);
     bool valid;
     const float3 position = WorldAt(pixel, valid);
-    if (!valid || ReflectionSkipped(id.xy, pixel)) {
+    if (!valid || ReflectionSkipped(id.xy, pixel) || ReflectionCheckerSkipped(id.xy, pixel)) {
         ClearTrace(id.xy);
         return;
     }
@@ -1169,11 +1182,52 @@ void Trace(uint3 id : SV_DispatchThreadID)
 // the blocks around it on the same receiver (view depth, roughness). Trace has written every anchor and this writes
 // none, so the reads and writes never meet. The hit decides by weight: a texel between a hit and a miss takes the
 // side with more weight, as the history then treats it (a miss lowers the coverage, not the colour)
+// A checkerboard texel (ReflectionCheckerSkipped) from its four neighbours on the same receiver, which Trace wrote this
+// frame; a neighbour that is itself filled (a rough texel off its anchor, in this same dispatch) is passed over
+void FillCheckerTexel(uint2 texel, int2 pixel)
+{
+    bool valid;
+    const float3 position = WorldAt(pixel, valid);
+    if (!valid) return; // Trace cleared it
+    const float viewDepth = dot(worldToClip[3], float4(position, 1));
+    if (viewDepth <= 0 || viewDepth > 65504) return;
+    const float rough = ReceiverRoughness(pixel);
+    const float tolerance = max(3, 0.015 * viewDepth);
+    float3 sum = 0;
+    float total = 0, hitSum = 0, hitWeight = 0;
+    float2 normal = 0;
+    [unroll]
+    for (int i = 0; i < 4; ++i) {
+        const int2 offset = i < 2 ? int2(i * 2 - 1, 0) : int2(0, i * 2 - 5);
+        const int2 tap = int2(texel) + offset;
+        if (any(tap < 0) || any(tap >= int2(traceSize))) continue;
+        if (ReflectionSkipped(uint2(tap), PixelOf(uint2(tap)))) continue;
+        const float4 value = reflectionRaw[tap];
+        const float4 guide = reflectionGuide[tap];
+        if (value.a <= 0 || abs(value.a - viewDepth) > tolerance || abs(guide.w - rough) > 0.12 || !all(isfinite(value))) continue;
+        if (total == 0) normal = guide.xy;
+        total += 1;
+        if (guide.z > 0) {
+            sum += value.rgb;
+            hitSum += guide.z;
+            hitWeight += 1;
+        }
+    }
+    if (total <= 0) return;
+    const bool hit = hitWeight * 2 >= total;
+    reflectionRaw[texel] = float4(hit ? sum / hitWeight : 0, viewDepth);
+    reflectionGuide[texel] = float4(normal, hit ? hitSum / hitWeight : -1, rough);
+}
+
 [numthreads(8, 8, 1)]
 void FillReflection(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= traceSize)) return;
     const int2 pixel = PixelOf(id.xy);
+    if (ReflectionCheckerSkipped(id.xy, pixel)) {
+        FillCheckerTexel(id.xy, pixel);
+        return;
+    }
     if (!ReflectionSkipped(id.xy, pixel)) return;
     bool valid;
     const float3 position = WorldAt(pixel, valid);
@@ -1443,6 +1497,9 @@ void ResolveReflection(uint2 coord, float3 position)
                     // settle from noise after a turn; with the rays' normal averaged (ReflectionNormal) it shimmers
                     // little, and the history has little to hide
                     blend = lerp(0.6, 0.4, saturate(guide.w * 2));
+                    // A checkerboard texel's reflection this frame is its neighbours': half the weight, its own ray of
+                    // the last frame stays in the history
+                    if (ReflectionCheckerSkipped(coord, PixelOf(coord))) blend *= 0.5;
                     history /= total;
                     previousColor = history.rgb;
                     color.a = lerp(history.a, color.a, blend);

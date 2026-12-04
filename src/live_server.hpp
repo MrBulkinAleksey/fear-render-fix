@@ -95,6 +95,7 @@ inline std::atomic<int> rtBounceStatus = -1;
 inline std::atomic<int> rtReflectionsRequest = -1, rtReflectionsStatus = -1;
 inline std::atomic<int> rtLampShadowsRequest = -1, rtLampShadowsStatus = -1;
 inline std::atomic<int> rtLampLightRequest = -1, rtLampLightStatus = -1;
+inline std::atomic<int> rtFastReflectionsRequest = -1, rtFastReflectionsStatus = -1;
 // gbuffer-probe X Y [X Y ...]: the G-buffer (normal, albedo, specular with gloss) at up to eight render pixels, read
 // back at the next frame's end and logged as stage=gbuffer-probe lines; (x + 1) << 32 | (y + 1) a point, 0 none
 inline std::array<std::atomic<std::uint64_t>, 8> gbufferProbePoints{};
@@ -593,6 +594,9 @@ inline void Serve(SOCKET client)
             SendStatus(client, true);
         } else if (command == "rt-lamp-light on" || command == "rt-lamp-light off") {
             rtLampLightRequest.store(command.ends_with(" on"), std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command == "rt-fast-reflections on" || command == "rt-fast-reflections off") {
+            rtFastReflectionsRequest.store(command.ends_with(" on"), std::memory_order_relaxed);
             SendStatus(client, true);
         } else if (command.starts_with("gbuffer-probe ")) {
             std::string_view rest = command.substr(sizeof("gbuffer-probe ") - 1);
