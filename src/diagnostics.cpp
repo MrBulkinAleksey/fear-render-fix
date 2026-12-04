@@ -5785,6 +5785,7 @@ rt_link::Light EngineLight(const light_scan::EngineLamp& lamp)
     light.inverseRadius = 1.0f / lamp.radius;
     std::copy_n(lamp.color, 3, light.color);
     light.type = lamp.type;
+    light.flags = lamp.fill ? rt_link::LightFill : 0;
     const auto turn = [&](const std::array<float, 3>& v) {
         const float x = lamp.rotation[0], y = lamp.rotation[1], z = lamp.rotation[2], w = lamp.rotation[3];
         const float tx = 2 * (y * v[2] - z * v[1]), ty = 2 * (z * v[0] - x * v[2]), tz = 2 * (x * v[1] - y * v[0]);
@@ -5846,7 +5847,9 @@ void SyncEngineLights(ULONGLONG now)
         std::ptrdiff_t own = -1;
         for (std::size_t j = 0; j < registry.size(); ++j) {
             const auto& entry = registry[j];
-            if (entry.light.type != lamp.type || !sameSpot(entry.light.position, lamp.position)) continue;
+            // A fill lamp is never drawn: one beside a drawn point lamp is a light of its own
+            if (entry.light.type != lamp.type || bool(entry.light.flags & rt_link::LightFill) != lamp.fill ||
+                !sameSpot(entry.light.position, lamp.position)) continue;
             if (!entry.engine) drawn = true;
             else if (std::abs(1.0f / entry.light.inverseRadius - lamp.radius) < 1) own = std::ptrdiff_t(j);
         }
@@ -6045,7 +6048,7 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
         if (entry.Kept()) ++rtLink.lightsKept;
         if (!useLampRegistry || !eye || entry.lastFrame == frame) continue;
         auto light = entry.light;
-        light.flags = 0;
+        light.flags &= rt_link::LightFill;
         if (entry.Kept()) {
             double distance = 0;
             for (unsigned axis = 0; axis < 3; ++axis) {
@@ -7354,7 +7357,7 @@ void RtSceneEndFrame()
         Log("status stage=rt-props kept=%zu removed=%u hidden=%u depth_reads=%u depth_busy=%u", rtLink.props.size(), rtLink.propsRemoved,
             rtLink.propsHidden, propDepth.reads, propDepth.busy);
         Log("status stage=rt-lights registry=%zu kept=%u moving=%zu sent=%u sent_drawn=%u sent_registry=%u radius=%.0f "
-            "moved_ever=%u free_slots=%zu next_slot=%u engine=%zu engine_objects=%u engine_censuses=%u",
+            "moved_ever=%u free_slots=%zu next_slot=%u engine=%zu engine_objects=%u engine_censuses=%u fills=%zu sent_fills=%zu",
             rtLink.levelLights.size(), rtLink.lightsKept,
             static_cast<std::size_t>(std::count_if(rtLink.levelLights.begin(), rtLink.levelLights.end(),
                 [](const auto& entry) { return entry.moving; })),
@@ -7362,7 +7365,11 @@ void RtSceneEndFrame()
             rtLink.lightsMoved, rtLink.freeLightSlots.size(), rtLink.nextLightSlot,
             static_cast<std::size_t>(std::count_if(rtLink.levelLights.begin(), rtLink.levelLights.end(),
                 [](const auto& entry) { return entry.engine; })),
-            light_scan::engine::objects.load(std::memory_order_relaxed), light_scan::engine::censuses.load(std::memory_order_relaxed));
+            light_scan::engine::objects.load(std::memory_order_relaxed), light_scan::engine::censuses.load(std::memory_order_relaxed),
+            static_cast<std::size_t>(std::count_if(rtLink.levelLights.begin(), rtLink.levelLights.end(),
+                [](const auto& entry) { return (entry.light.flags & rt_link::LightFill) != 0; })),
+            static_cast<std::size_t>(std::count_if(header.lights, header.lights + header.lightCount,
+                [](const auto& light) { return (light.flags & rt_link::LightFill) != 0; })));
     } else if (rtLink.failed) {
         Log("status stage=rt-link failed=1");
     }

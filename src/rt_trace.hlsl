@@ -141,6 +141,7 @@ RWByteAddressBuffer lampState : register(u19);
 
 static const uint LampStateSlots = 1024;    // rt_link::LightSlots
 static const uint LightDrawn = 1;           // rt_link::LightDrawn
+static const uint LightFill = 4;            // rt_link::LightFill: no shadow ray, no dark vote
 static const uint LampDarkFrames = 6;
 static const uint LampReceiverTexels = 12;
 static const uint GainOffset = LampStateSlots * 16;
@@ -567,7 +568,7 @@ float3 ProjectedColor(PointLight light, float3 world)
 // off (or never lighting anything the game shows), so the rays leave it out too until the game draws it again.
 bool LampDark(PointLight light)
 {
-    if (light.slot == 0 || light.slot > LampStateSlots || (light.flags & LightDrawn) != 0) return false;
+    if (light.slot == 0 || light.slot > LampStateSlots || (light.flags & (LightDrawn | LightFill)) != 0) return false;
     const uint2 state = lampState.Load2((light.slot - 1) * 16);
     return state.x == light.generation && state.y >= LampDarkFrames;
 }
@@ -592,7 +593,7 @@ void CountLampReceivers(float3 world, float3 normal)
     [loop]
     for (uint i = 0; i < lightCount; ++i) {
         const PointLight light = lights[i];
-        if (light.slot == 0 || light.slot > LampStateSlots || (light.flags & LightDrawn) != 0) continue;
+        if (light.slot == 0 || light.slot > LampStateSlots || (light.flags & (LightDrawn | LightFill)) != 0) continue;
         uint unused;
         if (LampReaches(light, world, normal)) lampState.InterlockedAdd((light.slot - 1) * 16 + 8, 1, unused);
     }
@@ -607,7 +608,7 @@ void UpdateLampState(uint index)
     const uint4 state = lampState.Load4(at);
     const bool same = state.x == light.generation;
     uint dark = same ? state.y : 0;
-    if ((light.flags & LightDrawn) != 0) dark = 0;
+    if ((light.flags & (LightDrawn | LightFill)) != 0) dark = 0;
     else if (same && state.z >= LampReceiverTexels) dark = min(dark + 1, 255u);
     lampState.Store4(at, uint4(light.generation, dark, 0, 0));
 }
@@ -662,6 +663,9 @@ void UpdateGains()
 {
     [unroll]
     for (uint table = 0; table < 2; ++table) {
+        // Each call matches only its own table (0 the bounce, 1 the reflections): the diffuse call, after the
+        // reflections', reset the reflections' sums and reported them empty ("sampled hits 0") every time
+        if (table == 0 ? wantBounce == 0 : wantReflection == 0) continue;
         const uint at = GainOffset + table * 64;
         const uint4 first = lampState.Load4(at);
         const uint4 counts = lampState.Load4(at + 24);   // lit, unlit, off-screen, black
@@ -711,6 +715,7 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
     float4 rank = 0;
     float4 bound = 0;
     float attenuations[4] = {0, 0, 0, 0};
+    float3 fill = 0;
     [loop]
     for (uint i = 0; i < lightCount; ++i) {
         const float4 sphere = float4(lights[i].position, lights[i].inverseRadius);
@@ -726,6 +731,11 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
         const float falloff = 1 - normalized * normalized * normalized * normalized;
         const float meters = distance * 0.01;
         float attenuated = cosine * falloff * falloff / ((meters * meters + 2) * light.inverseRadius * 100);
+        // A fill lamp casts no shadow in the game either: added as it is, outside the four that take shadow rays
+        if (light.flags & LightFill) {
+            fill += light.color * attenuated;
+            continue;
+        }
         float score = max(light.color.r, max(light.color.g, light.color.b)) * attenuated;
         if (score <= bound[3] || !SpotCovers(light, world) || LampDark(light)) continue;
         uint index = i;
@@ -767,7 +777,7 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
             colors[b + 1] = col;
         }
     }
-    float3 result = 0;
+    float3 result = fill;
     uint contributors = 0;
     [loop]
     for (uint selected = 0; selected < (reflection ? 4u : 2u); ++selected) {

@@ -38,6 +38,9 @@ enum LightType : std::uint32_t { Point, Spot, Cube };
 // is taken as switched off after a few frames (rt_trace.hlsl LampDark).
 constexpr std::uint32_t LightDrawn = 1;
 constexpr std::uint32_t LightUnstableShadow = 2;
+// A fill lamp (the engine's type 2, Sikkmod's PointFill pass): no shadow, never drawn as a light of its own, so never
+// voted dark either
+constexpr std::uint32_t LightFill = 4;
 constexpr std::uint32_t TextureSrgb = 0x80000000u;
 
 struct Light {
@@ -50,7 +53,7 @@ struct Light {
     std::uint32_t texture;     // zero until a projector's image is available
     std::uint32_t slot;        // the level registry's slot, one up; 0 for none
     std::uint32_t generation;  // a new number whenever a slot is given to another lamp
-    std::uint32_t flags;       // LightDrawn, LightUnstableShadow
+    std::uint32_t flags;       // LightDrawn, LightUnstableShadow, LightFill
 };
 static_assert(sizeof(Light) == 128);
 

@@ -642,6 +642,7 @@ struct EngineLamp {
     std::uint32_t type;   // rt_link::LightType: 0 point, 1 spot, 2 cube
     float rotation[4];    // x, y, z, w: (0, 0, 1) turned by it is a spot's or cube's axis
     float cone[2];        // a spot's full angles across and up, radians
+    bool fill;            // type 2: a fill lamp, lit by Sikkmod's PointFill pass on each object (no shadow)
 };
 
 namespace engine {
@@ -652,15 +653,19 @@ inline std::atomic<bool> censusWanted = true;
 inline std::atomic<bool> running = false;
 inline std::atomic<unsigned> objects = 0, censuses = 0;
 
-// Type at +0x105 (1 point, 4 spot, 5 cube; 2 and 3 are never drawn as lights), position +0x20, radius +0x12C,
+// Type at +0x105 (1 point, 2 point fill, 4 spot, 5 cube; 3, directional, left out), position +0x20, radius +0x12C,
 // intensity +0xE4, colour bytes R, G, B at +0x38, rotation +0xA8, cone +0xF0/+0xF4. The shaders' colour is the
 // intensity times the brightest byte over 255 times each byte's share of it to the power 2.2 (within 1 % in game)
 inline bool Decode(const std::uint32_t* words, std::uint32_t vtable, EngineLamp& lamp)
 {
     if (words[0] != vtable) return false;
     const unsigned kind = (words[0x104 / 4] >> 8) & 0xff;
-    if (kind != 1 && kind != 4 && kind != 5) return false;
-    lamp.type = kind == 1 ? 0u : kind == 4 ? 1u : 2u;
+    // Fill lamps (2) have no light pass of their own: Sikkmod lights each object by up to three of them in its PointFill
+    // pass (vObjectFillLightColor, no shadow). Left out, the light rebuilt for hits off screen lacked them and ran far
+    // darker than the screen, so a reflection dimmed as its cached screen light aged
+    if (kind != 1 && kind != 2 && kind != 4 && kind != 5) return false;
+    lamp.type = kind == 1 || kind == 2 ? 0u : kind == 4 ? 1u : 2u;
+    lamp.fill = kind == 2;
     for (unsigned i = 0; i < 3; ++i) lamp.position[i] = AsFloat(words[0x20 / 4 + i]);
     lamp.radius = AsFloat(words[0x12C / 4]);
     const float intensity = AsFloat(words[0xE4 / 4]);
@@ -724,7 +729,7 @@ inline DWORD WINAPI Thread(LPVOID)
             if (!Decode(words, vtable, lamp)) continue;
             // Each lamp has two objects (a server's and a client's): one lamp
             const bool known = std::any_of(found.begin(), found.end(), [&](const EngineLamp& other) {
-                return other.type == lamp.type && std::abs(other.radius - lamp.radius) < 1 &&
+                return other.type == lamp.type && other.fill == lamp.fill && std::abs(other.radius - lamp.radius) < 1 &&
                     std::abs(other.position[0] - lamp.position[0]) < 2 && std::abs(other.position[1] - lamp.position[1]) < 2 &&
                     std::abs(other.position[2] - lamp.position[2]) < 2;
             });

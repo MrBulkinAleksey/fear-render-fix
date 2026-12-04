@@ -1060,6 +1060,9 @@ private:
         // visibility bits of their own
         for (unsigned i = 0; i < std::min(header.lightCount, rt_link::MaxLights); ++i) {
             const auto& light = header.lights[i];
+            // A fill lamp has no fixture: it stands in for light bounced or spilled (one inside a vending machine
+            // would have taken its glow away)
+            if (light.flags & rt_link::LightFill) continue;
             float boxDistance2 = 0, centerDistance2 = 0;
             if (compact) for (unsigned axis = 0; axis < 3; ++axis) {
                 const float offset = center[axis] - light.position[axis];
