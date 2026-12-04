@@ -87,8 +87,19 @@ cbuffer Constants : register(b0)
     float reflectionFullRoughness; // a receiver smoother than this traces its own reflection ray on the full grid
     float emissiveBoost;           // the bounce's light from glowing surfaces, times this ([RayTracing] BounceEmissive)
     uint fastReflections;          // [RayTracing] FastReflections: smooth receivers in a checkerboard (ReflectionCheckerSkipped)
-    uint constantsPadding;
+    uint skip;                     // live rt-skip: parts of the trace left out to measure their cost (Skip*)
 };
+
+// rt-skip bits: each leaves one part of the trace out, for a cost measurement only (the image is wrong meanwhile)
+static const uint SkipViewRay = 1;          // the view ray (and the radiance cache's observations at the anchors)
+static const uint SkipReflectionRay = 2;    // the reflection's ray and its hit's light
+static const uint SkipReflectionNormal = 4; // the reflection normal's nine taps: the geometric normal instead
+static const uint SkipLampCount = 8;        // the receivers counted for the lamps' dark votes
+static const uint SkipOcclusionRays = 16;   // the occlusion's own rays
+static const uint SkipBounceRays = 32;      // the bounce's hemisphere rays
+static const uint SkipEmitter = 64;         // the bounce's ray to a listed emitter
+static const uint SkipRadianceCache = 128;  // a hit off screen reads no radiance cache
+static const uint SkipHitLight = 256;       // a hit's light: the ray alone
 
 RaytracingAccelerationStructure scene : register(t0);
 Texture2D<float> depth : register(t1);
@@ -755,7 +766,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
 {
     HitSurface surface;
     hit = TraceNearest(ray, true, true, surface, reflection ? 0xffu : WorldRays);
-    if (hit < 0) return 0;
+    if (hit < 0 || (skip & SkipHitLight)) return 0;
     const float3 world = ray.Origin + ray.Direction * hit;
     const uint emissive = surface.material.z >> 16;
     const uint diffuse = surface.material.z & 0xffffu;
@@ -766,7 +777,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     const uint table = reflection ? 1 : 0;
     float confidence = visible;
     float3 measured = shown * visible;
-    if ((colorInputs & 1u) && surface.level) {
+    if ((colorInputs & 1u) && surface.level && !(skip & SkipRadianceCache)) {
         const float3 cellPosition = world / 6;
         const int3 cell = int3(round(cellPosition));
         const uint key = RadianceKey(cell, surface);
@@ -944,7 +955,7 @@ float3 StoredNormal(int2 pixel, out bool written)
 // a smear softer than the history it came from. Relief larger than the window stays
 float3 ReflectionNormal(int2 pixel, float3 geometric)
 {
-    [branch] if (reflectionNormalMode == 0) return geometric;
+    [branch] if (reflectionNormalMode == 0 || (skip & SkipReflectionNormal)) return geometric;
     bool written;
     const float3 centre = StoredNormal(pixel, written);
     if (!written) return 0;
@@ -1088,7 +1099,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
         ray.Direction = forward;
         ray.TMin = 0;
         ray.TMax = distance * 1.05 + 50 - start;
-        hit = TraceNearest(ray, observeRadiance, false, primary);
+        primary = (HitSurface)0;
+        hit = -1;
+        if (!(skip & SkipViewRay) || view == 3) hit = TraceNearest(ray, observeRadiance, false, primary);
         if (hit >= 0) hit += start;
     }
     if (view == 3) {
@@ -1109,7 +1122,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 bitangent = cross(normal, tangent);
     const float3 origin = surface + normal * (onScene ? bias : bias + 0.01 * distance);
 
-    if (countLamps) CountLampReceivers(surface, normal);
+    if (countLamps && !(skip & SkipLampCount)) CountLampReceivers(surface, normal);
 
     uint rotationState = Hash(id.x * 1973 + id.y * 9277 + 1);
     if (wantReflection != 0) {
@@ -1130,7 +1143,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
             // The hit's light over a third of the lobe's width (LightAt keeps at least a pixel either way): the full width
             // smeared the floor next to the sharp screen reflection, none left each half-size texel's hit snapping between
             // screen pixels with FSR's shift, a noise the history took long to settle
-            if (cosine > 0 && dot(ray.Direction, normal) > 0) reflection = HitRadiance(ray, eye, true, rough * rough * 0.07 * 0.3, hit);
+            if (cosine > 0 && dot(ray.Direction, normal) > 0 && !(skip & SkipReflectionRay)) reflection = HitRadiance(ray, eye, true, rough * rough * 0.07 * 0.3, hit);
             reflectionRaw[id.xy] = float4(reflection, viewDepth);
             reflectionGuide[id.xy] = float4(PackNormal(shading), hit, rough);
         }
@@ -1141,7 +1154,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     // further) and their nearest hits count towards the occlusion: of its 8 rays only the rest are traced (8 rays took
     // some 2.4 of the helper's 15 ms)
     const bool sharedRays = rays != 0 && wantBounce != 0 && hemisphereRays != 0 && bounceReach >= reach;
-    const uint occlusionRays = sharedRays ? rays - min(rays, hemisphereRays) : rays;
+    const uint occlusionRays = (skip & SkipOcclusionRays) ? 0u : sharedRays ? rays - min(rays, hemisphereRays) : rays;
     float occluded = 0;
     const float2 occlusionRotation = float2(GradientNoise(float2(id.xy), frame), GradientNoise(float2(id.yx) + 37, frame + 17));
     for (uint i = 0; i < occlusionRays; ++i) {
@@ -1157,7 +1170,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     float3 bounce = 0;
     if (wantBounce != 0) {
         const float2 bounceRotation = float2(GradientNoise(float2(id.xy) + 71, frame + 29), GradientNoise(float2(id.yx) + 113, frame + 43));
-        for (uint i = 0; i < hemisphereRays; ++i) {
+        for (uint i = 0; i < ((skip & SkipBounceRays) ? 0u : hemisphereRays); ++i) {
             RayDesc ray;
             ray.Origin = origin;
             ray.Direction = Hemisphere(normal, tangent, bitangent, Sequence(frame * hemisphereRays + i, bounceRotation));
@@ -1169,7 +1182,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
             if (sharedRays && distanceHit >= 0 && distanceHit < reach) occluded += 1 - distanceHit / reach;
         }
         bounce /= max(hemisphereRays, 1u);
-        if (emitterCount > 0 && bounceRays > 0) {
+        if (emitterCount > 0 && bounceRays > 0 && !(skip & SkipEmitter)) {
             uint emitterState = Hash(rotationState + frame * 26699);
             bounce += SampleEmitter(origin, normal, emitterState);
         }

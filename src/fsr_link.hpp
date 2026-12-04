@@ -45,6 +45,8 @@ constexpr std::uint32_t RtReflectionSource = 2048; // SSR input after scene ligh
 constexpr std::uint32_t RtDiffuseViewReady = 4096; // Show the diffuse pass already queued for this frame
 constexpr std::uint32_t RtAmbientColor = 8192; // opaque scene before the game's additive light passes
 constexpr std::uint32_t RtFastReflections = 16384; // [RayTracing] FastReflections: smooth texels in a checkerboard
+// Live rt-skip: parts of the trace left out to measure their cost (rt_trace.hlsl Skip*), 9 bits from bit 15
+constexpr std::uint32_t RtSkipShift = 15, RtSkipMask = 511;
 
 struct Shared {
     // Written once by the game before the helper starts

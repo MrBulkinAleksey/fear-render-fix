@@ -85,6 +85,8 @@ inline std::atomic<int> indirectRaysRequest = -1;  // 1 rays marched through the
 // rt-view: the ray-traced debug view to show (0-5, see [RayTracing] DebugView); rtViewStatus is the one shown, or -1
 // with ray tracing off
 inline std::atomic<int> rtViewRequest = -1;
+// rt-skip N (0-511): parts of the trace left out for a cost measurement (rt_trace.hlsl Skip*), 0 none
+inline std::atomic<int> rtSkipRequest = -1;
 inline std::atomic<int> rtViewStatus = -1;
 // rt-ao on|off: the traced occlusion in place of the screen-space one; rtAoStatus 1 on, 0 off, -1 ray tracing off
 inline std::atomic<int> rtAoRequest = -1;
@@ -626,6 +628,10 @@ inline void Serve(SOCKET client)
             SendStatus(client, true);
         } else if (command.size() == 9 && command.starts_with("rt-view ") && command[8] >= '0' && command[8] <= '5') {
             rtViewRequest.store(command[8] - '0', std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command.starts_with("rt-skip ") && command.size() > 8 && command.size() <= 11 &&
+            command.find_first_not_of("0123456789", 8) == std::string_view::npos && std::stoi(std::string(command.substr(8))) <= 511) {
+            rtSkipRequest.store(std::stoi(std::string(command.substr(8))), std::memory_order_relaxed);
             SendStatus(client, true);
         } else if (command == "indirect-rays on" || command == "indirect-rays off") {
             indirectRaysRequest.store(command == "indirect-rays on" ? 1 : 0, std::memory_order_relaxed);

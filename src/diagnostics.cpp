@@ -184,6 +184,7 @@ bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
 // [RayTracing] FastReflections: on the reflections' full grid smooth receivers trace in a checkerboard, half of them a
 // frame, and with ScreenReflectionsBlur 0 those of roughness 0.75 and over (half faded out) one ray a 2x2 block
 bool rtFastReflections = true;
+std::uint32_t rtSkip = 0; // live rt-skip: trace parts left out for a cost measurement
 bool rtCharacters = true; // [RayTracing] Characters: characters and bodies in the traced scene
 std::vector<rt_link::Light> rtFrameLights;
 // [RayTracing] LightRadius: kept level lamps whose reach comes this close to the eye light the rays (game units)
@@ -4561,7 +4562,8 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
         (reflectionNormals ? fsr_link::RtReflectionNormals : 0) |
         (reflectionNormals && gbufferTargets.specularSrgb ? fsr_link::RtReflectionNormalsSrgb : 0) |
         (nativeColor ? fsr_link::RtNativeColor : 0) | (reflectionSource ? fsr_link::RtReflectionSource : 0) |
-        (ambientSource ? fsr_link::RtAmbientColor : 0) | (rtFastReflections ? fsr_link::RtFastReflections : 0);
+        (ambientSource ? fsr_link::RtAmbientColor : 0) | (rtFastReflections ? fsr_link::RtFastReflections : 0) |
+        (rtSkip << fsr_link::RtSkipShift);
     if (!diffuseOnly && (((rtView == 1 || rtView == 2) && diffuse.occlusion) || (rtView == 4 && diffuse.bounce)))
         shared.rtView |= fsr_link::RtDiffuseViewReady;
     if (diffuseOnly) {
@@ -4921,6 +4923,10 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     EndCloudFrame(cloudsKeyDown && !cloudsKeyWasDown && foreground == GetCurrentProcessId());
     cloudsKeyWasDown = cloudsKeyDown;
     const bool rtViewKeyDown = modifiers && (GetAsyncKeyState(VK_F5) & 0x8000);
+    if (const int skip = live_server::rtSkipRequest.exchange(-1, std::memory_order_relaxed); skip >= 0) {
+        rtSkip = std::uint32_t(skip) & fsr_link::RtSkipMask;
+        Log("status stage=rt-skip mask=%u source=live", rtSkip);
+    }
     const int rtViewRequested = live_server::rtViewRequest.exchange(-1, std::memory_order_relaxed);
     if (rtEnabled && rtViewRequested >= 0) {
         rtView = std::uint32_t(rtViewRequested);
