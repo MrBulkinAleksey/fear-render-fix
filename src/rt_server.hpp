@@ -285,27 +285,18 @@ public:
             light.texture = found == textureSlots_.end() ? 0 : found->second;
         }
         Bind(list, constants);
-        if (cacheRadiance && (clearRadiance || lastSweepFrame_ != settings.frame)) {
-            lastSweepFrame_ = settings.frame;
+        if (cacheRadiance && clearRadiance) {
+            // Whole table after a cut. Otherwise nothing is cleared: each entry carries the frame it was stored and
+            // fades out with its age (rt_trace.hlsl RadianceLife), so a sample nobody sees again (a flashlight's spot, a
+            // lamp that went dark) leaves, and the entries of a room seen together fade together
             const UINT zero[4]{};
             auto gpu = heap_->GetGPUDescriptorHandleForHeapStart();
             gpu.ptr += UINT64(ReflectionRadiance) * descriptorSize_;
-            // Whole table after a cut; otherwise one band of rows a frame, so a sample nobody sees again (a flashlight's
-            // spot, a lamp that went dark) leaves within RadianceSweepFrames. What is on screen is stored again within
-            // a few frames.
-            constexpr UINT rows = (RadianceSide + RadianceSweepFrames - 1) / RadianceSweepFrames;
-            const LONG top = LONG((radianceSweep_++ % RadianceSweepFrames) * rows);
-            const LONG bottom = std::min(top + LONG(rows), LONG(RadianceSide));
-            // The same band of both tables (diffuse observations and filtered reflection hits)
-            const D3D12_RECT bands[2] = {{0, top, LONG(RadianceSide), bottom},
-                {0, top + LONG(RadianceSide), LONG(RadianceSide), bottom + LONG(RadianceSide)}};
-            if (clearRadiance || top < bottom) {
-                list->ClearUnorderedAccessViewUint(gpu, radianceClearHeap_->GetCPUDescriptorHandleForHeapStart(),
-                    reflectionRadiance_.Get(), zero, clearRadiance ? 0 : 2, clearRadiance ? nullptr : bands);
-                Barrier(list);
-            }
-            reflectionRadianceValid_ = true;
+            list->ClearUnorderedAccessViewUint(gpu, radianceClearHeap_->GetCPUDescriptorHandleForHeapStart(),
+                reflectionRadiance_.Get(), zero, 0, nullptr);
+            Barrier(list);
         }
+        if (cacheRadiance) reflectionRadianceValid_ = true;
         // GPU time of each pass (TimingMarks around them), read back TimingRing calls later and logged every 600
         const unsigned timingCall = timingCall_++ % TimingRing;
         ReadTiming(timingCall);
@@ -518,7 +509,7 @@ public:
             textureWritten_ = texcoordsWritten_ = 0;
             reflectionRadianceValid_ = false;
             bounceKept_ = false;
-            lastDiffuseFrame_ = lastReflectionFrame_ = lastSweepFrame_ = 0;
+            lastDiffuseFrame_ = lastReflectionFrame_ = 0;
             blasBytes_ = 0;
             triangles_ = 0;
             built_ = false;
@@ -756,8 +747,6 @@ private:
     static constexpr unsigned ConstantStride = (sizeof(TraceConstants) + 255) & ~255u;
     static constexpr unsigned ConstantEntries = 64;
     static constexpr unsigned RadianceSide = 1024; // one table's side, as rt_trace.hlsl's world-space radiance cache
-    static constexpr unsigned RadianceSweepFrames = 256; // every row cleared once in this many traced frames
-    std::uint32_t radianceSweep_ = 0;
 
     // The table rt_trace.hlsl reads: t1 depth, t2 scene, then u0 occlusion, u1 output, u2 raw, u3 and u4 the
     // histories, u5 the game's occlusion, u6 raw bounce, u7 and u8 its histories, u9 the game's bounce
@@ -844,7 +833,8 @@ private:
         D3D12_UNORDERED_ACCESS_VIEW_DESC radianceView{};
         radianceView.Format = DXGI_FORMAT_R32_UINT;
         radianceView.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        reflectionRadiance_ = Texture(RadianceSide, 2 * RadianceSide, radianceView.Format); // two tables, one above the other
+        // Two tables, one above the other; each entry two words side by side (light, the frame it was stored)
+        reflectionRadiance_ = Texture(2 * RadianceSide, 2 * RadianceSide, radianceView.Format);
         device_->CreateUnorderedAccessView(reflectionRadiance_.Get(), nullptr, &radianceView,
             radianceClearHeap_->GetCPUDescriptorHandleForHeapStart());
         WriteView(reflectionRadiance_.Get(), radianceView.Format, ReflectionRadiance);
@@ -981,7 +971,7 @@ private:
     bool hadReflectionSource_ = false;
     bool diffuseNativeColor_ = false, reflectionNativeColor_ = false;
     std::uint32_t parity_ = 0;
-    std::uint64_t lastDiffuseFrame_ = 0, lastReflectionFrame_ = 0, lastSweepFrame_ = 0;
+    std::uint64_t lastDiffuseFrame_ = 0, lastReflectionFrame_ = 0;
     std::uint32_t traceWidth_ = 0, traceHeight_ = 0;          // the occlusion's and the bounce's, half the render size
     std::uint32_t reflectionWidth_ = 0, reflectionHeight_ = 0; // the reflections', the render size
     ID3D12Resource* depthView_ = nullptr;

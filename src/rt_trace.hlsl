@@ -129,7 +129,7 @@ RWTexture2D<float4> gameBounce : register(u9);     // the bounce with its view d
 RWTexture2D<float4> reflectionRaw : register(u10);
 RWTexture2D<float4> gameReflection : register(u11);
 RWTexture2D<float4> gameLampShadows : register(u12);
-RWTexture2D<uint> reflectionRadiance : register(u13);
+RWTexture2D<uint> reflectionRadiance : register(u13); // per entry two words: packed light, then the frame it was stored (+1)
 RWTexture2D<float4> reflectionGuide : register(u14);    // octahedral receiver normal, hit distance, roughness
 RWTexture2D<float4> reflectionHistoryA : register(u15); // RGB and hit coverage
 RWTexture2D<float4> reflectionHistoryB : register(u16);
@@ -440,8 +440,13 @@ uint RadianceKey(int3 cell, HitSurface surface)
 // Reflection hits may store a roughness-filtered observation. Keep those out of the diffuse cache.
 uint2 RadianceTexel(uint key, uint table)
 {
-    return uint2(key & 1023u, ((key >> 10) & 1023u) + table * 1024u);
+    return uint2((key & 1023u) * 2, ((key >> 10) & 1023u) + table * 1024u);
 }
+
+// An entry counts fully for RadianceLife frames after it was stored, then fades out over as many again. The table was
+// cleared a band of rows a frame (every row once in 256 frames): the entries of a room just off screen, spread over the
+// table by their hash, dropped out one by one, and its reflection went blotched before it went to the world's light
+static const uint RadianceLife = 600;
 
 uint RadianceTag(uint key)
 {
@@ -457,9 +462,11 @@ void StoreRadiance(uint key, float3 color, uint table)
     const uint2 at = RadianceTexel(key, table);
     uint unused;
     InterlockedExchange(reflectionRadiance[at], packed, unused);
+    reflectionRadiance[at + uint2(1, 0)] = frame + 1;
 }
 
-bool ReadRadiance(uint key, uint table, out float3 color)
+// The entry's weight: 0 for another key's entry or none, 1 while fresh, falling to 0 as it ages
+float ReadRadiance(uint key, uint table, out float3 color)
 {
     const uint2 at = RadianceTexel(key, table);
     // A plain load: a 32-bit word is never torn, and an entry another thread replaces this frame is as good either way
@@ -467,7 +474,11 @@ bool ReadRadiance(uint key, uint table, out float3 color)
     const uint packed = reflectionRadiance[at];
     const float3 rgb = float3(packed & 63, (packed >> 6) & 127, (packed >> 13) & 63) / float3(63, 127, 63);
     color = UnpackHdr(rgb);
-    return (packed >> 19) == RadianceTag(key);
+    if ((packed >> 19) != RadianceTag(key)) return 0;
+    const uint stored = reflectionRadiance[at + uint2(1, 0)];
+    if (stored == 0) return 0;
+    const uint age = frame + 1 - stored;
+    return age >= 2 * RadianceLife ? 0 : 1 - saturate(float(int(age) - int(RadianceLife)) / RadianceLife);
 }
 
 float3 DecodeSrgb(float3 value)
@@ -852,18 +863,20 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
             float found = 0;
             float3 value;
             const float centreWeight = (1 - toward.x) * (1 - toward.y) * (1 - toward.z);
-            if (ReadRadiance(key, table, value)) {
-                cached += value * centreWeight;
-                found += centreWeight;
+            const float centreFresh = ReadRadiance(key, table, value) * centreWeight;
+            if (centreFresh > 0) {
+                cached += value * centreFresh;
+                found += centreFresh;
             }
             [unroll]
             for (uint a = 0; a < 3; ++a) {
                 int3 across = 0;
                 across[a] = offset[a] >= 0 ? 1 : -1;
                 const float w = centreWeight / max(1 - toward[a], 1e-3) * toward[a];
-                if (w > 0.01 && ReadRadiance(RadianceKey(cell + across, surface), table, value)) {
-                    cached += value * w;
-                    found += w;
+                const float fresh = w > 0.01 ? ReadRadiance(RadianceKey(cell + across, surface), table, value) * w : 0;
+                if (fresh > 0) {
+                    cached += value * fresh;
+                    found += fresh;
                 }
             }
             const float possible = centreWeight + dot(centreWeight / max(1 - toward, 1e-3), toward);
