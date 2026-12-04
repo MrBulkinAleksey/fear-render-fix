@@ -630,10 +630,11 @@ float Luma(float3 color)
 //   sampled hits: 44 all, 48 on screen, 52 with a diffuse map, 56 with a surface normal, 60 emissive
 static const uint GainReport = GainOffset + 128;
 
+// The world light off screen against the screen: 1, as RebuiltLight follows Sikkmod's formulas (UpdateGains keeps the
+// measured ratio for the log only)
 float WorldGain(uint table)
 {
-    const float gain = asfloat(lampState.Load(GainOffset + table * 64 + 16));
-    return gain > 0.01 && gain < 100 ? gain : 1;
+    return 1;
 }
 
 float WorldAmbient(uint table)
@@ -672,13 +673,14 @@ void UpdateGains()
         const uint4 counts = lampState.Load4(at + 24);   // lit, unlit, off-screen, black
         const uint albedoLit = lampState.Load(at + 40);
         float ambient = WorldAmbient(table);
-        float gain = WorldGain(table);
+        float gain = asfloat(lampState.Load(at + 16)); // the measured ratio, kept for the log
+        if (!(gain >= 0 && gain <= 64)) gain = 1;
         if (first.w >= uint(4 * GainScale)) ambient = lerp(ambient, clamp(float(first.z) / float(first.w), 0.0, 2.0), 0.05);
-        // One gain, the screen over the rebuilt light where both are known (the ambient is in the rebuilt light now, and
-        // is only reported): the ambient fitted beside it took what the lamps lit too and pushed the reflections' gain
-        // to its floor of 0.25, so a reflection off screen dimmed fourfold once its cached light aged. It eases slowly
-        // (2 % a frame) and stays within 0.5 to 8: what is left between the two is mostly the screen's specular
-        if (first.y >= uint(8 * GainScale)) gain = lerp(gain, clamp(float(first.x) / float(first.y), 0.5, 8.0), 0.02);
+        // The screen over the rebuilt light where both are known, reported only: the rebuilt light follows Sikkmod's own
+        // formulas now, and any gain matched to what is on screen follows the view (in game 3.5 with a lit room and its
+        // highlights in view, 0.9 in the corridor round the corner), so a reflection off screen brightened and dimmed
+        // as the player walked. The light off screen keeps gain 1; it lacks the screen's specular highlights
+        if (first.y >= uint(8 * GainScale)) gain = lerp(gain, clamp(float(first.x) / float(first.y), 0.0, 64.0), 0.05);
         lampState.Store4(GainReport + table * 64, first);
         lampState.Store4(GainReport + table * 64 + 16, uint4(asuint(gain), asuint(ambient), counts.x, counts.y));
         const uint4 hits = lampState.Load4(at + 44);
@@ -686,7 +688,7 @@ void UpdateGains()
         lampState.Store4(GainReport + table * 64 + 32, uint4(counts.z, counts.w, albedoLit, hits.x));
         lampState.Store4(GainReport + table * 64 + 48, uint4(hits.y, hits.z, hits.w, emissiveHits));
         lampState.Store4(at, uint4(0, 0, 0, 0));
-        lampState.Store4(at + 16, uint4(asuint(gain), asuint(ambient), 0, 0));
+        lampState.Store4(at + 16, uint4(asuint(gain), asuint(ambient), 0, 0)); // WorldGain reads 1 regardless
         lampState.Store4(at + 32, uint4(0, 0, 0, 0));
         lampState.Store4(at + 48, uint4(0, 0, 0, 0));
     }
