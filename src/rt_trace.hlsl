@@ -722,6 +722,19 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
         const float3 direction = sphere.xyz - world;
         const float distanceSquared = dot(direction, direction);
         if (distanceSquared * sphere.w * sphere.w >= 1 || distanceSquared <= 24 * 24) continue;
+        // A fill lamp as Sikkmod's PointFill pass lights it (sikk_lighting.fxh EvaluateFillLights, FEAR build): its
+        // colour normalised to at most 1 (GetNormalizedLightColor), ((1 - x) / (1 + x))^2 with x the squared distance
+        // over the radius (CalcDistanceAttenuation), wrapped diffuse ((cos / 2 + 1 / 2)^2, GetFillDiffuse, so it reaches
+        // round to the back) and the albedo without 1/pi. No shadow, as in the game. Lit as a point lamp (Karis falloff
+        // over the distance in metres, cosine, 1/pi) the fills came out some ten times too dark
+        if (lights[i].flags & LightFill) {
+            const float x = distanceSquared * sphere.w * sphere.w;
+            const float falloff = (1 - x) / (1 + x);
+            const float wrap = saturate(dot(normal, direction) * rsqrt(distanceSquared) * 0.5 + 0.5);
+            const float3 color = lights[i].color;
+            fill += color / max(1, max(color.r, max(color.g, color.b))) * (falloff * falloff * wrap * wrap);
+            continue;
+        }
         const float facing = dot(normal, direction);
         if (facing <= 0) continue;
         const PointLight light = lights[i];
@@ -731,11 +744,6 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
         const float falloff = 1 - normalized * normalized * normalized * normalized;
         const float meters = distance * 0.01;
         float attenuated = cosine * falloff * falloff / ((meters * meters + 2) * light.inverseRadius * 100);
-        // A fill lamp casts no shadow in the game either: added as it is, outside the four that take shadow rays
-        if (light.flags & LightFill) {
-            fill += light.color * attenuated;
-            continue;
-        }
         float score = max(light.color.r, max(light.color.g, light.color.b)) * attenuated;
         if (score <= bound[3] || !SpotCovers(light, world) || LampDark(light)) continue;
         uint index = i;
@@ -777,7 +785,7 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
             colors[b + 1] = col;
         }
     }
-    float3 result = fill;
+    float3 result = 0;
     uint contributors = 0;
     [loop]
     for (uint selected = 0; selected < (reflection ? 4u : 2u); ++selected) {
@@ -797,14 +805,18 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
             if (++contributors == 2) break;
         }
     }
-    return min(result * (albedo / 3.14159265), 1);
+    // Linear light, as the game's passes sum it: RebuiltLight brings it to the screen's scale
+    return result * (albedo / 3.14159265) + fill * albedo;
 }
 
 // A hit's light from the world: its diffuse map (or grey) times the native ambient (reflections) and the lamps
 float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection, out float3 albedo)
 {
     const uint diffuse = surface.material.z & 0xffffu;
-    const uint ambient = reflection ? surface.material.w : 0;
+    // The object's own ambient for both tables (Sikkmod's ambient pass: the albedo times its vObjectLightColor, clamped
+    // up to 0.12/0.13/0.14, in linear). The bounce left it to the world light match's ambient, a constant that followed
+    // whatever was on screen
+    const uint ambient = surface.material.w;
     albedo = diffuse ? SampleMaterial(diffuse, 0, uv, true) : 0.18;
     if (wantLampLight == 0 && !ambient) return 0;
     float3 rebuilt = 0;
@@ -814,7 +826,10 @@ float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection
         rebuilt += albedo * DecodeSrgb(tint);
     }
     if (wantLampLight != 0) rebuilt += LampRadiance(world, surface.normal, albedo, reflection);
-    return rebuilt;
+    // On the screen's scale: the game's passes clip the linear sum at 1 and SceneLight reads a pixel back through
+    // UnpackHdr, whose expansion (x / (1.04 - x)) makes a mid tone up to three times its linear light. Compared linear
+    // against that, the rebuilt light needed a world light match of 2 to 8 that changed with the view
+    return ExpandLinear(rebuilt);
 }
 
 // A lamp's own fixture glows at its regular strength: the gain is for vending machines, screens and signs. The
