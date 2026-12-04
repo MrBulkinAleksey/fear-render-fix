@@ -804,6 +804,13 @@ float EmissionGain(bool fixture)
     return fixture ? 1 : emissiveBoost;
 }
 
+// The albedo the reflections' radiance table divides the screen's colour by, and multiplies back where it is read
+float3 CacheAlbedo(HitSurface surface)
+{
+    const uint diffuse = surface.material.z & 0xffffu;
+    return max(diffuse && surface.material.z ? SampleMaterial(diffuse, 0, SurfaceUv(surface), true) : 0.18, 0.04);
+}
+
 // spreadPerUnit: the reflected lobe or diffuse ray footprint per unit of hit distance
 float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit, out float hit)
 {
@@ -827,11 +834,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
         // The reflections' table keeps the light falling on a cell (the screen's colour over the hit's own albedo), not
         // the colour: read back times the albedo where the ray lands, a reflection off screen keeps its texture. As
         // colour, a 6-unit cell gave whole patches one flat tone and a mirror-like partition showed a smear
-        float3 albedo = 1;
-        if (reflection) {
-            const uint diffuse = surface.material.z & 0xffffu;
-            albedo = max(diffuse && surface.material.z ? SampleMaterial(diffuse, 0, SurfaceUv(surface), true) : 0.18, 0.04);
-        }
+        const float3 albedo = reflection ? CacheAlbedo(surface) : 1;
         if (visible >= 0.6) {
             if (reflection) StoreRadiance(key, min(shown / albedo, 64.0), table);
             measured = shown;
@@ -1144,7 +1147,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
         ray.TMax = distance * 1.05 + 50 - start;
         primary = (HitSurface)0;
         hit = -1;
-        if (!(skip & SkipViewRay) || view == 3) hit = TraceNearest(ray, observeRadiance, false, primary);
+        // The reflections' observation needs the surface's material: its table keeps light over albedo
+        if (!(skip & SkipViewRay) || view == 3)
+            hit = TraceNearest(ray, observeRadiance, observeRadiance && wantReflection != 0, primary);
         if (hit >= 0) hit += start;
     }
     if (view == 3) {
@@ -1157,7 +1162,10 @@ void Trace(uint3 id : SV_DispatchThreadID)
     if (observeRadiance && primary.level && abs(hit - distance) <= max(2, 0.01 * distance)) {
         const uint key = RadianceKey(int3(round(surface / 6)), primary);
         if (wantBounce) StoreRadiance(key, SceneLight(pixel, false), 0);
-        if (wantReflection) StoreRadiance(key, SceneLight(pixel, true), 1);
+        // Over the albedo as the reflection hits store it (479ac81): stored as the colour, a cell last seen directly read
+        // back times the albedo again, three to five times too dark, and a room off screen came out blotched (cells a
+        // reflection had stored beside cells seen directly), then dark
+        if (wantReflection) StoreRadiance(key, min(SceneLight(pixel, true) / CacheAlbedo(primary), 64.0), 1);
     }
 
     const float3 tangentSeed = abs(normal.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
