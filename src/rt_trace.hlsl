@@ -736,10 +736,26 @@ bool LampVisible(uint index, float3 world, float3 normal)
     const float distance = length(toLight);
     shadow.Direction = toLight / distance;
     shadow.TMin = 0;
-    // Only the first six lamps have their fixtures left out of their rays (rt_server.hpp FixtureLights): the
-    // others take bit 7 and stop further short of the lamp, past most of a shade around it
-    shadow.TMax = max(0, distance - (index < 6 ? 20 : 48));
-    return TraceAny(shadow, index < 6 ? 1u << index : 0x80u) < 0;
+    shadow.TMax = max(0, distance - 20);
+    // The first six lamps have their fixtures left out of their rays by an instance mask bit each (rt_server.hpp
+    // FixtureLights)
+    if (index < 6) return TraceAny(shadow, 1u << index) < 0;
+    // The others have no bit: a hit on a lamp fixture (FixtureHit) within 150 units of the lamp, or on anything within
+    // 64, is passed through, up to twice. They stopped 48 units short instead, and the shade of a hanging ceiling lamp still took the ray: the
+    // lamps the game draws come first in the list, so a conference room's lamp lit its walls while in view and went
+    // dark in their reflection once the player stepped round the corner and it fell past the sixth
+    [loop]
+    for (uint pass = 0; pass < 3; ++pass) {
+        HitSurface surface;
+        const float hit = TraceNearest(shadow, true, false, surface, 0x80u);
+        if (hit < 0) return true;
+        // A fixture near its lamp, or anything within 64 units of the lamp (a shade that is part of the level, with no
+        // glow of its own, is not marked a fixture)
+        if (distance - hit > (surface.fixture ? 150 : 64)) return false;
+        shadow.TMin = hit + 0.5;
+        if (shadow.TMin >= shadow.TMax) return true;
+    }
+    return false;
 }
 
 // The lamps' light at a hit, as the game's passes sum it (linear): fill lamps as they are, the two brightest lamps with
