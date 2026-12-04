@@ -1166,6 +1166,7 @@ private:
             const auto geometry = blas_.find(record.geometry);
             const auto diffuse = textureSlots_.find(record.diffuse);
             const auto emissive = textureSlots_.find(record.emissive);
+            const auto specular = textureSlots_.find(record.specular);
             ++materialStats_[0];
             if (geometry == blas_.end()) ++materialStats_[1];
             else if (diffuse == textureSlots_.end() && emissive == textureSlots_.end()) ++materialStats_[2];
@@ -1185,8 +1186,12 @@ private:
                         const std::uint32_t diffuseSlot = diffuse == textureSlots_.end() ? 0 : diffuse->second;
                         const std::uint32_t emissiveSlot = emissive == textureSlots_.end() ? 0 : emissive->second;
                         bottom.emissiveSlot = emissiveSlot;
+                        const std::uint32_t specularSlot = specular == textureSlots_.end() ? 0 : specular->second;
+                        // The ambient as RGB565 and the specular map's slot above it (rt_trace.hlsl RebuiltLight)
+                        const std::uint32_t ambient565 = record.ambient ? ((record.ambient & 0xff) >> 3) |
+                            (((record.ambient >> 8 & 0xff) >> 2) << 5) | (((record.ambient >> 16 & 0xff) >> 3) << 11) : 0;
                         const std::uint32_t surface[]{bottom.normalBase, bottom.texcoords,
-                            diffuseSlot | (emissiveSlot << 16), record.ambient};
+                            diffuseSlot | (emissiveSlot << 16), ambient565 | (specularSlot << 16)};
                         StageMaterial((bottom.surface - 1) * 16, surface, sizeof(surface));
                         ++materialStats_[6];
                     }

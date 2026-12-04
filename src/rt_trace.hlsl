@@ -514,6 +514,29 @@ float3 SampleMaterial(uint texture, uint face, float2 uv, bool wrap)
         lerp(TexturePixel(info, face, int2(a.x, b.y)), TexturePixel(info, face, b), weight.x), weight.y);
 }
 
+// A material texture's colour and alpha, wrapped, face 0 (a specular map: colour and gloss)
+float4 SampleMaterial4(uint texture, float2 uv)
+{
+    const uint4 info = materialData.Load4((65536 + texture - 1) * 16);
+    if ((info.w & 0x7fffffffu) == 0) return 0;
+    const int2 extent = int2(info.yz);
+    const float2 texel = frac(uv) * extent - 0.5;
+    const int2 corner = int2(floor(texel));
+    const float2 weight = frac(texel);
+    const int2 a = int2(corner.x < 0 ? extent.x - 1 : corner.x, corner.y < 0 ? extent.y - 1 : corner.y);
+    const int2 b = int2(a.x + 1 == extent.x ? 0 : a.x + 1, a.y + 1 == extent.y ? 0 : a.y + 1);
+    float4 corners[4];
+    int2 at[4] = {a, int2(b.x, a.y), int2(a.x, b.y), b};
+    [unroll]
+    for (uint k = 0; k < 4; ++k) {
+        const uint packed = materialData.Load(info.x + 4 * (uint(at[k].x) + info.y * uint(at[k].y)));
+        float3 value = float3(packed & 255, (packed >> 8) & 255, (packed >> 16) & 255) / 255.0;
+        if (info.w & 0x80000000u) value = DecodeSrgb(value);
+        corners[k] = float4(value, (packed >> 24) / 255.0);
+    }
+    return lerp(lerp(corners[0], corners[1], weight.x), lerp(corners[2], corners[3], weight.x), weight.y);
+}
+
 float2 SurfaceUv(HitSurface surface)
 {
     const uint offset = surface.material.y + surface.primitive * 24;
@@ -706,6 +729,24 @@ bool SpotCovers(PointLight light, float3 world)
     return all(uv >= 0) && all(uv <= 1);
 }
 
+// A lamp's highlight at a reflection hit, per unit of its light times the cosine (what colors[] hold): GGX with
+// height-correlated Smith visibility and Schlick's Fresnel; spec is F0 and roughness, a negative roughness none
+float3 Highlight(float3 normal, float3 view, float3 toLight, float4 spec)
+{
+    if (spec.a < 0) return 0;
+    const float3 l = normalize(toLight);
+    const float3 h = normalize(l + view);
+    const float nl = saturate(dot(normal, l)), nv = saturate(dot(normal, view));
+    if (nl <= 0 || nv <= 0) return 0;
+    const float nh = saturate(dot(normal, h)), vh = saturate(dot(view, h));
+    const float a = max(spec.a * spec.a, 0.002), a2 = a * a;
+    const float q = nh * nh * (a2 - 1) + 1;
+    const float d = a2 / (3.14159265 * q * q);
+    const float visibility = 0.5 / (nl * sqrt(nv * nv * (1 - a2) + a2) + nv * sqrt(nl * nl * (1 - a2) + a2));
+    const float3 fresnel = spec.rgb + (1 - spec.rgb) * pow(1 - vh, 5);
+    return min(d * visibility, 64.0) * fresnel;
+}
+
 // A lamp's light at a point before its image and shadow (Karis falloff over the distance in metres, cosine, as
 // Sikkmod's punctual lights): its brightest channel for ranking, 0 out of reach or facing away
 float LampBound(uint index, float3 world, float3 normal, out float attenuated)
@@ -764,7 +805,9 @@ bool LampVisible(uint index, float3 world, float3 normal)
 // a row of ceiling lamps off screen at a third of its light (the screen over the rebuilt light some 3.5 there, against
 // 1 to 1.5 in a corridor). The lamps are ranked by an upper bound first (plain colour times falloff; the image only
 // darkens it), and the images read for the four best only
-float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
+// view: towards the ray's origin; spec: the hit material's F0 and roughness for the lamps' highlights (reflections), a
+// negative roughness for none
+float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection, float3 view, float4 spec)
 {
     if (dot(normal, normal) < 0.5) return 0;
     uint4 best = 0;
@@ -834,10 +877,13 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
             colors[b + 1] = col;
         }
     }
-    float3 result = 0;
+    float3 result = 0, highlight = 0;
     [unroll]
     for (uint selected = 0; selected < 2; ++selected)
-        if (rank[selected] > 0.0001 && LampVisible(best[selected], world, normal)) result += colors[selected];
+        if (rank[selected] > 0.0001 && LampVisible(best[selected], world, normal)) {
+            result += colors[selected];
+            highlight += colors[selected] * Highlight(normal, view, lights[best[selected]].position - world, spec);
+        }
     {
         const uint skipA = rank[0] > 0.0001 ? best[0] : 0xffffffffu, skipB = rank[1] > 0.0001 ? best[1] : 0xffffffffu;
         uint state = Hash(asuint(world.x) ^ Hash(asuint(world.y) ^ Hash(asuint(world.z) ^ (frame * 0x9e3779b9u))));
@@ -858,33 +904,52 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
                 chosenAttenuated = attenuated;
             }
         }
-        if (chosen != 0xffffffffu && LampVisible(chosen, world, normal))
-            result += ProjectedColor(lights[chosen], world) * (chosenAttenuated * total / chosenBound);
+        if (chosen != 0xffffffffu && LampVisible(chosen, world, normal)) {
+            const float3 color = ProjectedColor(lights[chosen], world) * (chosenAttenuated * total / chosenBound);
+            result += color;
+            highlight += color * Highlight(normal, view, lights[chosen].position - world, spec);
+        }
     }
     // Linear light, as the game's passes sum it: RebuiltLight brings it to the screen's scale
-    return result * (albedo / 3.14159265) + fill * albedo;
+    return result * (albedo / 3.14159265) + highlight + fill * albedo;
 }
 
 // A hit's light from the world: its diffuse map (or grey) times the native ambient (reflections) and the lamps
-float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection, out float3 albedo)
+float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection, float3 view, out float3 albedo)
 {
     const uint diffuse = surface.material.z & 0xffffu;
     // The object's own ambient for both tables (Sikkmod's ambient pass: the albedo times its vObjectLightColor, clamped
     // up to 0.12/0.13/0.14, in linear). The bounce left it to the world light match's ambient, a constant that followed
     // whatever was on screen
-    const uint ambient = surface.material.w;
+    const uint ambient = surface.material.w & 0xffffu; // RGB565 (rt_server.hpp), the specular map's slot above it
     // A material whose ambient constant was not read gets Sikkmod's floor, as the game draws it (MIN_AMBIENT): left
     // black, some 40 % of the hits had no rebuilt light at all, and the world light match fitted an ambient for them
     // that swallowed the lamps' share
     albedo = diffuse ? SampleMaterial(diffuse, 0, uv, true) : 0.18;
     float3 rebuilt = 0;
     {
-        const float3 tint = ambient ? float3(ambient & 255, (ambient >> 8) & 255, (ambient >> 16) & 255) / 255.0 :
+        const float3 tint = ambient ? float3(ambient & 31, (ambient >> 5) & 63, (ambient >> 11) & 31) / float3(31, 63, 31) :
             float3(0.12, 0.13, 0.14);
         // Approximate the native ambient pass from the material and its own ambient colour.
         rebuilt += albedo * DecodeSrgb(tint);
     }
-    if (wantLampLight != 0) rebuilt += LampRadiance(world, surface.normal, albedo, reflection);
+    // The lamps' highlights at a reflection hit, from its specular map as the composite reads the G-buffer's (F0 from the
+    // level squared, at most 0.65; roughness as MaterialRoughness). Without them a lit room off screen lacked the
+    // highlights the screen showed. FEAR's white placeholder map (level and gloss near 1) is the default material, as
+    // MatteSpecularPlaceholder draws it
+    float4 spec = -1;
+    const uint specularSlot = surface.material.w >> 16;
+    if (reflection && specularSlot && wantLampLight != 0) {
+        const float4 texel = SampleMaterial4(specularSlot, uv);
+        float3 level = texel.rgb;
+        float gloss = texel.a;
+        if (max(level.r, max(level.g, level.b)) >= 0.9 && gloss >= 0.98) {
+            level = 0.2;
+            gloss = 0.15;
+        }
+        spec = float4(min(level * level * 0.55, 0.65), MaterialRoughness(level, gloss));
+    }
+    if (wantLampLight != 0) rebuilt += LampRadiance(world, surface.normal, albedo, reflection, view, spec);
     // On the screen's scale: the game's passes clip the linear sum at 1 and SceneLight reads a pixel back through
     // UnpackHdr, whose expansion (x / (1.04 - x)) makes a mid tone up to three times its linear light. Compared linear
     // against that, the rebuilt light needed a world light match of 2 to 8 that changed with the view
@@ -992,7 +1057,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     }
     if (sampled && visible >= 0.6 && diffuse && !glowing) {
         float3 albedo;
-        const float3 rebuilt = RebuiltLight(surface, world, uv, reflection, albedo);
+        const float3 rebuilt = RebuiltLight(surface, world, uv, reflection, -ray.Direction, albedo);
         AddGainSample(table, shown, rebuilt, albedo);
     }
     if (reflection && confidence >= 0.999) return measured;
@@ -1013,7 +1078,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     float3 light = reflection ? measured : max(observed, emission) * confidence;
     if (confidence < 1) {
         float3 albedo;
-        const float3 rebuilt = RebuiltLight(surface, world, uv, reflection, albedo) * WorldGain(table);
+        const float3 rebuilt = RebuiltLight(surface, world, uv, reflection, -ray.Direction, albedo) * WorldGain(table);
         if (sampled) {
             uint unused;
             lampState.InterlockedAdd(GainOffset + table * 64 + 32, 1, unused);

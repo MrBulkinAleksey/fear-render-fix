@@ -5385,6 +5385,7 @@ struct RtLink {
     struct Material {
         std::uint32_t diffuse = 0, emissive = 0;
         std::uint32_t ambient = 0;
+        std::uint32_t specular = 0; // for the lamps' highlights at reflection hits
         bool operator==(const Material&) const = default;
     };
     struct MaterialRange {
@@ -5742,8 +5743,10 @@ void QueueRtMaterial(const rt_scene::Instance& instance, std::uint64_t key, cons
     const auto bytes = std::size_t(instance.triangleCount) * 24;
     if (start + sizeof(rt_link::MaterialRecord) + bytes > rt_link::MaterialBytes ||
         (material.emissive && !QueueRtTexture(material.emissive)) || (material.diffuse && !QueueRtTexture(material.diffuse)) ||
+        (material.specular && !QueueRtTexture(material.specular)) ||
         !rt_scene::ExtractUvs(store, instance, rtLink.uvs)) return;
-    const rt_link::MaterialRecord record{key, material.diffuse, material.emissive, instance.triangleCount, material.ambient};
+    const rt_link::MaterialRecord record{key, material.diffuse, material.emissive, instance.triangleCount, material.ambient,
+        material.specular, 0};
     rtLink.materialPayload.resize(start + sizeof(record) + bytes);
     auto* output = rtLink.materialPayload.data() + start;
     std::memcpy(output, &record, sizeof(record));
@@ -7125,7 +7128,10 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
             if (emissive == rtLink.textures.end() || !emissive->second.emits) material.emissive = 0;
         }
         if (!material.diffuse && !material.emissive && !alphaTexture) return;
-        if (material.diffuse && (rtReflections || rtView == 5)) material.ambient = ReadRtAmbientColor(device);
+        if (material.diffuse && (rtReflections || rtView == 5)) {
+            material.ambient = ReadRtAmbientColor(device);
+            if (materialShader->specularSampler >= 0) material.specular = ReadRtTexture(device, materialShader->specularSampler);
+        }
         auto& ranges = rtLink.materials[rt_scene::MaterialRangeKey(instance)];
         const auto found = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) {
             return range.start == start && range.triangles == count;

@@ -14,7 +14,7 @@
 namespace rt_link {
 
 constexpr std::uint32_t Magic = 0x31545246; // FRT1, little endian
-constexpr std::uint32_t Version = 11;
+constexpr std::uint32_t Version = 12;
 
 constexpr std::size_t HeaderBytes = 40960;
 constexpr std::size_t MaxInstances = 16384;
@@ -85,9 +85,11 @@ struct MaterialRecord {
     std::uint32_t emissive;
     std::uint32_t triangles;
     std::uint32_t ambient;     // native ambient RGB8, or zero when that draw has no ambient constant
+    std::uint32_t specular;    // the specular map (colour and gloss), for the lamps' highlights at reflection hits; 0 none
+    std::uint32_t padding;
     // Followed by three float2 UVs per triangle, in BLAS primitive order.
 };
-static_assert(sizeof(MaterialRecord) == 24);
+static_assert(sizeof(MaterialRecord) == 32);
 
 struct InstanceRecord {
     std::uint64_t geometry;     // GeometryRecord::key, sent in this payload or one before in the same epoch
