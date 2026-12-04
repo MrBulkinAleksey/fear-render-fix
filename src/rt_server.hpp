@@ -107,6 +107,7 @@ public:
         rt_link::Light lights[rt_link::MaxLights]{};
         float reflectionFullRoughness = 0.6f; // the game's [Lighting] ScreenReflectionsFullRes
         float emissiveBoost = 4.0f;           // the game's [RayTracing] BounceEmissive
+        float ambientScale = 3.14159265f;     // the game's [RayTracing] AmbientScale
         bool fastReflections = false;         // the game's [RayTracing] FastReflections
         std::uint32_t skip = 0;               // live rt-skip: trace parts left out (rt_trace.hlsl Skip*)
     };
@@ -275,6 +276,7 @@ public:
         constants.emissiveBoost = settings.emissiveBoost;
         constants.fastReflections = settings.fastReflections ? 1u : 0u;
         constants.skip = settings.skip;
+        constants.ambientScale = settings.ambientScale;
         std::copy_n(activeEmitters_.begin(), constants.emitterCount, constants.emitters);
         const bool cacheRadiance = (settings.reflection || settings.bounce) && useNativeColor;
         const bool clearRadiance = cacheRadiance && (!reflectionRadianceValid_ || !settings.historyValid || fresh || reflectionSourceChanged);
@@ -729,6 +731,7 @@ private:
         float emissiveBoost;           // the bounce's light from glowing surfaces, times this
         std::uint32_t fastReflections; // smooth receivers on the full grid in a checkerboard, half of them a frame
         std::uint32_t skip; // live rt-skip: trace parts left out for a cost measurement
+        float ambientScale; // the rebuilt ambient at hits, times this ([RayTracing] AmbientScale)
     };
     static_assert(offsetof(TraceConstants, lights) == 20 * 16);
     static_assert(rt_link::MaxLights == 256 && rt_link::ShadowLights == 4); // rt_trace.hlsl's cbuffer and atlas channels

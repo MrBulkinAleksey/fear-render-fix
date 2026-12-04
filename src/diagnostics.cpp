@@ -178,6 +178,10 @@ float rtBounceOverAmbient = 0.5f;
 unsigned rtAmbientOnlyCopies = 0; // frames the ambient-only copy was taken, since the last log line
 // [RayTracing] BounceEmissive: the traced bounce's light from glowing surfaces, times this
 float rtBounceEmissive = 4.0f;
+// [RayTracing] AmbientScale: Sikkmod's ambient is the object's ambient colour times pi over its environment map's
+// average, times that map along the normal and a bent normal, each times e to its luma, and a 3D noise: the rays have
+// neither map nor noise, so the albedo times the ambient colour is scaled by this (live rt-ambient-scale)
+float rtAmbientScale = 3.14159265f;
 bool rtAmbientOnlyCopied = false; // this frame's scene as the ambient pass left it is in the ambient-only copy
 IDirect3DTexture9* RtAmbientOnlyToApply(UINT width, UINT height);
 bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
@@ -4556,6 +4560,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     shared.reflectionFullRoughness = ReflectionFullRoughness();
     shared.reflectionReactive = reflectionReactive;
     shared.bounceEmissive = rtBounceEmissive;
+    shared.ambientScale = rtAmbientScale;
     shared.rtView = (!diffuseOnly && rtEnabled ? rtView : 0) | (rtOcclusion ? fsr_link::RtOcclusionForGame : 0) |
         (rtBounced ? fsr_link::RtBounceForGame : 0) | (rtReflection ? fsr_link::RtReflectionForGame : 0) |
         (rtShadows ? fsr_link::RtLampShadowsForGame : 0) | (rtLampLight ? fsr_link::RtLampLight : 0) |
@@ -4813,6 +4818,10 @@ void EndLightingFrame()
     if (const int milli = live_server::rtBounceStrengthRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
         rtBounceStrength = milli / 1000.0f;
         Log("status stage=rt-bounce strength=%.3f", rtBounceStrength);
+    }
+    if (const int milli = live_server::ambientScaleRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
+        rtAmbientScale = milli / 1000.0f;
+        Log("status stage=rt-ambient-scale scale=%.3f source=live", rtAmbientScale);
     }
     if (const int milli = live_server::bounceEmissiveRequest.exchange(-1, std::memory_order_relaxed); milli >= 0) {
         rtBounceEmissive = milli / 1000.0f;
@@ -7569,6 +7578,8 @@ DWORD WINAPI Initialize(void* self)
             light_scan::autoScan = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LightScan", 0, path) != 0;
             GetPrivateProfileStringW(L"RayTracing", L"BounceEmissive", L"4", radius, 32, path);
             if (const float boost = std::wcstof(radius, nullptr); std::isfinite(boost)) rtBounceEmissive = std::clamp(boost, 0.0f, 64.0f);
+            GetPrivateProfileStringW(L"RayTracing", L"AmbientScale", L"3.14159", radius, 32, path);
+            if (const float scale = std::wcstof(radius, nullptr); std::isfinite(scale)) rtAmbientScale = std::clamp(scale, 0.0f, 64.0f);
             GetPrivateProfileStringW(L"RayTracing", L"BounceOverAmbient", L"0.5", radius, 32, path);
             if (const float share = std::wcstof(radius, nullptr); std::isfinite(share)) rtBounceOverAmbient = std::clamp(share, 0.0f, 1.0f);
             GetPrivateProfileStringW(L"RayTracing", L"BounceStrength", rtBounceOverAmbient > 0 ? L"1" : L"0.5", radius, 32, path);

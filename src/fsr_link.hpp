@@ -16,7 +16,7 @@
 namespace fsr_link {
 
 constexpr std::uint32_t Magic = 0x314b4c46; // FLK1, little endian
-constexpr std::uint32_t Version = 18;
+constexpr std::uint32_t Version = 19;
 
 enum class Command : std::uint32_t { None, Configure, Evaluate, Shutdown, TraceDiffuse };
 enum class Status : std::uint32_t { Pending, Ok, Failed };
@@ -91,12 +91,15 @@ struct Shared {
                                    // ReflectionReactive, 0 off)
     float bounceEmissive;          // Evaluate: the traced bounce's light from glowing surfaces, times this ([RayTracing]
                                    // BounceEmissive)
+    float ambientScale;            // Evaluate: the rebuilt ambient at traced hits, times this ([RayTracing] AmbientScale)
+    std::uint32_t sharedPadding;
 };
 
 // The same layout in the 32-bit plugin and the 64-bit helper
 static_assert(offsetof(Shared, fenceValue) == 56 && offsetof(Shared, camera) == 64);
 static_assert(offsetof(Shared, responseSerial) == 180 && offsetof(Shared, textureHandles) == 192);
 static_assert(offsetof(Shared, message) == 312 && offsetof(Shared, jitterX) == 568 && offsetof(Shared, objectMotion) == 576 &&
-    offsetof(Shared, reflectionFullRoughness) == 584 && offsetof(Shared, reflectionReactive) == 588 && offsetof(Shared, bounceEmissive) == 592 && sizeof(Shared) == 600);
+    offsetof(Shared, reflectionFullRoughness) == 584 && offsetof(Shared, reflectionReactive) == 588 && offsetof(Shared, bounceEmissive) == 592 &&
+    offsetof(Shared, ambientScale) == 596 && sizeof(Shared) == 608);
 
 } // namespace fsr_link

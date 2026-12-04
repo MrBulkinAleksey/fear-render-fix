@@ -68,6 +68,7 @@ inline std::atomic<int> indirectStrengthRequest = -1;
 inline std::atomic<int> rtBounceStrengthRequest = -1; // rt-bounce-strength 0-16, in thousandths
 inline std::atomic<int> bounceOverAmbientRequest = -1; // bounce-over-ambient 0-1, in thousandths
 inline std::atomic<int> bounceEmissiveRequest = -1;    // rt-bounce-emissive 0-64, in thousandths
+inline std::atomic<int> ambientScaleRequest = -1;      // rt-ambient-scale 0-64, in thousandths
 inline std::atomic<int> occlusionStrengthRequest = -1;
 inline std::atomic<int> occlusionRadiusRequest = -1;
 inline std::atomic<int> occlusionThinRequest = -1;
@@ -662,6 +663,17 @@ inline void Serve(SOCKET client)
                 Error(client, "expected a factor from 0 to 64");
             } else {
                 bounceEmissiveRequest.store(int(value * 1000 + 0.5), std::memory_order_relaxed);
+                SendStatus(client, true);
+            }
+        } else if (command.starts_with("rt-ambient-scale ")) {
+            // The rebuilt ambient at traced hits, times this ([RayTracing] AmbientScale)
+            const auto text = std::string(command.substr(17));
+            char* end = nullptr;
+            const double value = std::strtod(text.c_str(), &end);
+            if (text.empty() || *end || !(value >= 0) || value > 64.0) {
+                Error(client, "expected a factor from 0 to 64");
+            } else {
+                ambientScaleRequest.store(int(value * 1000 + 0.5), std::memory_order_relaxed);
                 SendStatus(client, true);
             }
         } else if (command.starts_with("bounce-over-ambient ")) {

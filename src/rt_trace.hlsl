@@ -88,6 +88,7 @@ cbuffer Constants : register(b0)
     float emissiveBoost;           // the bounce's light from glowing surfaces, times this ([RayTracing] BounceEmissive)
     uint fastReflections;          // [RayTracing] FastReflections: smooth receivers in a checkerboard (ReflectionCheckerSkipped)
     uint skip;                     // live rt-skip: parts of the trace left out to measure their cost (Skip*)
+    float ambientScale;            // [RayTracing] AmbientScale: the rebuilt ambient times this
 };
 
 // rt-skip bits: each leaves one part of the trace out, for a cost measurement only (the image is wrong meanwhile)
@@ -931,7 +932,10 @@ float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection
         const float3 tint = ambient ? float3(ambient & 31, (ambient >> 5) & 63, (ambient >> 11) & 31) / float3(31, 63, 31) :
             float3(0.12, 0.13, 0.14);
         // Approximate the native ambient pass from the material and its own ambient colour.
-        rebuilt += albedo * DecodeSrgb(tint);
+        // Sikkmod's ambient pass lights by the object's environment map scaled to its ambient colour (cI = colour times
+        // pi over the map's average), along the normal and a bent normal, each times e to its luma: several times the
+        // albedo times the colour, which alone left a room lit mostly by its ambient dark off screen
+        rebuilt += albedo * DecodeSrgb(tint) * ambientScale;
     }
     // The lamps' highlights at a reflection hit, from its specular map as the composite reads the G-buffer's (F0 from the
     // level squared, at most 0.65; roughness as MaterialRoughness). Without them a lit room off screen lacked the

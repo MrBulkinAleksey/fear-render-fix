@@ -786,6 +786,7 @@ private:
                 settings.fastReflections = (shared_->rtView & fsr_link::RtFastReflections) != 0;
                 settings.skip = (shared_->rtView >> fsr_link::RtSkipShift) & fsr_link::RtSkipMask;
                 settings.emissiveBoost = std::isfinite(shared_->bounceEmissive) ? std::clamp(shared_->bounceEmissive, 0.0f, 64.0f) : 4.0f;
+                settings.ambientScale = std::isfinite(shared_->ambientScale) ? std::clamp(shared_->ambientScale, 0.0f, 64.0f) : 3.14159265f;
                 settings.lampLight = (shared_->rtView & fsr_link::RtLampLight) != 0;
                 if (lampShadows || settings.lampLight || settings.bounce) {
                     const auto& header = *reinterpret_cast<const rt_link::Header*>(sceneView_);
