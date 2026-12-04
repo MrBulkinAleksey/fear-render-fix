@@ -706,10 +706,48 @@ bool SpotCovers(PointLight light, float3 world)
     return all(uv >= 0) && all(uv <= 1);
 }
 
-// An occluded lamp must not use up a reflection's allowance of two contributing sources.
-// The lamps are ranked by an upper bound first (plain colour times falloff, as the projector image only darkens it):
-// reach before the dark vote's buffer read, and the image read for the four best only, not every lamp in reach. Each
-// hit looped all 48 lamps with both, some 1.4 of the helper's 15 ms in hit light
+// A lamp's light at a point before its image and shadow (Karis falloff over the distance in metres, cosine, as
+// Sikkmod's punctual lights): its brightest channel for ranking, 0 out of reach or facing away
+float LampBound(uint index, float3 world, float3 normal, out float attenuated)
+{
+    attenuated = 0;
+    const float4 sphere = float4(lights[index].position, lights[index].inverseRadius);
+    const float3 direction = sphere.xyz - world;
+    const float distanceSquared = dot(direction, direction);
+    if (distanceSquared * sphere.w * sphere.w >= 1 || distanceSquared <= 24 * 24) return 0;
+    const float facing = dot(normal, direction);
+    if (facing <= 0) return 0;
+    const float distance = sqrt(distanceSquared);
+    const float normalized = distance * sphere.w;
+    const float cosine = saturate(facing / distance);
+    const float falloff = 1 - normalized * normalized * normalized * normalized;
+    const float meters = distance * 0.01;
+    attenuated = cosine * falloff * falloff / ((meters * meters + 2) * sphere.w * 100);
+    const float3 color = lights[index].color;
+    return max(color.r, max(color.g, color.b)) * attenuated;
+}
+
+// Whether a lamp is in sight of the point, by a shadow ray
+bool LampVisible(uint index, float3 world, float3 normal)
+{
+    RayDesc shadow;
+    shadow.Origin = world + normal * 1.5;
+    const float3 toLight = lights[index].position - shadow.Origin;
+    const float distance = length(toLight);
+    shadow.Direction = toLight / distance;
+    shadow.TMin = 0;
+    // Only the first six lamps have their fixtures left out of their rays (rt_server.hpp FixtureLights): the
+    // others take bit 7 and stop further short of the lamp, past most of a shade around it
+    shadow.TMax = max(0, distance - (index < 6 ? 20 : 48));
+    return TraceAny(shadow, index < 6 ? 1u << index : 0x80u) < 0;
+}
+
+// The lamps' light at a hit, as the game's passes sum it (linear): fill lamps as they are, the two brightest lamps with
+// a shadow ray each, and every other lamp in reach through one of them drawn in proportion to its light, that light
+// (image and shadow ray) over the chance it had: on average the sum of all of them. Two lamps alone left a room lit by
+// a row of ceiling lamps off screen at a third of its light (the screen over the rebuilt light some 3.5 there, against
+// 1 to 1.5 in a corridor). The lamps are ranked by an upper bound first (plain colour times falloff; the image only
+// darkens it), and the images read for the four best only
 float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
 {
     if (dot(normal, normal) < 0.5) return 0;
@@ -720,34 +758,27 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
     float3 fill = 0;
     [loop]
     for (uint i = 0; i < lightCount; ++i) {
-        const float4 sphere = float4(lights[i].position, lights[i].inverseRadius);
-        const float3 direction = sphere.xyz - world;
-        const float distanceSquared = dot(direction, direction);
-        if (distanceSquared * sphere.w * sphere.w >= 1 || distanceSquared <= 24 * 24) continue;
         // A fill lamp as Sikkmod's PointFill pass lights it (sikk_lighting.fxh EvaluateFillLights, FEAR build): its
         // colour normalised to at most 1 (GetNormalizedLightColor), ((1 - x) / (1 + x))^2 with x the squared distance
         // over the radius (CalcDistanceAttenuation), wrapped diffuse ((cos / 2 + 1 / 2)^2, GetFillDiffuse, so it reaches
         // round to the back) and the albedo without 1/pi. No shadow, as in the game. Lit as a point lamp (Karis falloff
         // over the distance in metres, cosine, 1/pi) the fills came out some ten times too dark
         if (lights[i].flags & LightFill) {
-            const float x = distanceSquared * sphere.w * sphere.w;
+            const float3 direction = lights[i].position - world;
+            const float distanceSquared = dot(direction, direction);
+            const float x = distanceSquared * lights[i].inverseRadius * lights[i].inverseRadius;
+            if (x >= 1 || distanceSquared <= 24 * 24) continue;
             const float falloff = (1 - x) / (1 + x);
             const float wrap = saturate(dot(normal, direction) * rsqrt(distanceSquared) * 0.5 + 0.5);
             const float3 color = lights[i].color;
             fill += color / max(1, max(color.r, max(color.g, color.b))) * (falloff * falloff * wrap * wrap);
             continue;
         }
-        const float facing = dot(normal, direction);
-        if (facing <= 0) continue;
+        float attenuated;
+        float score = LampBound(i, world, normal, attenuated);
+        if (score <= bound[3]) continue;
         const PointLight light = lights[i];
-        const float distance = sqrt(distanceSquared);
-        const float normalized = distance * light.inverseRadius;
-        const float cosine = saturate(facing / distance);
-        const float falloff = 1 - normalized * normalized * normalized * normalized;
-        const float meters = distance * 0.01;
-        float attenuated = cosine * falloff * falloff / ((meters * meters + 2) * light.inverseRadius * 100);
-        float score = max(light.color.r, max(light.color.g, light.color.b)) * attenuated;
-        if (score <= bound[3] || !SpotCovers(light, world) || LampDark(light)) continue;
+        if (!SpotCovers(light, world) || LampDark(light)) continue;
         uint index = i;
         [unroll]
         for (uint j = 0; j < 4; ++j) {
@@ -788,24 +819,31 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection)
         }
     }
     float3 result = 0;
-    uint contributors = 0;
-    [loop]
-    for (uint selected = 0; selected < (reflection ? 4u : 2u); ++selected) {
-        if (rank[selected] <= 0.0001) break;
-        const PointLight light = lights[best[selected]];
-        RayDesc shadow;
-        shadow.Origin = world + normal * 1.5;
-        const float3 toLight = light.position - shadow.Origin;
-        const float distance = length(toLight);
-        shadow.Direction = toLight / distance;
-        shadow.TMin = 0;
-        // Only the first six lamps have their fixtures left out of their rays (rt_server.hpp FixtureLights): the
-        // others take bit 7 and stop further short of the lamp, past most of a shade around it
-        shadow.TMax = max(0, distance - (best[selected] < 6 ? 20 : 48));
-        if (TraceAny(shadow, best[selected] < 6 ? 1u << best[selected] : 0x80u) < 0) {
-            result += colors[selected];
-            if (++contributors == 2) break;
+    [unroll]
+    for (uint selected = 0; selected < 2; ++selected)
+        if (rank[selected] > 0.0001 && LampVisible(best[selected], world, normal)) result += colors[selected];
+    {
+        const uint skipA = rank[0] > 0.0001 ? best[0] : 0xffffffffu, skipB = rank[1] > 0.0001 ? best[1] : 0xffffffffu;
+        uint state = Hash(asuint(world.x) ^ Hash(asuint(world.y) ^ Hash(asuint(world.z) ^ (frame * 0x9e3779b9u))));
+        float total = 0, chosenBound = 0, chosenAttenuated = 0;
+        uint chosen = 0xffffffffu;
+        [loop]
+        for (uint i = 0; i < lightCount; ++i) {
+            if (i == skipA || i == skipB || (lights[i].flags & LightFill)) continue;
+            float attenuated;
+            const float score = LampBound(i, world, normal, attenuated);
+            if (score <= 0) continue;
+            const PointLight light = lights[i];
+            if (!SpotCovers(light, world) || LampDark(light)) continue;
+            total += score;
+            if (Random(state) * total < score) {
+                chosen = i;
+                chosenBound = score;
+                chosenAttenuated = attenuated;
+            }
         }
+        if (chosen != 0xffffffffu && LampVisible(chosen, world, normal))
+            result += ProjectedColor(lights[chosen], world) * (chosenAttenuated * total / chosenBound);
     }
     // Linear light, as the game's passes sum it: RebuiltLight brings it to the screen's scale
     return result * (albedo / 3.14159265) + fill * albedo;
