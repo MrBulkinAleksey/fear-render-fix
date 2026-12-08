@@ -240,7 +240,7 @@ float4 Point_PS( PSData_Point IN ) : COLOR {
     float3 wsN     = SampleMaterialWorldNormal( uv, dx, dy, IN.T, IN.B, IN.N );
     float3 L       = normalize( IN.wsL );
     float3 V       = normalize( IN.wsV );
-    float3 light   = GetLinearLightColor( vObjectLightColor.rgb ) * GetPunctualAttenuation( IN.wsL ) * reliefShadow;
+    float3 light   = GetLinearLightColor( vObjectLightColor.rgb, albedo ) * GetPunctualAttenuation( IN.wsL ) * reliefShadow;
     #ifdef MAT_NO_SPECULAR
         float3 color = EvaluateDirectDiffuse( wsN, L, light, albedo );
     #else

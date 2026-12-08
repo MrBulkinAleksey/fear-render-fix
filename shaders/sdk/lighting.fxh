@@ -72,17 +72,17 @@ float3 EvaluatePointFillLight( float3 N, float3 toLight0, float3 toLight1, float
     {
         float atten = GetFillAttenuation( toLight0, fInvFillLightRadius[0] );
         float wrap = saturate( dot( N, normalize( toLight0 + 1e-6 ) ) * 0.5 + 0.5 );
-        sum += GetNormalizedLightColor( vObjectFillLightColor[0].rgb ) * ( atten * wrap * wrap );
+        sum += GetNormalizedLightColor( vObjectFillLightColor[0].rgb, albedo ) * ( atten * wrap * wrap );
     }
     {
         float atten = GetFillAttenuation( toLight1, fInvFillLightRadius[1] );
         float wrap = saturate( dot( N, normalize( toLight1 + 1e-6 ) ) * 0.5 + 0.5 );
-        sum += GetNormalizedLightColor( vObjectFillLightColor[1].rgb ) * ( atten * wrap * wrap );
+        sum += GetNormalizedLightColor( vObjectFillLightColor[1].rgb, albedo ) * ( atten * wrap * wrap );
     }
     {
         float atten = GetFillAttenuation( toLight2, fInvFillLightRadius[2] );
         float wrap = saturate( dot( N, normalize( toLight2 + 1e-6 ) ) * 0.5 + 0.5 );
-        sum += GetNormalizedLightColor( vObjectFillLightColor[2].rgb ) * ( atten * wrap * wrap );
+        sum += GetNormalizedLightColor( vObjectFillLightColor[2].rgb, albedo ) * ( atten * wrap * wrap );
     }
     return sum * albedo;
 }

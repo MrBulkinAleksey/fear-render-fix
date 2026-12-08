@@ -51,13 +51,24 @@ float3 DecodeSrgbApprox( float3 c ) {
 }
 
 // Preserves HDR intensity (>1) while linearizing chromaticity; matches rt_trace.hlsl and engine light census.
+// The optional anchor prevents D3DX preshader folding so vObjectLightColor stays in PS CTAB for the plugin.
+float3 GetLinearLightColor( float3 c, float3 anchor ) {
+    float3 raw = max( c, anchor * 1e-6 );
+    float peak = max( raw.r, max( raw.g, raw.b ) );
+    return peak * pow( saturate( raw / max( peak, 1e-5 ) ), 2.2 );
+}
+
 float3 GetLinearLightColor( float3 c ) {
-    float peak = max( c.r, max( c.g, c.b ) );
-    return peak * pow( saturate( c / max( peak, 1e-5 ) ), 2.2 );
+    return GetLinearLightColor( c, 0.0 );
+}
+
+float3 GetNormalizedLightColor( float3 c, float3 anchor ) {
+    float3 raw = max( c, anchor * 1e-6 );
+    return raw / max( 1.0, max( raw.r, max( raw.g, raw.b ) ) );
 }
 
 float3 GetNormalizedLightColor( float3 c ) {
-    return c / max( 1.0, max( c.r, max( c.g, c.b ) ) );
+    return GetNormalizedLightColor( c, 0.0 );
 }
 
 float3 GetAmbLightColor() {
@@ -97,7 +108,7 @@ float3 GetCubeProjectorTexCoord( float3 objPos ) {
 
 float3 GetSpotProjLightColor( float4 projCoord, float3 toLight ) {
     float3 proj = tex2Dproj( sSpotProjector_LightMapSampler, projCoord ).rgb;
-    return GetLinearLightColor( vObjectLightColor.rgb ) * proj * GetPunctualAttenuation( toLight );
+    return GetLinearLightColor( vObjectLightColor.rgb, proj ) * proj * GetPunctualAttenuation( toLight );
 }
 
 float GetSpotProjectorClipResult( float2 clipCoord, float4 projCoord ) {
@@ -108,14 +119,14 @@ float GetSpotProjectorClipResult( float2 clipCoord, float4 projCoord ) {
 
 float3 GetCubeProjLightColor( float3 cubeCoord, float3 toLight ) {
     float3 proj = texCUBE( sCubeProjector_LightMapSampler, cubeCoord ).rgb;
-    return GetLinearLightColor( vObjectLightColor.rgb ) * proj * GetPunctualAttenuation( toLight );
+    return GetLinearLightColor( vObjectLightColor.rgb, proj ) * proj * GetPunctualAttenuation( toLight );
 }
 
 float3 GetDirectionalLightColor( float3 dirTexCoord ) {
     float3 proj = tex2D( sDirectional_ProjectionSampler, dirTexCoord.xy ).rgb;
     float3 atten = tex2D( sDirectional_AttenuationSampler, float2( dirTexCoord.z, 0.5 ) ).rgb;
     float  clipVal = tex2D( sDirectional_ClipMapSampler, dirTexCoord.xy ).w;
-    return GetLinearLightColor( vObjectLightColor.rgb ) * proj * atten * clipVal;
+    return GetLinearLightColor( vObjectLightColor.rgb, proj ) * proj * atten * clipVal;
 }
 
 #endif
