@@ -1097,7 +1097,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
         const float lowest = min(source.r, min(source.g, source.b));
         const float peak = RadiancePeak(source);
         const float saturation = (peak - lowest) / max(peak, 1e-4);
-        const float3 tint = min(source - lowest, 0.25) * smoothstep(0.25, 0.60, saturation);
+        const float3 tint = min((source - lowest) * 2.5, 0.45) * smoothstep(0.22, 0.55, saturation);
         measured += tint * ((emissiveBoost - 1) * visible);
     }
     if (confidence >= 0.999 && !emissive) return measured * falloff;

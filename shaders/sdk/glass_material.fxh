@@ -71,6 +71,8 @@ float4 GlassBase_PS( PSData_GlassBase IN ) : COLOR {
 
 technique FogVolume_Blend {
     pass Draw {
+        StencilEnable    = False;
+        FogEnable        = True;
         CullMode         = CCW;
         ZEnable          = True;
         ZFunc            = LessEqual;
