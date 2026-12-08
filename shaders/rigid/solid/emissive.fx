@@ -39,7 +39,7 @@ PSData_Emissive Ambient_VS( MaterialVertex IN ) {
 AmbientMRT Ambient_PS( PSData_Emissive IN ) {
     float3 emissive = tex2D( sEmissiveMapSampler, IN.TC ).rgb;
     AmbientMRT o;
-    o.Color    = float4( emissive, 1.0 );
+    o.Color    = float4( emissive * 1.6, 1.0 );
     o.Normal   = float4( UnitVectorToColor( normalize( IN.N ) ), 1.0 );
     o.Albedo   = float4( emissive, GBUFFER_SURFACE_MARK );
     o.Specular = float4( 0.12, 0.12, 0.12, 0.10 );

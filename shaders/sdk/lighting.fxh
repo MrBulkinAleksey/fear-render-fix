@@ -26,8 +26,18 @@ float4 SanitizeSpecular( float4 specTex ) {
     return isPlaceholder ? float4( 0.2, 0.2, 0.2, 0.15 ) : specTex;
 }
 
-float3 SpecularF0( float3 specLevel ) {
-    return min( specLevel * specLevel * 0.55, 0.65 );
+// Direct-light GGX F0 and roughness: preserves F.E.A.R.'s authored fMaxSpecularPower and specular map contrast
+// (MaterialRoughness above stays conservative for mirror/rough reflection fade).
+float3 DirectSpecularF0( float3 specLevel ) {
+    return min( pow( max( specLevel, 1e-4 ), 1.5 ) * 0.85, 0.85 );
+}
+
+float DirectRoughness( float3 specular, float gloss, float maxPower ) {
+    float expVal = max( maxPower * saturate( gloss ), 1.0 );
+    float fromPower = clamp( rsqrt( expVal * 0.5 + 1.0 ), 0.08, 0.88 );
+    float peak = max( specular.r, max( specular.g, specular.b ) );
+    float fromLevel = lerp( 0.78, 0.12, saturate( peak * 2.5 ) );
+    return max( fromPower, fromLevel * 0.75 );
 }
 
 // GGX microfacet specular with height-correlated Smith visibility and Schlick Fresnel.
@@ -51,13 +61,17 @@ float3 EvaluateGGXSpecular( float3 N, float3 V, float3 L, float3 F0, float rough
 }
 
 // Unified direct punctual lighting: matches rt_trace.hlsl LampRadiance.
-float3 EvaluateDirectLight( float3 N, float3 V, float3 L, float3 lightColor, float3 albedo, float4 specTex ) {
+float3 EvaluateDirectLight( float3 N, float3 V, float3 L, float3 lightColor, float3 albedo, float4 specTex, float maxPower ) {
     float NdotL = saturate( dot( N, L ) );
-    float3 F0 = SpecularF0( specTex.rgb );
-    float roughness = MaterialRoughness( specTex.rgb, specTex.a );
+    float3 F0 = DirectSpecularF0( specTex.rgb );
+    float roughness = DirectRoughness( specTex.rgb, specTex.a, maxPower );
     float3 diff = albedo * ( 1.0 / FEAR_PI );
     float3 spec = EvaluateGGXSpecular( N, V, L, F0, roughness );
     return ( diff + spec ) * ( lightColor * NdotL );
+}
+
+float3 EvaluateDirectLight( float3 N, float3 V, float3 L, float3 lightColor, float3 albedo, float4 specTex ) {
+    return EvaluateDirectLight( N, V, L, lightColor, albedo, specTex, 64.0 );
 }
 
 // Unified diffuse-only direct light (for matte/diffuse materials without specular maps).
@@ -68,8 +82,8 @@ float3 EvaluateDirectDiffuse( float3 N, float3 L, float3 lightColor, float3 albe
 
 // Unified PointFill pass (3 wrapped diffuse fill lights + soft GGX sheen): matches rt_trace.hlsl LampRadiance.
 float3 EvaluatePointFillLight( float3 N, float3 V, float3 toLight0, float3 toLight1, float3 toLight2, float3 albedo, float4 specTex ) {
-    float3 F0 = SpecularF0( specTex.rgb );
-    float rough = max( MaterialRoughness( specTex.rgb, specTex.a ), 0.25 );
+    float3 F0 = DirectSpecularF0( specTex.rgb );
+    float rough = max( DirectRoughness( specTex.rgb, specTex.a, 64.0 ), 0.22 );
     float3 diffSum = 0.0;
     float3 specSum = 0.0;
     {
@@ -96,7 +110,7 @@ float3 EvaluatePointFillLight( float3 N, float3 V, float3 toLight0, float3 toLig
         diffSum += col * ( wrap * wrap );
         specSum += col * EvaluateGGXSpecular( N, V, dir, F0, rough ) * saturate( dot( N, dir ) );
     }
-    return diffSum * albedo + specSum * 0.35;
+    return diffSum * albedo + specSum * 0.5;
 }
 
 float3 EvaluatePointFillLight( float3 N, float3 toLight0, float3 toLight1, float3 toLight2, float3 albedo ) {
@@ -108,7 +122,7 @@ AmbientMRT MakeAmbientMRT( float3 albedo, float3 emissive, float3 wsNormal, floa
     // and the plugin can read each object's ambient colour for off-screen RT lighting.
     float3 amb = DecodeSrgbApprox( max( vObjectLightColor.rgb, FEAR_MIN_AMBIENT + saturate( albedo ) * 1e-6 ) );
     AmbientMRT o;
-    o.Color    = float4( albedo * amb + emissive, 1.0 );
+    o.Color    = float4( albedo * amb + emissive * 1.6, 1.0 );
     o.Normal   = float4( UnitVectorToColor( normalize( wsNormal ) ), 1.0 );
     o.Albedo   = float4( albedo, GBUFFER_SURFACE_MARK );
     o.Specular = specTex;

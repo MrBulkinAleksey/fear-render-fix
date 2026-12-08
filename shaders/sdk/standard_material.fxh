@@ -271,7 +271,7 @@ float4 Point_PS( PSData_Point IN ) : COLOR {
     #ifdef MAT_NO_SPECULAR
         float3 color = EvaluateDirectDiffuse( wsN, L, light, albedo );
     #else
-        float3 color = EvaluateDirectLight( wsN, V, L, light, albedo, specTex );
+        float3 color = EvaluateDirectLight( wsN, V, L, light, albedo, specTex, fMaxSpecularPower );
     #endif
     return float4( color, MAT_OUT_ALPHA( diffTex ) );
 }
@@ -344,7 +344,7 @@ float4 CubeProjector_PS( PSData_Cube IN ) : COLOR {
     #ifdef MAT_NO_SPECULAR
         float3 color = EvaluateDirectDiffuse( wsN, L, light, albedo );
     #else
-        float3 color = EvaluateDirectLight( wsN, V, L, light, albedo, specTex );
+        float3 color = EvaluateDirectLight( wsN, V, L, light, albedo, specTex, fMaxSpecularPower );
     #endif
     return float4( color, MAT_OUT_ALPHA( diffTex ) );
 }
@@ -417,7 +417,7 @@ float4 SpotProjector_PS( PSData_Spot IN ) : COLOR {
     #ifdef MAT_NO_SPECULAR
         float3 color = EvaluateDirectDiffuse( wsN, L, light, albedo );
     #else
-        float3 color = EvaluateDirectLight( wsN, V, L, light, albedo, specTex );
+        float3 color = EvaluateDirectLight( wsN, V, L, light, albedo, specTex, fMaxSpecularPower );
     #endif
     return float4( color, MAT_OUT_ALPHA( diffTex ) );
 }
@@ -490,7 +490,7 @@ float4 Directional_PS( PSData_Dir IN ) : COLOR {
     #ifdef MAT_NO_SPECULAR
         float3 color = EvaluateDirectDiffuse( wsN, L, light, albedo );
     #else
-        float3 color = EvaluateDirectLight( wsN, V, L, light, albedo, specTex );
+        float3 color = EvaluateDirectLight( wsN, V, L, light, albedo, specTex, fMaxSpecularPower );
     #endif
     return float4( color, MAT_OUT_ALPHA( diffTex ) );
 }

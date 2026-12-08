@@ -962,7 +962,10 @@ float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection
             level = 0.2;
             gloss = 0.15;
         }
-        spec = float4(min(level * level * 0.55, 0.65), MaterialRoughness(level, gloss));
+        const float peak = max(level.r, max(level.g, level.b));
+        const float fromPower = clamp(rsqrt(max(64.0 * saturate(gloss), 1.0) * 0.5 + 1.0), 0.08, 0.88);
+        const float fromLevel = lerp(0.78, 0.12, saturate(peak * 2.5));
+        spec = float4(min(pow(max(level, 1e-4), 1.5) * 0.85, 0.85), max(fromPower, fromLevel * 0.75));
     }
     if (wantLampLight != 0) rebuilt += LampRadiance(world, surface.normal, albedo, reflection, view, spec);
     // On the screen's scale: the game's passes clip the linear sum at 1 and SceneLight reads a pixel back through
