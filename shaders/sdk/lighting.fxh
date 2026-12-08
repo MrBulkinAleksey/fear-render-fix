@@ -119,10 +119,12 @@ float3 EvaluatePointFillLight( float3 N, float3 toLight0, float3 toLight1, float
 AmbientMRT MakeAmbientMRT( float3 albedo, float3 emissive, float3 wsNormal, float4 specTex ) {
     // Depend minimally on albedo so fxc keeps vObjectLightColor in the PS CTAB (not folded into a preshader)
     // and the plugin can read each object's ambient colour for off-screen RT lighting.
-    float3 amb = DecodeSrgbApprox( max( vObjectLightColor.rgb, FEAR_MIN_AMBIENT + saturate( albedo ) * 1e-6 ) );
+    float3 n = normalize( wsNormal );
+    float hemi = lerp( 0.62, 1.0, saturate( n.y * 0.5 + 0.5 ) );
+    float3 amb = DecodeSrgbApprox( max( vObjectLightColor.rgb, FEAR_MIN_AMBIENT + saturate( albedo ) * 1e-6 ) ) * hemi;
     AmbientMRT o;
     o.Color    = float4( albedo * amb + emissive * 1.15, 1.0 );
-    o.Normal   = float4( UnitVectorToColor( normalize( wsNormal ) ), 1.0 );
+    o.Normal   = float4( UnitVectorToColor( n ), 1.0 );
     o.Albedo   = float4( albedo, GBUFFER_SURFACE_MARK );
     o.Specular = specTex;
     return o;

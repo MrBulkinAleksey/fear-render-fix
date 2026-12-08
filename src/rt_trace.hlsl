@@ -1097,7 +1097,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
         const float lowest = min(source.r, min(source.g, source.b));
         const float peak = RadiancePeak(source);
         const float saturation = (peak - lowest) / max(peak, 1e-4);
-        const float3 tint = min(source - lowest, 0.15) * smoothstep(0.25, 0.60, saturation);
+        const float3 tint = min(source - lowest, 0.25) * smoothstep(0.25, 0.60, saturation);
         measured += tint * ((emissiveBoost - 1) * visible);
     }
     if (confidence >= 0.999 && !emissive) return measured * falloff;
@@ -1275,13 +1275,14 @@ float3 CompositeReflectionParticles(RayDesc ray, float maxT, float3 background)
         if (distSq >= r2) continue;
         const float soft = 1 - distSq / r2;
         const float profile = soft * soft;
-        const float3 col = ExpandLinear(p.color);
         if (p.alpha > 0) {
-            const float op = saturate(p.alpha * profile);
-            smokeLight += col * (op * trans);
+            // Smoke/dust vertex colours are near white while their sprite texture is dark wispy grey;
+            // keep them in natural linear room range instead of ExpandLinear HDR blow-out.
+            const float op = saturate(p.alpha * profile * 0.55);
+            smokeLight += (p.color * 0.28) * (op * trans);
             trans *= 1 - op;
         } else {
-            addLight += col * (-p.alpha * profile * trans);
+            addLight += (p.color * 1.4) * (-p.alpha * profile * 0.65 * trans);
         }
     }
     return background * trans + smokeLight + addLight;

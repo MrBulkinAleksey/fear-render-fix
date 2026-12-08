@@ -174,10 +174,10 @@ bool rtAmbientOcclusion = false; // [RayTracing] AmbientOcclusion: the traced oc
 bool rtBounce = false; // [RayTracing] Bounce: the traced bounce takes the screen-space one's place
 // [RayTracing] BounceOverAmbient: the traced bounce lights a surface only beyond the game's own ambient light there
 // The share of it, 0 to 1: at 1 a vending machine's green glow on the floor, weaker than the floor's ambient, was gone
-float rtBounceOverAmbient = 0.5f;
+float rtBounceOverAmbient = 0.25f;
 unsigned rtAmbientOnlyCopies = 0; // frames the ambient-only copy was taken, since the last log line
 // [RayTracing] BounceEmissive: the traced bounce's light from glowing surfaces, times this
-float rtBounceEmissive = 4.0f;
+float rtBounceEmissive = 6.0f;
 // [RayTracing] AmbientScale: 1.0 matches our standalone shaders' clean linear ambient; Sikkmod v3's env-map ambient
 // needs ~pi (3.14159). Live: rt-ambient-scale.
 float rtAmbientScale = 1.0f;
@@ -7845,11 +7845,11 @@ DWORD WINAPI Initialize(void* self)
             const float value = std::wcstof(radius, nullptr);
             if (std::isfinite(value)) rtLightRadius = std::clamp(value, 0.0f, 100000.0f);
             light_scan::autoScan = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LightScan", 0, path) != 0;
-            GetPrivateProfileStringW(L"RayTracing", L"BounceEmissive", L"4", radius, 32, path);
+            GetPrivateProfileStringW(L"RayTracing", L"BounceEmissive", L"6", radius, 32, path);
             if (const float boost = std::wcstof(radius, nullptr); std::isfinite(boost)) rtBounceEmissive = std::clamp(boost, 0.0f, 64.0f);
-            GetPrivateProfileStringW(L"RayTracing", L"AmbientScale", L"3.14159", radius, 32, path);
+            GetPrivateProfileStringW(L"RayTracing", L"AmbientScale", L"1", radius, 32, path);
             if (const float scale = std::wcstof(radius, nullptr); std::isfinite(scale)) rtAmbientScale = std::clamp(scale, 0.0f, 64.0f);
-            GetPrivateProfileStringW(L"RayTracing", L"BounceOverAmbient", L"0.5", radius, 32, path);
+            GetPrivateProfileStringW(L"RayTracing", L"BounceOverAmbient", L"0.25", radius, 32, path);
             if (const float share = std::wcstof(radius, nullptr); std::isfinite(share)) rtBounceOverAmbient = std::clamp(share, 0.0f, 1.0f);
             GetPrivateProfileStringW(L"RayTracing", L"BounceStrength", rtBounceOverAmbient > 0 ? L"1" : L"0.5", radius, 32, path);
             const float strength = std::wcstof(radius, nullptr);
