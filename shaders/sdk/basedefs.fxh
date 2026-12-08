@@ -128,6 +128,16 @@ sampler SamplerName = sampler_state { \
     SRGBTexture = true; \
 }
 
+#define SAMPLER_CLAMP_POINT( SamplerName, TextureName ) \
+sampler SamplerName = sampler_state { \
+    texture = <TextureName>; \
+    AddressU = Clamp; \
+    AddressV = Clamp; \
+    MinFilter = Point; \
+    MagFilter = Point; \
+    MipFilter = Point; \
+}
+
 #define SAMPLER_CLAMP_POINT_NOMIP( SamplerName, TextureName ) \
 sampler SamplerName = sampler_state { \
     texture = <TextureName>; \

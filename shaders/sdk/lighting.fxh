@@ -66,25 +66,41 @@ float3 EvaluateDirectDiffuse( float3 N, float3 L, float3 lightColor, float3 albe
     return albedo * ( lightColor * ( NdotL / FEAR_PI ) );
 }
 
-// Unified PointFill pass (3 wrapped diffuse fill lights, no 1/pi): matches rt_trace.hlsl LampRadiance.
-float3 EvaluatePointFillLight( float3 N, float3 toLight0, float3 toLight1, float3 toLight2, float3 albedo ) {
-    float3 sum = 0.0;
+// Unified PointFill pass (3 wrapped diffuse fill lights + soft GGX sheen): matches rt_trace.hlsl LampRadiance.
+float3 EvaluatePointFillLight( float3 N, float3 V, float3 toLight0, float3 toLight1, float3 toLight2, float3 albedo, float4 specTex ) {
+    float3 F0 = SpecularF0( specTex.rgb );
+    float rough = max( MaterialRoughness( specTex.rgb, specTex.a ), 0.25 );
+    float3 diffSum = 0.0;
+    float3 specSum = 0.0;
     {
+        float3 dir = normalize( toLight0 + 1e-6 );
         float atten = GetFillAttenuation( toLight0, fInvFillLightRadius[0] );
-        float wrap = saturate( dot( N, normalize( toLight0 + 1e-6 ) ) * 0.5 + 0.5 );
-        sum += GetNormalizedLightColor( vObjectFillLightColor[0].rgb, albedo ) * ( atten * wrap * wrap );
+        float wrap = saturate( dot( N, dir ) * 0.5 + 0.5 );
+        float3 col = GetNormalizedLightColor( vObjectFillLightColor[0].rgb, albedo ) * atten;
+        diffSum += col * ( wrap * wrap );
+        specSum += col * EvaluateGGXSpecular( N, V, dir, F0, rough ) * saturate( dot( N, dir ) );
     }
     {
+        float3 dir = normalize( toLight1 + 1e-6 );
         float atten = GetFillAttenuation( toLight1, fInvFillLightRadius[1] );
-        float wrap = saturate( dot( N, normalize( toLight1 + 1e-6 ) ) * 0.5 + 0.5 );
-        sum += GetNormalizedLightColor( vObjectFillLightColor[1].rgb, albedo ) * ( atten * wrap * wrap );
+        float wrap = saturate( dot( N, dir ) * 0.5 + 0.5 );
+        float3 col = GetNormalizedLightColor( vObjectFillLightColor[1].rgb, albedo ) * atten;
+        diffSum += col * ( wrap * wrap );
+        specSum += col * EvaluateGGXSpecular( N, V, dir, F0, rough ) * saturate( dot( N, dir ) );
     }
     {
+        float3 dir = normalize( toLight2 + 1e-6 );
         float atten = GetFillAttenuation( toLight2, fInvFillLightRadius[2] );
-        float wrap = saturate( dot( N, normalize( toLight2 + 1e-6 ) ) * 0.5 + 0.5 );
-        sum += GetNormalizedLightColor( vObjectFillLightColor[2].rgb, albedo ) * ( atten * wrap * wrap );
+        float wrap = saturate( dot( N, dir ) * 0.5 + 0.5 );
+        float3 col = GetNormalizedLightColor( vObjectFillLightColor[2].rgb, albedo ) * atten;
+        diffSum += col * ( wrap * wrap );
+        specSum += col * EvaluateGGXSpecular( N, V, dir, F0, rough ) * saturate( dot( N, dir ) );
     }
-    return sum * albedo;
+    return diffSum * albedo + specSum * 0.35;
+}
+
+float3 EvaluatePointFillLight( float3 N, float3 toLight0, float3 toLight1, float3 toLight2, float3 albedo ) {
+    return EvaluatePointFillLight( N, N, toLight0, toLight1, toLight2, albedo, float4( 0.0, 0.0, 0.0, 0.0 ) );
 }
 
 AmbientMRT MakeAmbientMRT( float3 albedo, float3 emissive, float3 wsNormal, float4 specTex ) {

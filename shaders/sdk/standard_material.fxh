@@ -141,9 +141,9 @@ technique Ambient {
 struct PSData_PointFill {
     float4 P  : POSITION;
     float2 TC : TEXCOORD0;
-    float3 T  : TEXCOORD1;
-    float3 B  : TEXCOORD2;
-    float3 N  : TEXCOORD3;
+    float4 T  : TEXCOORD1; // xyz = T, w = wsV.x
+    float4 B  : TEXCOORD2; // xyz = B, w = wsV.y
+    float4 N  : TEXCOORD3; // xyz = N, w = wsV.z
     float3 L0 : TEXCOORD4;
     float3 L1 : TEXCOORD5;
     float3 L2 : TEXCOORD6;
@@ -157,8 +157,13 @@ PSData_PointFill PointFill_VS( MaterialVertex IN ) {
     float3 P = GetPosition( IN );
     O.P  = TransformToClipSpace( P );
     O.TC = IN.TexCoord;
-    GetWorldTBN( IN, O.T, O.B, O.N );
+    float3 T, B, N;
+    GetWorldTBN( IN, T, B, N );
     float3x3 o2w = (float3x3)mObjectToWorld;
+    float3 wsV = mul( o2w, vObjectSpaceEyePos - P );
+    O.T  = float4( T, wsV.x );
+    O.B  = float4( B, wsV.y );
+    O.N  = float4( N, wsV.z );
     O.L0 = mul( o2w, vObjectSpaceFillLightPos[0] - P );
     O.L1 = mul( o2w, vObjectSpaceFillLightPos[1] - P );
     O.L2 = mul( o2w, vObjectSpaceFillLightPos[2] - P );
@@ -177,9 +182,15 @@ float4 PointFill_PS( PSData_PointFill IN ) : COLOR {
         float2 aspect = float2( IN.tsV.w, DefaultWidth / max( DefaultWidth, DefaultHeight ) );
         uv += GetParallaxOffset( sNormalMapSampler, uv, IN.tsV.xyz, aspect, fBumpScale, dx, dy );
     #endif
-    float3 albedo = SampleMaterialDiffuse( uv, dx, dy ).rgb;
-    float3 wsN    = SampleMaterialWorldNormal( uv, dx, dy, IN.T, IN.B, IN.N );
-    float3 color  = EvaluatePointFillLight( wsN, IN.L0, IN.L1, IN.L2, albedo );
+    float3 albedo  = SampleMaterialDiffuse( uv, dx, dy ).rgb;
+    float4 specTex = SampleMaterialSpecular( uv, dx, dy );
+    float3 wsN     = SampleMaterialWorldNormal( uv, dx, dy, IN.T.xyz, IN.B.xyz, IN.N.xyz );
+    float3 V       = normalize( float3( IN.T.w, IN.B.w, IN.N.w ) );
+    #ifdef MAT_NO_SPECULAR
+        float3 color = EvaluatePointFillLight( wsN, IN.L0, IN.L1, IN.L2, albedo );
+    #else
+        float3 color = EvaluatePointFillLight( wsN, V, IN.L0, IN.L1, IN.L2, albedo, specTex );
+    #endif
     return float4( color, 1.0 );
 }
 
