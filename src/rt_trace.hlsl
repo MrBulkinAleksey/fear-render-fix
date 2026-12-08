@@ -1023,7 +1023,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     const float3 world = ray.Origin + ray.Direction * hit;
     const uint emissive = surface.material.z >> 16;
     const uint diffuse = surface.material.z & 0xffffu;
-    const bool readAmbient = !reflection && (surface.prop || !surface.level) && !surface.fixture && diffuse && !emissive &&
+    const bool readAmbient = !reflection && !surface.fixture && diffuse && !emissive &&
         emissiveBoost > 1 && (colorInputs & 4u) != 0;
     float3 shown, beforeLamps;
     const float visible = LightAt(world, eye, reflection, hit * spreadPerUnit, readAmbient, shown, beforeLamps);
@@ -1114,7 +1114,9 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
         const float lowest = min(source.r, min(source.g, source.b));
         const float peak = RadiancePeak(source);
         const float saturation = (peak - lowest) / max(peak, 1e-4);
-        const float chroma = smoothstep(0.28, 0.58, saturation) * smoothstep(0.004, 0.025, peak);
+        const float satLow = surface.level ? 0.45 : 0.28;
+        const float satHigh = surface.level ? 0.72 : 0.58;
+        const float chroma = smoothstep(satLow, satHigh, saturation) * smoothstep(0.004, 0.025, peak);
         const float3 excess = max(source - lowest, 0);
         const float3 tint = min(pow(excess, 0.65) * 0.65, 0.90) * chroma;
         measured += tint * ((emissiveBoost - 1) * visible);
