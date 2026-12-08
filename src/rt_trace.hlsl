@@ -1000,6 +1000,20 @@ float3 CacheAlbedo(HitSurface surface)
     return max(diffuse && surface.material.z ? SampleMaterial(diffuse, 0, SurfaceUv(surface), true) : 0.18, 0.04);
 }
 
+float3 FixtureGlow(float3 world)
+{
+    float3 glow = 0;
+    [loop]
+    for (uint i = 0; i < lightCount; ++i) {
+        if ((lights[i].flags & LightFill) || LampDark(lights[i])) continue;
+        const float dist = length(lights[i].position - world);
+        if (dist >= 65.0) continue;
+        const float w = smoothstep(65.0, 12.0, dist);
+        glow = max(glow, lights[i].color * (w * 1.8));
+    }
+    return glow;
+}
+
 // spreadPerUnit: the reflected lobe or diffuse ray footprint per unit of hit distance
 float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit, out float hit)
 {
@@ -1089,7 +1103,10 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
         const float3 rebuilt = RebuiltLight(surface, world, uv, reflection, -ray.Direction, albedo);
         AddGainSample(table, shown, rebuilt, albedo);
     }
-    if (reflection && confidence >= 0.999) return measured;
+    if (reflection && confidence >= 0.999) {
+        if (surface.fixture && wantLampLight != 0) measured = max(measured, FixtureGlow(world));
+        return measured;
+    }
     if (readAmbient && visible > 0) {
         // A prop may have a coloured panel without a separate emissive map. Use only its light already
         // present before the additive passes. A coloured light cast by a lamp on the prop adds no bonus.
@@ -1126,6 +1143,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
             break;
         }
     }
+    if (reflection && surface.fixture && wantLampLight != 0) light = max(light, FixtureGlow(world));
     return reflection ? light : light * falloff;
 }
 
