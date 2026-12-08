@@ -4,6 +4,8 @@
 #ifndef FEAR_SDK_GLASS_MATERIAL_FXH
 #define FEAR_SDK_GLASS_MATERIAL_FXH
 
+shared float4 vObjectColor;
+
 float3 GetPosition( MaterialVertex v ) {
     return SKIN_POINT( v.Position, v );
 }
@@ -56,15 +58,19 @@ float4 GlassBase_PS( PSData_GlassBase IN ) : COLOR {
     float3 wsN  = SampleGlassNormal( IN.TC, IN.T, IN.B, IN.N );
     float3 V    = normalize( IN.wsV );
     float ndotv = saturate( abs( dot( wsN, V ) ) );
-    float fresnel = lerp( 0.02, 0.22, pow( 1.0 - ndotv, 5.0 ) );
-    float3 color = diff.rgb * GetAmbLightColor() * ( diff.a * 0.25 );
+    float fresnel = lerp( 0.015, 0.16, pow( 1.0 - ndotv, 5.0 ) );
+    float3 objTint = DecodeSrgbApprox( vObjectColor.rgb );
+    float3 minAmb  = DecodeSrgbApprox( FEAR_MIN_AMBIENT );
+    // Clear window glass is additive (One/One): keep diffuse near-zero so windows stay crystal clear
+    // instead of adding a milky green/blue veil over the room behind them.
+    float3 color = diff.rgb * objTint * minAmb * ( vObjectColor.a * diff.a * 0.06 );
     #ifdef GLASS_ENV
         float4 envMask = tex2D( sEnvironmentMapMaskSampler, IN.TC );
         float3 R = reflect( -V, wsN );
         float3 envCol = texCUBE( sEnvironmentMapSampler, R ).rgb * envMask.rgb;
-        color += envCol * ( envMask.a * fresnel * 0.35 );
+        color += envCol * ( envMask.a * fresnel * 0.25 );
     #else
-        color += GetAmbLightColor() * ( fresnel * 0.05 );
+        color += minAmb * ( fresnel * 0.04 );
     #endif
     return float4( color, 1.0 );
 }
@@ -116,7 +122,7 @@ PSData_GlassFill GlassFill_VS( MaterialVertex IN ) {
 float4 GlassFill_PS( PSData_GlassFill IN ) : COLOR {
     float4 diff = tex2D( sDiffuseMapSampler, IN.TC );
     float3 wsN  = SampleGlassNormal( IN.TC, IN.T, IN.B, IN.N );
-    float3 color = EvaluatePointFillLight( wsN, IN.L0, IN.L1, IN.L2, diff.rgb ) * ( diff.a * 0.20 );
+    float3 color = EvaluatePointFillLight( wsN, IN.L0, IN.L1, IN.L2, diff.rgb * DecodeSrgbApprox( vObjectColor.rgb ) ) * ( vObjectColor.a * diff.a * 0.04 );
     return float4( color, 1.0 );
 }
 
@@ -161,7 +167,7 @@ float4 GlassPoint_PS( PSData_GlassPoint IN ) : COLOR {
     float3 L    = normalize( IN.wsL );
     float3 V    = normalize( IN.wsV );
     float3 light = GetLinearLightColor( vObjectLightColor.rgb, diff.rgb ) * GetPunctualAttenuation( IN.wsL );
-    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * ( diff.a * 0.20 ), spec, fMaxSpecularPower );
+    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * DecodeSrgbApprox( vObjectColor.rgb ) * ( vObjectColor.a * diff.a * 0.04 ), spec, fMaxSpecularPower );
     return float4( color, 1.0 );
 }
 
@@ -211,7 +217,7 @@ float4 GlassCube_PS( PSData_GlassCube IN ) : COLOR {
     float3 L    = normalize( IN.wsL );
     float3 V    = normalize( float3( IN.T.w, IN.B.w, IN.N.w ) );
     float3 light = GetCubeProjLightColor( IN.LTC, IN.wsL );
-    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * ( diff.a * 0.20 ), spec, fMaxSpecularPower );
+    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * DecodeSrgbApprox( vObjectColor.rgb ) * ( vObjectColor.a * diff.a * 0.04 ), spec, fMaxSpecularPower );
     return float4( color, 1.0 );
 }
 
@@ -261,7 +267,7 @@ float4 GlassSpot_PS( PSData_GlassSpot IN ) : COLOR {
     float3 L    = normalize( IN.wsL );
     float3 V    = normalize( float3( IN.T.w, IN.B.w, IN.N.w ) );
     float3 light = GetSpotProjLightColor( IN.LTC, IN.wsL ) * GetSpotProjectorClipResult( IN.TC.zw, IN.LTC );
-    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * ( diff.a * 0.20 ), spec, fMaxSpecularPower );
+    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * DecodeSrgbApprox( vObjectColor.rgb ) * ( vObjectColor.a * diff.a * 0.04 ), spec, fMaxSpecularPower );
     return float4( color, 1.0 );
 }
 
@@ -311,7 +317,7 @@ float4 GlassDir_PS( PSData_GlassDir IN ) : COLOR {
     float3 L    = normalize( IN.wsL );
     float3 V    = normalize( float3( IN.T.w, IN.B.w, IN.N.w ) );
     float3 light = GetDirectionalLightColor( IN.LTC );
-    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * ( diff.a * 0.20 ), spec, fMaxSpecularPower );
+    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * DecodeSrgbApprox( vObjectColor.rgb ) * ( vObjectColor.a * diff.a * 0.04 ), spec, fMaxSpecularPower );
     return float4( color, 1.0 );
 }
 
