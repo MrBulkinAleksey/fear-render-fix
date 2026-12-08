@@ -53,8 +53,7 @@ float3 DecodeSrgbApprox( float3 c ) {
 // Preserves HDR intensity (>1) while linearizing chromaticity; matches rt_trace.hlsl and engine light census.
 float3 GetLinearLightColor( float3 c ) {
     float peak = max( c.r, max( c.g, c.b ) );
-    if ( peak <= 1e-5 ) return 0.0;
-    return peak * pow( saturate( c / peak ), 2.2 );
+    return peak * pow( saturate( c / max( peak, 1e-5 ) ), 2.2 );
 }
 
 float3 GetNormalizedLightColor( float3 c ) {

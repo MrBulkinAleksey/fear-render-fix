@@ -22,10 +22,8 @@ float MaterialRoughness( float3 specular, float gloss ) {
 
 // F.E.A.R. binds a white placeholder (1,1,1,1) to materials without a real specular map.
 float4 SanitizeSpecular( float4 specTex ) {
-    if ( max( specTex.r, max( specTex.g, specTex.b ) ) >= 0.9 && specTex.a >= 0.98 ) {
-        return float4( 0.2, 0.2, 0.2, 0.15 );
-    }
-    return specTex;
+    bool isPlaceholder = max( specTex.r, max( specTex.g, specTex.b ) ) >= 0.9 && specTex.a >= 0.98;
+    return isPlaceholder ? float4( 0.2, 0.2, 0.2, 0.15 ) : specTex;
 }
 
 float3 SpecularF0( float3 specLevel ) {
@@ -33,28 +31,28 @@ float3 SpecularF0( float3 specLevel ) {
 }
 
 // GGX microfacet specular with height-correlated Smith visibility and Schlick Fresnel.
-// Matches src/rt_trace.hlsl Highlight() identically.
+// Branchless so fxc emits a single unconditional oC0 write at the end (required by contact_shadows::Link).
 float3 EvaluateGGXSpecular( float3 N, float3 V, float3 L, float3 F0, float roughness ) {
     float NdotL = saturate( dot( N, L ) );
     float NdotV = saturate( dot( N, V ) );
-    if ( NdotL <= 0.0 || NdotV <= 0.0 ) return 0.0;
-    float3 H = normalize( L + V );
+    float3 H = normalize( L + V + 1e-6 );
     float NdotH = saturate( dot( N, H ) );
     float VdotH = saturate( dot( V, H ) );
     float a = max( roughness * roughness, 0.002 );
     float a2 = a * a;
     float q = NdotH * NdotH * ( a2 - 1.0 ) + 1.0;
     float D = a2 / ( FEAR_PI * q * q );
-    float Vis = 0.5 / ( NdotL * sqrt( NdotV * NdotV * ( 1.0 - a2 ) + a2 ) +
-                        NdotV * sqrt( NdotL * NdotL * ( 1.0 - a2 ) + a2 ) );
+    float denom = max( NdotL * sqrt( NdotV * NdotV * ( 1.0 - a2 ) + a2 ) +
+                       NdotV * sqrt( NdotL * NdotL * ( 1.0 - a2 ) + a2 ), 1e-5 );
+    float Vis = 0.5 / denom;
     float3 F = F0 + ( 1.0 - F0 ) * pow( 1.0 - VdotH, 5.0 );
-    return min( D * Vis, 64.0 ) * F;
+    float valid = ( NdotL > 0.0 && NdotV > 0.0 ) ? 1.0 : 0.0;
+    return min( D * Vis, 64.0 ) * F * valid;
 }
 
 // Unified direct punctual lighting: matches rt_trace.hlsl LampRadiance.
 float3 EvaluateDirectLight( float3 N, float3 V, float3 L, float3 lightColor, float3 albedo, float4 specTex ) {
     float NdotL = saturate( dot( N, L ) );
-    if ( NdotL <= 0.0 ) return 0.0;
     float3 F0 = SpecularF0( specTex.rgb );
     float roughness = MaterialRoughness( specTex.rgb, specTex.a );
     float3 diff = albedo * ( 1.0 / FEAR_PI );
