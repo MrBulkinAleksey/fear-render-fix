@@ -3881,7 +3881,8 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
 
     DWORD blend = 0, src = 0, dst = 0, op = 0;
     if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||
-        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_SRCBLEND, &src)) || (src != D3DBLEND_DESTALPHA && src != D3DBLEND_ONE) ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_SRCBLEND, &src)) ||
+        (src != D3DBLEND_DESTALPHA && src != D3DBLEND_ONE && src != D3DBLEND_SRCALPHA) ||
         FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_DESTBLEND, &dst)) || dst != D3DBLEND_ONE ||
         FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_BLENDOP, &op)) || op != D3DBLENDOP_ADD) return;
 
