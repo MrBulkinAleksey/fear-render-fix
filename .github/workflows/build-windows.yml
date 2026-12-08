@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -61,13 +61,12 @@ jobs:
           FEAR_INDIRECT_PSO="$RUNNER_TEMP/IndirectLight.pso" FEAR_SHADER_DIR="$RUNNER_TEMP/shaders" FEAR_GAME_SHADERS_DIR="$RUNNER_TEMP/fear-shaders" sh build.sh
           python3 -m zipfile -t dist/FEAR.RenderDiagnostics.zip
 
-      - name: Upload the Windows package
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: dist/FEAR.RenderDiagnostics.zip
-          archive: false
-          retention-days: 3
-          if-no-files-found: error
+      - name: Publish the Windows package to rolling latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view latest >/dev/null 2>&1 || gh release create latest --title "Latest CI build" --notes "Rolling build from main" --prerelease
+          gh release upload latest dist/FEAR.RenderDiagnostics.zip --clobber
 
   fsr-replay:
     outputs:
@@ -127,10 +126,13 @@ jobs:
           $fxB64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($fxZip))
           "fear-shaders-zip=$fxB64" >> $env:GITHUB_OUTPUT
 
-      - name: Upload the FSR replay
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: dist/FEAR.FsrReplay.zip
-          archive: false
-          retention-days: 3
-          if-no-files-found: error
+      - name: Publish the FSR replay to rolling latest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view latest 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create latest --title "Latest CI build" --notes "Rolling build from main" --prerelease
+          }
+          gh release upload latest dist/FEAR.FsrReplay.zip --clobber
