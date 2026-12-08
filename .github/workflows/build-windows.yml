@@ -41,12 +41,6 @@ jobs:
           key: build-${{ runner.os }}-zig-0.17.1-${{ hashFiles('build.sh', 'external/**', 'src/stb_image.cpp') }}
           restore-keys: build-${{ runner.os }}-zig-0.17.1-
 
-      - name: Download compiled F.E.A.R. material shaders
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: fear-shaders
-          path: ${{ runner.temp }}/fear-shaders
-
       - name: Build and check the package
         env:
           INDIRECT_PSO_BASE64: ${{ needs.fsr-replay.outputs.indirect-pso }}
@@ -54,13 +48,16 @@ jobs:
           REFLECTION_COMPOSITE_PSO_BASE64: ${{ needs.fsr-replay.outputs.reflection-composite-pso }}
           CONTACT_PSO_BASE64: ${{ needs.fsr-replay.outputs.contact-pso }}
           LAMP_PSO_BASE64: ${{ needs.fsr-replay.outputs.lamp-pso }}
+          FEAR_SHADERS_ZIP_BASE64: ${{ needs.fsr-replay.outputs.fear-shaders-zip }}
         run: |
           echo "$INDIRECT_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/IndirectLight.pso"
-          mkdir -p "$RUNNER_TEMP/shaders"
+          mkdir -p "$RUNNER_TEMP/shaders" "$RUNNER_TEMP/fear-shaders"
           echo "$REFLECTION_TRACE_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ReflectionTrace.pso"
           echo "$REFLECTION_COMPOSITE_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ReflectionComposite.pso"
           echo "$CONTACT_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ContactVisibility.pso"
           echo "$LAMP_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/LampVisibility.pso"
+          echo "$FEAR_SHADERS_ZIP_BASE64" | base64 --decode > "$RUNNER_TEMP/fear-shaders.zip"
+          python3 -m zipfile -e "$RUNNER_TEMP/fear-shaders.zip" "$RUNNER_TEMP/fear-shaders"
           FEAR_INDIRECT_PSO="$RUNNER_TEMP/IndirectLight.pso" FEAR_SHADER_DIR="$RUNNER_TEMP/shaders" FEAR_GAME_SHADERS_DIR="$RUNNER_TEMP/fear-shaders" sh build.sh
           python3 -m zipfile -t dist/FEAR.RenderDiagnostics.zip
 
@@ -69,6 +66,7 @@ jobs:
         with:
           path: dist/FEAR.RenderDiagnostics.zip
           archive: false
+          retention-days: 3
           if-no-files-found: error
 
   fsr-replay:
@@ -78,6 +76,7 @@ jobs:
       reflection-composite-pso: ${{ steps.compile.outputs.reflection-composite-pso }}
       contact-pso: ${{ steps.compile.outputs.contact-pso }}
       lamp-pso: ${{ steps.compile.outputs.lamp-pso }}
+      fear-shaders-zip: ${{ steps.compile.outputs.fear-shaders-zip }}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -123,17 +122,15 @@ jobs:
             fxc /nologo /T fx_2_0 /O3 /Fo $outPath $_.FullName
             if ($LASTEXITCODE -ne 0) { throw "fxc failed for $rel" }
           }
-
-      - name: Upload compiled F.E.A.R. material shaders
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fear-shaders
-          path: ${{ runner.temp }}/fear-shaders
-          if-no-files-found: error
+          $fxZip = Join-Path $env:RUNNER_TEMP 'fear-shaders.zip'
+          Compress-Archive -Path $fxOutRoot -DestinationPath $fxZip -CompressionLevel Optimal -Force
+          $fxB64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($fxZip))
+          "fear-shaders-zip=$fxB64" >> $env:GITHUB_OUTPUT
 
       - name: Upload the FSR replay
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: dist/FEAR.FsrReplay.zip
           archive: false
+          retention-days: 3
           if-no-files-found: error
