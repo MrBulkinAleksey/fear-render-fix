@@ -43,12 +43,12 @@ jobs:
 
       - name: Build and check the package
         env:
+          GH_TOKEN: ${{ github.token }}
           INDIRECT_PSO_BASE64: ${{ needs.fsr-replay.outputs.indirect-pso }}
           REFLECTION_TRACE_PSO_BASE64: ${{ needs.fsr-replay.outputs.reflection-trace-pso }}
           REFLECTION_COMPOSITE_PSO_BASE64: ${{ needs.fsr-replay.outputs.reflection-composite-pso }}
           CONTACT_PSO_BASE64: ${{ needs.fsr-replay.outputs.contact-pso }}
           LAMP_PSO_BASE64: ${{ needs.fsr-replay.outputs.lamp-pso }}
-          FEAR_SHADERS_ZIP_BASE64: ${{ needs.fsr-replay.outputs.fear-shaders-zip }}
         run: |
           echo "$INDIRECT_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/IndirectLight.pso"
           mkdir -p "$RUNNER_TEMP/shaders" "$RUNNER_TEMP/fear-shaders"
@@ -56,7 +56,7 @@ jobs:
           echo "$REFLECTION_COMPOSITE_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ReflectionComposite.pso"
           echo "$CONTACT_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ContactVisibility.pso"
           echo "$LAMP_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/LampVisibility.pso"
-          echo "$FEAR_SHADERS_ZIP_BASE64" | base64 --decode > "$RUNNER_TEMP/fear-shaders.zip"
+          gh release download latest -p fear-shaders.zip -D "$RUNNER_TEMP"
           python3 -m zipfile -e "$RUNNER_TEMP/fear-shaders.zip" "$RUNNER_TEMP/fear-shaders"
           FEAR_INDIRECT_PSO="$RUNNER_TEMP/IndirectLight.pso" FEAR_SHADER_DIR="$RUNNER_TEMP/shaders" FEAR_GAME_SHADERS_DIR="$RUNNER_TEMP/fear-shaders" sh build.sh
           python3 -m zipfile -t dist/FEAR.RenderDiagnostics.zip
@@ -75,7 +75,6 @@ jobs:
       reflection-composite-pso: ${{ steps.compile.outputs.reflection-composite-pso }}
       contact-pso: ${{ steps.compile.outputs.contact-pso }}
       lamp-pso: ${{ steps.compile.outputs.lamp-pso }}
-      fear-shaders-zip: ${{ steps.compile.outputs.fear-shaders-zip }}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -123,10 +122,8 @@ jobs:
           }
           $fxZip = Join-Path $env:RUNNER_TEMP 'fear-shaders.zip'
           Compress-Archive -Path $fxOutRoot -DestinationPath $fxZip -CompressionLevel Optimal -Force
-          $fxB64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($fxZip))
-          "fear-shaders-zip=$fxB64" >> $env:GITHUB_OUTPUT
 
-      - name: Publish the FSR replay to rolling latest release
+      - name: Publish the FSR replay and shaders to rolling latest release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -135,4 +132,4 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             gh release create latest --title "Latest CI build" --notes "Rolling build from main" --prerelease
           }
-          gh release upload latest dist/FEAR.FsrReplay.zip --clobber
+          gh release upload latest dist/FEAR.FsrReplay.zip "$env:RUNNER_TEMP/fear-shaders.zip" --clobber
