@@ -7,23 +7,28 @@ struct MaterialVertex {
 DECLARE_VERTEX_FORMAT( MaterialVertex );
 DECLARE_DESCRIPTION( "Copies the stencil shadow mask into the depth-stencil target alpha channel." );
 
-struct VSOut {
-    float4 Position : POSITION;
-};
-
-VSOut CopyStencil_VS( MaterialVertex IN ) {
-    VSOut O;
-    O.Position = float4( IN.Position, 1.0 );
-    return O;
+float4 PassThrough_VS( float3 pos : POSITION ) : POSITION {
+    return float4( pos, 1.0 );
 }
 
-float4 CopyStencil_PS() : COLOR {
+float4 White_PS() : COLOR {
     return float4( 1.0, 1.0, 1.0, 1.0 );
 }
 
+float4 Black_PS() : COLOR {
+    return float4( 0.0, 0.0, 0.0, 0.0 );
+}
+
+vertexshader vsPassthrough = compile vs_3_0 PassThrough_VS();
+
 technique Translucent {
-    pass Draw {
-        VertexShader = compile vs_3_0 CopyStencil_VS();
-        PixelShader  = compile ps_3_0 CopyStencil_PS();
+    pass White {
+        VertexShader = <vsPassthrough>;
+        PixelShader  = compile ps_3_0 White_PS();
+    }
+    pass Black {
+        StencilFunc  = NotEqual;
+        VertexShader = <vsPassthrough>;
+        PixelShader  = compile ps_3_0 Black_PS();
     }
 }
