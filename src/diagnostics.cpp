@@ -236,7 +236,7 @@ std::array<std::array<float, 3>, 256> contactSources{};
 unsigned contactSourceCount = 0;
 contact_shadows::Shaders contactShaders, lampShadowShaders{true};
 volumetric_clouds::Resources cloudResources;
-bool cloudsEnabled = false;
+bool cloudsEnabled = true;
 float cloudCoverage = 0.4f;
 float cloudOpacity = 1.0f;
 ULONGLONG cloudFrameTime = 0;
@@ -3217,7 +3217,7 @@ DetailDraw::DetailDraw(IDirect3DDevice9* device)
     const auto& metadata = LookupShader(shader);
     if (metadata.diffuseSampler < 0 || metadata.depthEncodeRG || !metadata.hash || !LiveBackBuffer(device)) return;
     // Sikkmod's sky and skybox (rigid/solid/sky.fxo, skybox.fxo) are not surfaces
-    if (shader_bytecode::SikkmodSkyMaterial(metadata.hash) || detail_texture::Glass(metadata.hash)) return;
+    if (shader_bytecode::IsSkyMaterial(metadata) || detail_texture::Glass(metadata.hash)) return;
     // The world only: characters' faces, skin and clothes, and the arms and weapon in hand, are skinned models,
     // which share Sikkmod's pixel shaders with the world but not its vertex shaders
     IDirect3DVertexShader9* vertex = nullptr;
@@ -4035,8 +4035,9 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
     IDirect3DPixelShader9* pixel = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return;
     UseShaderTable(device);
-    const std::uint64_t hash = LookupShader(pixel).hash;
-    if (!shader_bytecode::SikkmodSkyMaterial(hash) || !LiveBackBuffer(device)) return;
+    const auto& metadata = LookupShader(pixel);
+    const std::uint64_t hash = metadata.hash;
+    if (!shader_bytecode::IsSkyMaterial(metadata) || !LiveBackBuffer(device)) return;
 
     IDirect3DSurface9* target = nullptr;
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
@@ -4058,7 +4059,7 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
     static const ULONGLONG start = GetTickCount64();
     const float seconds = cloudFrameTime > start ? float(double(cloudFrameTime - start) * 0.001) : 0.0f;
     constants[3] = {4200.0f + seconds * 6.0f, cloudCoverage, cloudOpacity, 0.53f + seconds * 0.0003f};
-    const bool cube = hash == shader_bytecode::SikkmodSkybox;
+    const bool cube = shader_bytecode::IsSkyboxMaterial(metadata);
     HRESULT result = S_OK;
     auto* patched = cloudResources.Get(device, pixel, cube, result);
     if (!patched) {
@@ -4401,7 +4402,7 @@ bool HudStarts(IDirect3DDevice9* device)
         if (cloudsEnabled && cloudCoverage > 0.0f && cloudOpacity > 0.0f) {
             IDirect3DPixelShader9* pixel = nullptr;
             if (SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &pixel)) && pixel &&
-                shader_bytecode::SikkmodSkyMaterial(LookupShader(pixel).hash)) return false;
+                shader_bytecode::IsSkyMaterial(LookupShader(pixel))) return false;
         }
         return true;
     }
@@ -7099,7 +7100,7 @@ const shader_bytecode::Metadata* RtAmbientMaterial(IDirect3DDevice9* device)
     const auto& metadata = LookupShader(shader);
     if ((metadata.diffuseSampler < 0 && metadata.emissiveSampler < 0) || !metadata.hash || metadata.depthEncodeRG ||
         metadata.inverseLightRadius >= 0 || metadata.fillLight ||
-        detail_texture::Glass(metadata.hash) || shader_bytecode::SikkmodSkyMaterial(metadata.hash)) return nullptr;
+        detail_texture::Glass(metadata.hash) || shader_bytecode::IsSkyMaterial(metadata)) return nullptr;
     DWORD blend = TRUE;
     if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || blend) return nullptr;
     IDirect3DSurface9* target = nullptr;
@@ -7119,7 +7120,7 @@ const shader_bytecode::Metadata* RtGlowLayer(IDirect3DDevice9* device)
     const auto& metadata = LookupShader(shader);
     if (metadata.emissiveSampler < 0 || !metadata.hash || metadata.depthEncodeRG ||
         metadata.inverseLightRadius >= 0 || metadata.fillLight || detail_texture::Glass(metadata.hash) ||
-        shader_bytecode::SikkmodSkyMaterial(metadata.hash)) return nullptr;
+        shader_bytecode::IsSkyMaterial(metadata)) return nullptr;
     DWORD blend = FALSE, source = 0, destination = 0, operation = 0;
     if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||
         FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_SRCBLEND, &source)) ||
@@ -7851,7 +7852,7 @@ DWORD WINAPI Initialize(void* self)
         Log("status stage=contact-shadow-settings strength=%.2f length=%.1f", contactStrength, contactLength);
         live_server::contactShadowStatus.store(unsigned(contactEnabled), std::memory_order_relaxed);
         Log("status stage=contact-shadows enabled=%d toggle=Ctrl+Shift+F7", contactEnabled);
-        cloudsEnabled = GetPrivateProfileIntW(L"VolumetricClouds", L"Enabled", 0, path) != 0;
+        cloudsEnabled = GetPrivateProfileIntW(L"VolumetricClouds", L"Enabled", 1, path) != 0;
         GetPrivateProfileStringW(L"VolumetricClouds", L"Coverage", L"0.4", sharpness, 32, path);
         const float coverage = std::wcstof(sharpness, nullptr);
         if (std::isfinite(coverage)) cloudCoverage = std::clamp(coverage, 0.0f, 1.0f);

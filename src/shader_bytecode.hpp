@@ -56,7 +56,19 @@ struct Metadata {
     bool depthEncodeBA = false;
     bool nativeGBuffer = false; // pixel shader writes oC1 (world normal) natively without bytecode patching
     int samplerCount = 0;       // total sampler entries in CTAB (ShadowBlur has only sDepthMapSampler)
+    bool sky = false;           // standalone sky.fx or skybox.fx
+    bool skybox = false;        // standalone cubemap skybox.fx
 };
+
+constexpr bool IsSkyMaterial(const Metadata& m)
+{
+    return SikkmodSkyMaterial(m.hash) || m.sky;
+}
+
+constexpr bool IsSkyboxMaterial(const Metadata& m)
+{
+    return m.hash == SikkmodSkybox || m.skybox;
+}
 
 constexpr bool IsShadowBlur(const Metadata& m)
 {
@@ -111,6 +123,11 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
             if (!std::strcmp(name, "sEnvironmentMapMaskSampler")) environmentMask = true;
             if (!std::strcmp(name, "sDepth_EncodeMapRGSampler")) result.depthEncodeRG = true;
             if (!std::strcmp(name, "sDepth_EncodeMapBASampler")) result.depthEncodeBA = true;
+            if (!std::strcmp(name, "sSkyMapSampler")) result.sky = true;
+            if (!std::strcmp(name, "sSkyboxMapSampler")) {
+                result.sky = true;
+                result.skybox = true;
+            }
             constexpr const char* materialSamplers[] = {
                 "sNormalMapSampler", "sDetailNormalMapSampler", "sNormalMapDetailSampler",
                 "sFabricNormalMapSampler", "sTerrainNormalMapSampler", "sTerrainDetailNormalMapSampler",
