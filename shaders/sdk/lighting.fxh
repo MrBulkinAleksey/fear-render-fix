@@ -26,18 +26,17 @@ float4 SanitizeSpecular( float4 specTex ) {
     return isPlaceholder ? float4( 0.2, 0.2, 0.2, 0.15 ) : specTex;
 }
 
-// Direct-light GGX F0 and roughness: preserves F.E.A.R.'s authored fMaxSpecularPower and specular map contrast
-// (MaterialRoughness above stays conservative for mirror/rough reflection fade).
+// Direct-light GGX F0 and roughness: balanced between crisp metal/weapon highlights and matte walls/ceilings.
 float3 DirectSpecularF0( float3 specLevel ) {
-    return min( pow( max( specLevel, 1e-4 ), 1.5 ) * 0.85, 0.85 );
+    return min( specLevel * specLevel * 0.75, 0.70 );
 }
 
 float DirectRoughness( float3 specular, float gloss, float maxPower ) {
     float expVal = max( maxPower * saturate( gloss ), 1.0 );
-    float fromPower = clamp( rsqrt( expVal * 0.5 + 1.0 ), 0.08, 0.88 );
+    float fromPower = clamp( rsqrt( expVal * 0.5 + 1.0 ), 0.10, 0.90 );
     float peak = max( specular.r, max( specular.g, specular.b ) );
-    float fromLevel = lerp( 0.78, 0.12, saturate( peak * 2.5 ) );
-    return max( fromPower, fromLevel * 0.75 );
+    float fromLevel = lerp( 0.88, 0.16, saturate( peak * 2.0 ) );
+    return max( fromPower, fromLevel );
 }
 
 // GGX microfacet specular with height-correlated Smith visibility and Schlick Fresnel.
@@ -110,7 +109,7 @@ float3 EvaluatePointFillLight( float3 N, float3 V, float3 toLight0, float3 toLig
         diffSum += col * ( wrap * wrap );
         specSum += col * EvaluateGGXSpecular( N, V, dir, F0, rough ) * saturate( dot( N, dir ) );
     }
-    return diffSum * albedo + specSum * 0.5;
+    return diffSum * albedo + specSum * 0.20;
 }
 
 float3 EvaluatePointFillLight( float3 N, float3 toLight0, float3 toLight1, float3 toLight2, float3 albedo ) {
@@ -122,7 +121,7 @@ AmbientMRT MakeAmbientMRT( float3 albedo, float3 emissive, float3 wsNormal, floa
     // and the plugin can read each object's ambient colour for off-screen RT lighting.
     float3 amb = DecodeSrgbApprox( max( vObjectLightColor.rgb, FEAR_MIN_AMBIENT + saturate( albedo ) * 1e-6 ) );
     AmbientMRT o;
-    o.Color    = float4( albedo * amb + emissive * 1.6, 1.0 );
+    o.Color    = float4( albedo * amb + emissive * 1.15, 1.0 );
     o.Normal   = float4( UnitVectorToColor( normalize( wsNormal ) ), 1.0 );
     o.Albedo   = float4( albedo, GBUFFER_SURFACE_MARK );
     o.Specular = specTex;
