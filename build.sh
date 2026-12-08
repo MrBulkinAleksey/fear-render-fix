@@ -94,6 +94,14 @@ with ZipFile("dist/FEAR.RenderDiagnostics.zip", "w", ZIP_DEFLATED) as package:
     package.writestr("Capture-Next-Frame.cmd", Path("Capture-Next-Frame.cmd").read_text().replace("\n", "\r\n"))
     package.write("README.md", "README.md")
     package.write("LICENSE-CAS.txt", "LICENSE-CAS.txt")
+    fsr_dir = os.environ.get("FEAR_FSR_REPLAY_DIR")
+    if fsr_dir:
+        root = Path(fsr_dir)
+        for item in sorted(root.rglob("*")):
+            if not item.is_file() or item.name == "README.md":
+                continue
+            rel = item.relative_to(root).as_posix()
+            package.write(item, f"plugins/fsr/{rel}")
     shaders_dir = os.environ.get("FEAR_GAME_SHADERS_DIR")
     if shaders_dir:
         root = Path(shaders_dir)

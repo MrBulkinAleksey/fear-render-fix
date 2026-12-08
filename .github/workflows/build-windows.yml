@@ -51,22 +51,25 @@ jobs:
           LAMP_PSO_BASE64: ${{ needs.fsr-replay.outputs.lamp-pso }}
         run: |
           echo "$INDIRECT_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/IndirectLight.pso"
-          mkdir -p "$RUNNER_TEMP/shaders" "$RUNNER_TEMP/fear-shaders"
+          mkdir -p "$RUNNER_TEMP/shaders" "$RUNNER_TEMP/fear-shaders" "$RUNNER_TEMP/fsr-replay"
           echo "$REFLECTION_TRACE_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ReflectionTrace.pso"
           echo "$REFLECTION_COMPOSITE_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ReflectionComposite.pso"
           echo "$CONTACT_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ContactVisibility.pso"
           echo "$LAMP_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/LampVisibility.pso"
-          gh release download latest -p fear-shaders.zip -D "$RUNNER_TEMP"
+          gh release download latest -p fear-shaders.zip -p FEAR.FsrReplay.zip -D "$RUNNER_TEMP"
           python3 -m zipfile -e "$RUNNER_TEMP/fear-shaders.zip" "$RUNNER_TEMP/fear-shaders"
-          FEAR_INDIRECT_PSO="$RUNNER_TEMP/IndirectLight.pso" FEAR_SHADER_DIR="$RUNNER_TEMP/shaders" FEAR_GAME_SHADERS_DIR="$RUNNER_TEMP/fear-shaders" sh build.sh
+          python3 -m zipfile -e "$RUNNER_TEMP/FEAR.FsrReplay.zip" "$RUNNER_TEMP/fsr-replay"
+          FEAR_INDIRECT_PSO="$RUNNER_TEMP/IndirectLight.pso" FEAR_SHADER_DIR="$RUNNER_TEMP/shaders" FEAR_GAME_SHADERS_DIR="$RUNNER_TEMP/fear-shaders" FEAR_FSR_REPLAY_DIR="$RUNNER_TEMP/fsr-replay" sh build.sh
           python3 -m zipfile -t dist/FEAR.RenderDiagnostics.zip
 
-      - name: Publish the Windows package to rolling latest release
+      - name: Publish the all-in-one Windows package to rolling latest release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view latest >/dev/null 2>&1 || gh release create latest --title "Latest CI build" --notes "Rolling build from main" --prerelease
           gh release upload latest dist/FEAR.RenderDiagnostics.zip --clobber
+          gh release delete-asset latest FEAR.FsrReplay.zip -y || true
+          gh release delete-asset latest fear-shaders.zip -y || true
 
   fsr-replay:
     outputs:
