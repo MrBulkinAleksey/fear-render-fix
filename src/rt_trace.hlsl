@@ -1241,24 +1241,6 @@ void ClearTrace(uint2 coord)
     }
 }
 
-// Bounded GGX VNDF microfacet normal (spherical-cap sampling with tail trim to avoid grazing fireflies).
-float3 SampleBoundedVNDF(float3 view, float3 normal, float alpha, float2 u)
-{
-    const float3 up = abs(normal.z) < 0.999 ? float3(0, 0, 1) : float3(1, 0, 0);
-    const float3 tx = normalize(cross(up, normal));
-    const float3 ty = cross(normal, tx);
-    const float3 vLocal = float3(dot(view, tx), dot(view, ty), max(dot(view, normal), 1e-4));
-    const float3 vHemi = normalize(float3(alpha * vLocal.x, alpha * vLocal.y, vLocal.z));
-    const float phi = 6.2831853 * u.y;
-    // Trim the outer 15% of the GGX tail so rough reflections stay clean with temporal accumulation.
-    const float z = mad(1 - u.x * 0.85, 1 + vHemi.z, -vHemi.z);
-    const float sinTheta = sqrt(saturate(1 - z * z));
-    const float3 c = float3(sinTheta * cos(phi), sinTheta * sin(phi), z);
-    const float3 hHemi = c + vHemi;
-    const float3 hLocal = normalize(float3(alpha * hHemi.x, alpha * hHemi.y, max(hHemi.z, 1e-4)));
-    return normalize(tx * hLocal.x + ty * hLocal.y + normal * hLocal.z);
-}
-
 [numthreads(8, 8, 1)]
 void Trace(uint3 id : SV_DispatchThreadID)
 {
@@ -1374,19 +1356,10 @@ void Trace(uint3 id : SV_DispatchThreadID)
         reflectionGuide[id.xy] = 0;
         if (reflective) {
             const float rough = reflectionNormalMode ? MaterialRoughness(specColor, specGloss) : 0;
-            // Bounded GGX VNDF for rough surfaces; exact mirror ray on smooth surfaces.
-            float3 rayDir = reflect(forward, shading);
-            if (rough > 0.08) {
-                const float2 reflRot = float2(GradientNoise(float2(id.xy) + 19, frame + 7),
-                    GradientNoise(float2(id.yx) + 53, frame + 23));
-                const float2 u = Sequence(frame, reflRot);
-                const float3 halfVec = SampleBoundedVNDF(-forward, shading, min(rough * rough, 0.22), u);
-                const float3 sampledDir = reflect(forward, halfVec);
-                if (dot(sampledDir, normal) > 0.01 && dot(sampledDir, shading) > 0.01) rayDir = sampledDir;
-            }
+            // Match the SSR ray at the seam. Roughness changes the hit footprint and receiver filter.
             RayDesc ray;
             ray.Origin = origin;
-            ray.Direction = rayDir;
+            ray.Direction = reflect(forward, shading);
             ray.TMin = 2;
             ray.TMax = 4000; // as the screen reflection's ray (1200 left a room's far wall out)
             float hit = -1;
