@@ -35,6 +35,7 @@ inline std::vector<DWORD> Link(const std::vector<DWORD>& source, bool lamp = fal
     bool atEnd = false;
     bool hasPosition = false;
     DWORD colorMask = 0;
+    unsigned branchDepth = 0;
     for (std::size_t i = 1; i < source.size();) {
         const DWORD token = source[i];
         if (token == End) {
@@ -71,8 +72,14 @@ inline std::vector<DWORD> Link(const std::vector<DWORD>& source, bool lamp = fal
                 if (!writeMask || (colorMask & writeMask)) return {};
             }
         }
-        // Supported material shaders completely write the main color in their last instructions.
-        if (colorMask && !writeMask) return {};
+        if (opcode == D3DSIO_IF || opcode == D3DSIO_IFC) ++branchDepth;
+        else if (opcode == D3DSIO_ENDIF) {
+            if (!branchDepth) return {};
+            --branchDepth;
+        }
+        // Unconditional writes to oC0 are redirected to r31 even if fxc /O3 interleaves
+        // other instructions (e.g. texkill or .w setup) between oC0.xyz and oC0.w.
+        if (writeMask && branchDepth) return {};
         auto& section = literal ? result : declaration ? declarations : body;
         const auto start = section.size();
         section.insert(section.end(), source.begin() + i, source.begin() + i + length);

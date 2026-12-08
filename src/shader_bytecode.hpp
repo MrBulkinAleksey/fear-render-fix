@@ -55,12 +55,13 @@ struct Metadata {
     bool depthEncodeRG = false;
     bool depthEncodeBA = false;
     bool nativeGBuffer = false; // pixel shader writes oC1 (world normal) natively without bytecode patching
+    int samplerCount = 0;       // total sampler entries in CTAB (ShadowBlur has only sDepthMapSampler)
 };
 
 constexpr bool IsShadowBlur(const Metadata& m)
 {
     return m.hash == SikkmodShadowBlur ||
-        (m.depthSampler >= 0 && m.screenRes >= 0 && m.diffuseSampler < 0 && !m.nativeGBuffer);
+        (m.depthSampler >= 0 && m.screenRes >= 0 && m.diffuseSampler < 0 && !m.nativeGBuffer && m.samplerCount == 1);
 }
 
 template <typename Integral>
@@ -97,6 +98,7 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
         const auto slot = ReadValue<std::uint16_t>(entry + 6);
         const auto registerCount = ReadValue<std::uint16_t>(entry + 8);
         if (registerSet == 3 && slot < 16 && registerCount == 1) {
+            ++result.samplerCount;
             if (!std::strcmp(name, "sDepthMapSampler")) result.depthSampler = slot;
             if (!std::strcmp(name, "sDiffuseMapSampler")) result.diffuseSampler = slot;
             if (!std::strcmp(name, "sEmissiveMapSampler")) result.emissiveSampler = slot;
