@@ -26,15 +26,22 @@ void GetWorldTBN( MaterialVertex v, out float3 wsT, out float3 wsB, out float3 w
 
 float4 SampleMaterialDiffuse( float2 uv, float2 dx, float2 dy ) {
     #ifdef MAT_BUMP
-        float4 d = tex2Dgrad( sDiffuseMapSampler, uv, dx, dy );
+        return tex2Dgrad( sDiffuseMapSampler, uv, dx, dy );
     #else
-        float4 d = tex2D( sDiffuseMapSampler, uv );
+        return tex2D( sDiffuseMapSampler, uv );
     #endif
-    #ifdef MAT_ALPHATEST
-        clip( d.a - 0.5 );
-    #endif
-    return d;
 }
+
+#ifdef MAT_ALPHATEST
+    #define MAT_ALPHATEST_STATES \
+        AlphaTestEnable = True; \
+        AlphaFunc       = GreaterEqual; \
+        AlphaRef        = 128;
+    #define MAT_OUT_ALPHA( d ) ( (d).a )
+#else
+    #define MAT_ALPHATEST_STATES
+    #define MAT_OUT_ALPHA( d ) ( 1.0 )
+#endif
 
 float3 SampleMaterialEmissive( float2 uv, float2 dx, float2 dy ) {
     #ifdef MAT_BUMP
@@ -109,7 +116,8 @@ AmbientMRT Ambient_PS( PSData_Ambient IN ) {
     #ifdef MAT_BUMP
         uv += GetParallaxOffset( sNormalMapSampler, uv, IN.tsV.xyz, float2( IN.tsV.w, IN.ay ), fBumpScale, dx, dy );
     #endif
-    float3 albedo   = SampleMaterialDiffuse( uv, dx, dy ).rgb;
+    float4 diffTex  = SampleMaterialDiffuse( uv, dx, dy );
+    float3 albedo   = diffTex.rgb;
     float3 emissive = SampleMaterialEmissive( uv, dx, dy );
     float4 specTex  = SampleMaterialSpecular( uv, dx, dy );
     float3 wsN      = SampleMaterialWorldNormal( uv, dx, dy, IN.T, IN.B, IN.N );
@@ -124,11 +132,16 @@ AmbientMRT Ambient_PS( PSData_Ambient IN ) {
         emissive += envCol * ( envMask.a * lerp( 0.08, 0.35, fresnel ) );
     #endif
 
-    return MakeAmbientMRT( albedo, emissive, wsN, specTex );
+    AmbientMRT mrt = MakeAmbientMRT( albedo, emissive, wsN, specTex );
+    #ifdef MAT_ALPHATEST
+        mrt.Color.a = diffTex.a;
+    #endif
+    return mrt;
 }
 
 technique Ambient {
     pass Draw {
+        MAT_ALPHATEST_STATES
         VertexShader    = compile vs_3_0 Ambient_VS();
         PixelShader     = compile ps_3_0 Ambient_PS();
         SRGBWriteEnable = true;
@@ -182,7 +195,8 @@ float4 PointFill_PS( PSData_PointFill IN ) : COLOR {
         float2 aspect = float2( IN.tsV.w, DefaultWidth / max( DefaultWidth, DefaultHeight ) );
         uv += GetParallaxOffset( sNormalMapSampler, uv, IN.tsV.xyz, aspect, fBumpScale, dx, dy );
     #endif
-    float3 albedo  = SampleMaterialDiffuse( uv, dx, dy ).rgb;
+    float4 diffTex = SampleMaterialDiffuse( uv, dx, dy );
+    float3 albedo  = diffTex.rgb;
     float4 specTex = SampleMaterialSpecular( uv, dx, dy );
     float3 wsN     = SampleMaterialWorldNormal( uv, dx, dy, IN.T.xyz, IN.B.xyz, IN.N.xyz );
     float3 V       = normalize( float3( IN.T.w, IN.B.w, IN.N.w ) );
@@ -191,11 +205,12 @@ float4 PointFill_PS( PSData_PointFill IN ) : COLOR {
     #else
         float3 color = EvaluatePointFillLight( wsN, V, IN.L0, IN.L1, IN.L2, albedo, specTex );
     #endif
-    return float4( color, 1.0 );
+    return float4( color, MAT_OUT_ALPHA( diffTex ) );
 }
 
 technique PointFill {
     pass Draw {
+        MAT_ALPHATEST_STATES
         VertexShader    = compile vs_3_0 PointFill_VS();
         PixelShader     = compile ps_3_0 PointFill_PS();
         SRGBWriteEnable = true;
@@ -246,7 +261,8 @@ float4 Point_PS( PSData_Point IN ) : COLOR {
         uv += GetParallaxOffset( sNormalMapSampler, uv, IN.tsV.xyz, float2( IN.tsV.w, IN.tsL.w ), fBumpScale, dx, dy );
         reliefShadow = GetReliefShadow( sNormalMapSampler, uv, IN.tsL.xyz, fBumpScale, dx, dy );
     #endif
-    float3 albedo  = SampleMaterialDiffuse( uv, dx, dy ).rgb;
+    float4 diffTex = SampleMaterialDiffuse( uv, dx, dy );
+    float3 albedo  = diffTex.rgb;
     float4 specTex = SampleMaterialSpecular( uv, dx, dy );
     float3 wsN     = SampleMaterialWorldNormal( uv, dx, dy, IN.T, IN.B, IN.N );
     float3 L       = normalize( IN.wsL );
@@ -257,11 +273,12 @@ float4 Point_PS( PSData_Point IN ) : COLOR {
     #else
         float3 color = EvaluateDirectLight( wsN, V, L, light, albedo, specTex );
     #endif
-    return float4( color, 1.0 );
+    return float4( color, MAT_OUT_ALPHA( diffTex ) );
 }
 
 technique Point {
     pass Draw {
+        MAT_ALPHATEST_STATES
         VertexShader    = compile vs_3_0 Point_VS();
         PixelShader     = compile ps_3_0 Point_PS();
         SRGBWriteEnable = true;
@@ -317,7 +334,8 @@ float4 CubeProjector_PS( PSData_Cube IN ) : COLOR {
         uv += GetParallaxOffset( sNormalMapSampler, uv, IN.tsV.xyz, float2( IN.tsV.w, IN.tsL.w ), fBumpScale, dx, dy );
         reliefShadow = GetReliefShadow( sNormalMapSampler, uv, IN.tsL.xyz, fBumpScale, dx, dy );
     #endif
-    float3 albedo  = SampleMaterialDiffuse( uv, dx, dy ).rgb;
+    float4 diffTex = SampleMaterialDiffuse( uv, dx, dy );
+    float3 albedo  = diffTex.rgb;
     float4 specTex = SampleMaterialSpecular( uv, dx, dy );
     float3 wsN     = SampleMaterialWorldNormal( uv, dx, dy, IN.T.xyz, IN.B.xyz, IN.N.xyz );
     float3 L       = normalize( IN.wsL );
@@ -328,11 +346,12 @@ float4 CubeProjector_PS( PSData_Cube IN ) : COLOR {
     #else
         float3 color = EvaluateDirectLight( wsN, V, L, light, albedo, specTex );
     #endif
-    return float4( color, 1.0 );
+    return float4( color, MAT_OUT_ALPHA( diffTex ) );
 }
 
 technique CubeProjector {
     pass Draw {
+        MAT_ALPHATEST_STATES
         VertexShader    = compile vs_3_0 CubeProjector_VS();
         PixelShader     = compile ps_3_0 CubeProjector_PS();
         SRGBWriteEnable = true;
@@ -388,7 +407,8 @@ float4 SpotProjector_PS( PSData_Spot IN ) : COLOR {
         uv += GetParallaxOffset( sNormalMapSampler, uv, IN.tsV.xyz, float2( IN.tsV.w, IN.tsL.w ), fBumpScale, dx, dy );
         reliefShadow = GetReliefShadow( sNormalMapSampler, uv, IN.tsL.xyz, fBumpScale, dx, dy );
     #endif
-    float3 albedo  = SampleMaterialDiffuse( uv, dx, dy ).rgb;
+    float4 diffTex = SampleMaterialDiffuse( uv, dx, dy );
+    float3 albedo  = diffTex.rgb;
     float4 specTex = SampleMaterialSpecular( uv, dx, dy );
     float3 wsN     = SampleMaterialWorldNormal( uv, dx, dy, IN.T.xyz, IN.B.xyz, IN.N.xyz );
     float3 L       = normalize( IN.wsL );
@@ -399,11 +419,12 @@ float4 SpotProjector_PS( PSData_Spot IN ) : COLOR {
     #else
         float3 color = EvaluateDirectLight( wsN, V, L, light, albedo, specTex );
     #endif
-    return float4( color, 1.0 );
+    return float4( color, MAT_OUT_ALPHA( diffTex ) );
 }
 
 technique SpotProjector {
     pass Draw {
+        MAT_ALPHATEST_STATES
         VertexShader    = compile vs_3_0 SpotProjector_VS();
         PixelShader     = compile ps_3_0 SpotProjector_PS();
         SRGBWriteEnable = true;
@@ -459,7 +480,8 @@ float4 Directional_PS( PSData_Dir IN ) : COLOR {
         uv += GetParallaxOffset( sNormalMapSampler, uv, IN.tsV.xyz, float2( IN.tsV.w, IN.tsL.w ), fBumpScale, dx, dy );
         reliefShadow = GetReliefShadow( sNormalMapSampler, uv, IN.tsL.xyz, fBumpScale, dx, dy );
     #endif
-    float3 albedo  = SampleMaterialDiffuse( uv, dx, dy ).rgb;
+    float4 diffTex = SampleMaterialDiffuse( uv, dx, dy );
+    float3 albedo  = diffTex.rgb;
     float4 specTex = SampleMaterialSpecular( uv, dx, dy );
     float3 wsN     = SampleMaterialWorldNormal( uv, dx, dy, IN.T.xyz, IN.B.xyz, IN.N.xyz );
     float3 L       = normalize( IN.wsL );
@@ -470,11 +492,12 @@ float4 Directional_PS( PSData_Dir IN ) : COLOR {
     #else
         float3 color = EvaluateDirectLight( wsN, V, L, light, albedo, specTex );
     #endif
-    return float4( color, 1.0 );
+    return float4( color, MAT_OUT_ALPHA( diffTex ) );
 }
 
 technique Directional {
     pass Draw {
+        MAT_ALPHATEST_STATES
         VertexShader    = compile vs_3_0 Directional_VS();
         PixelShader     = compile ps_3_0 Directional_PS();
         SRGBWriteEnable = true;

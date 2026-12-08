@@ -88,14 +88,17 @@ PSData_DepthAlpha Encode_DepthAlpha_VS( VertexStruct IN ) { \
 } \
 float4 Encode_DepthAlpha_PS( PSData_DepthAlpha IN ) : COLOR { \
     float alpha = tex2D( sDiffuseMapSampler, IN.TexCoord ).a; \
-    clip( alpha - 0.5 ); \
-    return tex2Dlod( sDepth_EncodeMapRGSampler, float4( IN.DepthRG, 0.0, 0.0 ) ) + \
-           tex2Dlod( sDepth_EncodeMapBASampler, float4( IN.DepthBA, 0.0, 0.0 ) ); \
+    float4 depth = tex2Dlod( sDepth_EncodeMapRGSampler, float4( IN.DepthRG, 0.0, 0.0 ) ) + \
+                   tex2Dlod( sDepth_EncodeMapBASampler, float4( IN.DepthBA, 0.0, 0.0 ) ); \
+    return float4( depth.rgb, alpha ); \
 } \
 technique FogVolume_Depth { \
     pass Draw { \
-        VertexShader = compile vs_3_0 Encode_DepthAlpha_VS(); \
-        PixelShader  = compile ps_3_0 Encode_DepthAlpha_PS(); \
+        AlphaTestEnable = True; \
+        AlphaFunc       = GreaterEqual; \
+        AlphaRef        = 128; \
+        VertexShader    = compile vs_3_0 Encode_DepthAlpha_VS(); \
+        PixelShader     = compile ps_3_0 Encode_DepthAlpha_PS(); \
     } \
 }
 
