@@ -7209,7 +7209,9 @@ void GatherRtParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base
             }
         }
     }
-    if (posOffset < 0) return;
+    // Particle systems (smoke, dust, sparks, muzzle flashes) always carry per-vertex COLOR0 for alpha fade.
+    // Requiring colOffset >= 0 skips volumetric light slices, decals, and non-particle translucent meshes.
+    if (posOffset < 0 || colOffset < 0) return;
 
     // Recover objectToWorld transform (identity if vertices are already in world space).
     double o2w[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
@@ -7267,12 +7269,12 @@ void GatherRtParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base
                 const float dx = wpos[k][0] - center[0], dy = wpos[k][1] - center[1], dz = wpos[k][2] - center[2];
                 r2 = std::max(r2, dx * dx + dy * dy + dz * dz);
             }
-            const float radius = std::sqrt(r2) * 0.72f;
-            if (!std::isfinite(radius) || radius < 4.0f || radius > 280.0f) continue;
+            const float radius = std::sqrt(r2) * 0.65f;
+            if (!std::isfinite(radius) || radius < 3.0f || radius > 90.0f) continue;
 
             float col[3] = {0.55f, 0.55f, 0.55f};
             float alpha = 0.35f;
-            if (colOffset >= 0) {
+            {
                 DWORD argb = 0xffffffffu;
                 std::memcpy(&argb, bytes + streamOffset + std::size_t(v0) * stride + colOffset, 4);
                 const float b = float(argb & 0xffu) / 255.0f;
@@ -7285,7 +7287,7 @@ void GatherRtParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base
                 alpha = a;
             }
             if (alpha < 0.04f) continue;
-            const float signedAlpha = additive ? -std::min(alpha, 1.0f) : std::min(alpha * 0.55f, 0.65f);
+            const float signedAlpha = additive ? -std::min(alpha, 0.85f) : std::min(alpha * 0.45f, 0.50f);
             // Merge nearby overlapping sprites of the same blend mode into one cloud sphere.
             bool merged = false;
             for (auto& existing : rtFrameParticles) {
@@ -7301,9 +7303,9 @@ void GatherRtParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base
                         existing.position[c] = (existing.position[c] * wOld + center[c] * wNew) * invW;
                         existing.color[c] = (existing.color[c] * wOld + col[c] * wNew) * invW;
                     }
-                    existing.radius = std::min(std::max(existing.radius, radius) * 1.12f, 280.0f);
-                    if (additive) existing.alpha = -std::min(-existing.alpha + wNew * 0.5f, 2.0f);
-                    else existing.alpha = std::min(existing.alpha + (1.0f - existing.alpha) * signedAlpha * 0.6f, 0.85f);
+                    existing.radius = std::min(std::max(existing.radius, radius) * 1.04f, 110.0f);
+                    if (additive) existing.alpha = -std::min(-existing.alpha + wNew * 0.35f, 1.0f);
+                    else existing.alpha = std::min(existing.alpha + (1.0f - existing.alpha) * signedAlpha * 0.45f, 0.55f);
                     merged = true;
                     break;
                 }

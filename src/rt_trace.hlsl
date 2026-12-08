@@ -1269,20 +1269,23 @@ float3 CompositeReflectionParticles(RayDesc ray, float maxT, float3 background)
         const float b = dot(oc, ray.Direction);
         if (b > p.radius || -b - p.radius > maxT) continue;
         const float tClosest = clamp(-b, 0.0, maxT);
+        // Avoid painting a reflecting surface itself when it sits inside a particle sphere.
+        const float nearFade = smoothstep(4.0, 28.0, tClosest);
+        if (nearFade <= 0.001) continue;
         const float3 closest = oc + ray.Direction * tClosest;
         const float distSq = dot(closest, closest);
         const float r2 = p.radius * p.radius;
         if (distSq >= r2) continue;
         const float soft = 1 - distSq / r2;
-        const float profile = soft * soft;
+        const float profile = soft * soft * nearFade;
         if (p.alpha > 0) {
             // Smoke/dust vertex colours are near white while their sprite texture is dark wispy grey;
             // keep them in natural linear room range instead of ExpandLinear HDR blow-out.
-            const float op = saturate(p.alpha * profile * 0.55);
-            smokeLight += (p.color * 0.28) * (op * trans);
+            const float op = saturate(p.alpha * profile * 0.50);
+            smokeLight += (p.color * 0.25) * (op * trans);
             trans *= 1 - op;
         } else {
-            addLight += (p.color * 1.4) * (-p.alpha * profile * 0.65 * trans);
+            addLight += (p.color * 1.2) * (-p.alpha * profile * 0.60 * trans);
         }
     }
     return background * trans + smokeLight + addLight;
