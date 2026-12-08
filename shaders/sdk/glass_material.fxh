@@ -55,15 +55,18 @@ float4 GlassBase_PS( PSData_GlassBase IN ) : COLOR {
     float4 diff = tex2D( sDiffuseMapSampler, IN.TC );
     float3 wsN  = SampleGlassNormal( IN.TC, IN.T, IN.B, IN.N );
     float3 V    = normalize( IN.wsV );
-    float3 color = diff.rgb * GetAmbLightColor() * diff.a;
+    float ndotv = saturate( abs( dot( wsN, V ) ) );
+    float fresnel = lerp( 0.08, 0.90, pow( 1.0 - ndotv, 4.0 ) );
+    float3 color = diff.rgb * GetAmbLightColor() * max( diff.a, 0.15 );
     #ifdef GLASS_ENV
         float4 envMask = tex2D( sEnvironmentMapMaskSampler, IN.TC );
         float3 R = reflect( -V, wsN );
         float3 envCol = texCUBE( sEnvironmentMapSampler, R ).rgb * envMask.rgb;
-        float fresnel = lerp( 0.06, 0.85, pow( 1.0 - saturate( abs( dot( wsN, V ) ) ), 4.0 ) );
-        color += envCol * ( envMask.a * fresnel );
+        color += envCol * ( max( envMask.a, 0.25 ) * fresnel );
+    #else
+        color += GetAmbLightColor() * ( fresnel * 0.25 );
     #endif
-    return float4( color, diff.a );
+    return float4( color, 1.0 );
 }
 
 technique FogVolume_Blend {
@@ -111,8 +114,8 @@ PSData_GlassFill GlassFill_VS( MaterialVertex IN ) {
 float4 GlassFill_PS( PSData_GlassFill IN ) : COLOR {
     float4 diff = tex2D( sDiffuseMapSampler, IN.TC );
     float3 wsN  = SampleGlassNormal( IN.TC, IN.T, IN.B, IN.N );
-    float3 color = EvaluatePointFillLight( wsN, IN.L0, IN.L1, IN.L2, diff.rgb ) * diff.a;
-    return float4( color, diff.a );
+    float3 color = EvaluatePointFillLight( wsN, IN.L0, IN.L1, IN.L2, diff.rgb ) * max( diff.a, 0.15 );
+    return float4( color, 1.0 );
 }
 
 technique PointFill {
@@ -155,9 +158,9 @@ float4 GlassPoint_PS( PSData_GlassPoint IN ) : COLOR {
     float3 wsN  = SampleGlassNormal( IN.TC, IN.T, IN.B, IN.N );
     float3 L    = normalize( IN.wsL );
     float3 V    = normalize( IN.wsV );
-    float3 light = GetLinearLightColor( vObjectLightColor.rgb ) * GetPunctualAttenuation( IN.wsL );
-    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * diff.a, spec );
-    return float4( color, diff.a );
+    float3 light = GetLinearLightColor( vObjectLightColor.rgb, diff.rgb ) * GetPunctualAttenuation( IN.wsL );
+    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * max( diff.a, 0.15 ), spec, fMaxSpecularPower );
+    return float4( color, 1.0 );
 }
 
 technique Point {
@@ -206,8 +209,8 @@ float4 GlassCube_PS( PSData_GlassCube IN ) : COLOR {
     float3 L    = normalize( IN.wsL );
     float3 V    = normalize( float3( IN.T.w, IN.B.w, IN.N.w ) );
     float3 light = GetCubeProjLightColor( IN.LTC, IN.wsL );
-    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * diff.a, spec );
-    return float4( color, diff.a );
+    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * max( diff.a, 0.15 ), spec, fMaxSpecularPower );
+    return float4( color, 1.0 );
 }
 
 technique CubeProjector {
@@ -256,8 +259,8 @@ float4 GlassSpot_PS( PSData_GlassSpot IN ) : COLOR {
     float3 L    = normalize( IN.wsL );
     float3 V    = normalize( float3( IN.T.w, IN.B.w, IN.N.w ) );
     float3 light = GetSpotProjLightColor( IN.LTC, IN.wsL ) * GetSpotProjectorClipResult( IN.TC.zw, IN.LTC );
-    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * diff.a, spec );
-    return float4( color, diff.a );
+    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * max( diff.a, 0.15 ), spec, fMaxSpecularPower );
+    return float4( color, 1.0 );
 }
 
 technique SpotProjector {
@@ -306,8 +309,8 @@ float4 GlassDir_PS( PSData_GlassDir IN ) : COLOR {
     float3 L    = normalize( IN.wsL );
     float3 V    = normalize( float3( IN.T.w, IN.B.w, IN.N.w ) );
     float3 light = GetDirectionalLightColor( IN.LTC );
-    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * diff.a, spec );
-    return float4( color, diff.a );
+    float3 color = EvaluateDirectLight( wsN, V, L, light, diff.rgb * max( diff.a, 0.15 ), spec, fMaxSpecularPower );
+    return float4( color, 1.0 );
 }
 
 technique Directional {
