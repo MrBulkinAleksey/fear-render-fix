@@ -41,6 +41,12 @@ jobs:
           key: build-${{ runner.os }}-zig-0.17.1-${{ hashFiles('build.sh', 'external/**', 'src/stb_image.cpp') }}
           restore-keys: build-${{ runner.os }}-zig-0.17.1-
 
+      - name: Download compiled F.E.A.R. material shaders
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fear-shaders
+          path: ${{ runner.temp }}/fear-shaders
+
       - name: Build and check the package
         env:
           INDIRECT_PSO_BASE64: ${{ needs.fsr-replay.outputs.indirect-pso }}
@@ -55,7 +61,7 @@ jobs:
           echo "$REFLECTION_COMPOSITE_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ReflectionComposite.pso"
           echo "$CONTACT_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ContactVisibility.pso"
           echo "$LAMP_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/LampVisibility.pso"
-          FEAR_INDIRECT_PSO="$RUNNER_TEMP/IndirectLight.pso" FEAR_SHADER_DIR="$RUNNER_TEMP/shaders" sh build.sh
+          FEAR_INDIRECT_PSO="$RUNNER_TEMP/IndirectLight.pso" FEAR_SHADER_DIR="$RUNNER_TEMP/shaders" FEAR_GAME_SHADERS_DIR="$RUNNER_TEMP/fear-shaders" sh build.sh
           python3 -m zipfile -t dist/FEAR.RenderDiagnostics.zip
 
       - name: Upload the Windows package
@@ -107,6 +113,23 @@ jobs:
             "$($entry[0])=$shader" >> $env:GITHUB_OUTPUT
           }
           python build_fsr_replay.py
+          # Compile our standalone F.E.A.R. material/effect shaders (.fx -> .fxo, fx_2_0)
+          $fxRoot = (Resolve-Path 'shaders').Path
+          $fxOutRoot = Join-Path $env:RUNNER_TEMP 'fear-shaders/Shaders'
+          Get-ChildItem -Path $fxRoot -Recurse -Filter '*.fx' | ForEach-Object {
+            $rel = $_.FullName.Substring($fxRoot.Length + 1)
+            $outPath = Join-Path $fxOutRoot ([IO.Path]::ChangeExtension($rel, '.fxo'))
+            New-Item -ItemType Directory -Force -Path (Split-Path $outPath) | Out-Null
+            fxc /nologo /T fx_2_0 /O3 /Fo $outPath $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "fxc failed for $rel" }
+          }
+
+      - name: Upload compiled F.E.A.R. material shaders
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fear-shaders
+          path: ${{ runner.temp }}/fear-shaders
+          if-no-files-found: error
 
       - name: Upload the FSR replay
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

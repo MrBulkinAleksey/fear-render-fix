@@ -84,6 +84,7 @@ uv run --with ziglang==0.17.1 python -m ziglang c++ \
     -luser32 -lws2_32 -o build/FEAR.RenderDiagnostics.asi
 
 python3 - <<'PY'
+import os
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -93,4 +94,10 @@ with ZipFile("dist/FEAR.RenderDiagnostics.zip", "w", ZIP_DEFLATED) as package:
     package.writestr("Capture-Next-Frame.cmd", Path("Capture-Next-Frame.cmd").read_text().replace("\n", "\r\n"))
     package.write("README.md", "README.md")
     package.write("LICENSE-CAS.txt", "LICENSE-CAS.txt")
+    shaders_dir = os.environ.get("FEAR_GAME_SHADERS_DIR")
+    if shaders_dir:
+        root = Path(shaders_dir)
+        for fxo in sorted(root.rglob("*.fxo")):
+            rel = fxo.relative_to(root).as_posix()
+            package.write(fxo, f"fear_shaders/{rel}")
 PY

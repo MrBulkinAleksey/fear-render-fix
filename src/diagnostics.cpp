@@ -178,10 +178,9 @@ float rtBounceOverAmbient = 0.5f;
 unsigned rtAmbientOnlyCopies = 0; // frames the ambient-only copy was taken, since the last log line
 // [RayTracing] BounceEmissive: the traced bounce's light from glowing surfaces, times this
 float rtBounceEmissive = 4.0f;
-// [RayTracing] AmbientScale: Sikkmod's ambient is the object's ambient colour times pi over its environment map's
-// average, times that map along the normal and a bent normal, each times e to its luma, and a 3D noise: the rays have
-// neither map nor noise, so the albedo times the ambient colour is scaled by this (live rt-ambient-scale)
-float rtAmbientScale = 3.14159265f;
+// [RayTracing] AmbientScale: 1.0 matches our standalone shaders' clean linear ambient; Sikkmod v3's env-map ambient
+// needs ~pi (3.14159). Live: rt-ambient-scale.
+float rtAmbientScale = 1.0f;
 bool rtAmbientOnlyCopied = false; // this frame's scene as the ambient pass left it is in the ambient-only copy
 IDirect3DTexture9* RtAmbientOnlyToApply(UINT width, UINT height);
 bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
@@ -2705,7 +2704,7 @@ void LiveProbe(IDirect3DDevice9* device)
         IDirect3DPixelShader9* shader = nullptr;
         if (SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &shader)) && shader) {
             const auto& metadata = LookupShader(shader);
-            bool reads = live.packedDepth && metadata.hash == shader_bytecode::SikkmodShadowBlur;
+            bool reads = live.packedDepth && shader_bytecode::IsShadowBlur(metadata);
             if (!reads && metadata.depthSampler >= 0) {
                 IDirect3DBaseTexture9* bound = nullptr;
                 if (SUCCEEDED(IDirect3DDevice9_GetTexture(device, DWORD(metadata.depthSampler), &bound)) && bound) {
@@ -2732,14 +2731,15 @@ void LiveProbe(IDirect3DDevice9* device)
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixelShader)) || !pixelShader) return;
     const auto& pixel = LookupShader(pixelShader);
     if (wantsFallback && pixel.depthEncodeRG && pixel.depthEncodeBA) CaptureContactDepthEncoder(device);
-    if (pixel.depthSampler < 0) return;
+    if (pixel.depthSampler < 0 && !pixel.nativeGBuffer) return;
 
-    if (pixel.hash == shader_bytecode::SikkmodShadowBlur) {
+    if (shader_bytecode::IsShadowBlur(pixel)) {
         if (!wantsDepth) return;
         IDirect3DBaseTexture9* texture = nullptr;
         if (FAILED(IDirect3DDevice9_GetTexture(device, pixel.depthSampler, &texture)) || !texture) return;
         DWORD srgb = 0;
         float constant[4]{};
+        // Both Sikkmod's and our ShadowBlur_BlurBuffer preshader leave fScene_FarZ * 4 in c0.x.
         if (IDirect3DBaseTexture9_GetType(texture) != D3DRTYPE_TEXTURE ||
             FAILED(IDirect3DDevice9_GetSamplerState(device, pixel.depthSampler, D3DSAMP_SRGBTEXTURE, &srgb)) || srgb ||
             FAILED(IDirect3DDevice9_GetPixelShaderConstantF(device, 0, constant, 1))) {
@@ -2968,7 +2968,8 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
     UseShaderTable(device);
     // LookupShader takes the reference; the device keeps the shader alive through the draw
     const auto& metadata = LookupShader(shader);
-    if (metadata.diffuseSampler < 0 || metadata.depthEncodeRG || !metadata.hash || detail_texture::Glass(metadata.hash) ||
+    if ((!metadata.nativeGBuffer && metadata.diffuseSampler < 0) || metadata.depthEncodeRG || !metadata.hash ||
+        detail_texture::Glass(metadata.hash) ||
         metadata.hash == 0xd27b55c3ff8cc1d2 || metadata.hash == 0xe86cb595fcd5831f) return false;
     // The ambient pass: into the scene, opaque (the fill and light passes add up with blending)
     IDirect3DSurface9* target = nullptr;
@@ -3023,44 +3024,48 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
     // Characters, the arms and the weapon in hand: skinned vertex shaders, marked for the skin scatter
     IDirect3DVertexShader9* vertex = nullptr;
     const bool skinned = SUCCEEDED(IDirect3DDevice9_GetVertexShader(device, &vertex)) && vertex && LookupShader(vertex).skinned;
-    // After the targets: making them anew forgets the shader copies too
-    // A white specular map with full alpha is the placeholder FEAR binds to a material without its own (a cardboard box
-    // had white FFFFFD at alpha 1, beside one with its real map at 0x32 and 0.4): Sikkmod's roughness falls with the
-    // map's level, so the box became a mirror of the room. Such a map gets the default material, as a shader without one
-    bool defaultSpecular = false;
-    if (reflections && metadata.specularSampler >= 0) {
-        IDirect3DBaseTexture9* texture = nullptr;
-        if (SUCCEEDED(IDirect3DDevice9_GetTexture(device, metadata.specularSampler, &texture)) && texture) {
-            bool fresh = false;
-            if (const auto* measured = detailScores.Get(texture, fresh); measured && measured->readable) {
-                defaultSpecular = measured->shine >= 0.9f && measured->gloss >= 0.98f;
-                static unsigned logged = 0;
-                if (fresh && defaultSpecular && logged < 32) {
-                    ++logged;
-                    D3DSURFACE_DESC level{};
-                    if (IDirect3DBaseTexture9_GetType(texture) == D3DRTYPE_TEXTURE)
-                        IDirect3DTexture9_GetLevelDesc(reinterpret_cast<IDirect3DTexture9*>(texture), 0, &level);
-                    Log("status stage=gbuffer-white-specular texture=%p size=%ux%u format=0x%08X shine=%.3f gloss=%.3f shader=0x%016llX",
-                        static_cast<void*>(texture), level.Width, level.Height, unsigned(level.Format), measured->shine,
-                        measured->gloss, static_cast<unsigned long long>(metadata.hash));
+    const bool native = metadata.nativeGBuffer;
+    IDirect3DPixelShader9* patched = nullptr;
+    if (!native) {
+        // After the targets: making them anew forgets the shader copies too
+        // A white specular map with full alpha is the placeholder FEAR binds to a material without its own (a cardboard box
+        // had white FFFFFD at alpha 1, beside one with its real map at 0x32 and 0.4): Sikkmod's roughness falls with the
+        // map's level, so the box became a mirror of the room. Such a map gets the default material, as a shader without one
+        bool defaultSpecular = false;
+        if (reflections && metadata.specularSampler >= 0) {
+            IDirect3DBaseTexture9* texture = nullptr;
+            if (SUCCEEDED(IDirect3DDevice9_GetTexture(device, metadata.specularSampler, &texture)) && texture) {
+                bool fresh = false;
+                if (const auto* measured = detailScores.Get(texture, fresh); measured && measured->readable) {
+                    defaultSpecular = measured->shine >= 0.9f && measured->gloss >= 0.98f;
+                    static unsigned logged = 0;
+                    if (fresh && defaultSpecular && logged < 32) {
+                        ++logged;
+                        D3DSURFACE_DESC level{};
+                        if (IDirect3DBaseTexture9_GetType(texture) == D3DRTYPE_TEXTURE)
+                            IDirect3DTexture9_GetLevelDesc(reinterpret_cast<IDirect3DTexture9*>(texture), 0, &level);
+                        Log("status stage=gbuffer-white-specular texture=%p size=%ux%u format=0x%08X shine=%.3f gloss=%.3f shader=0x%016llX",
+                            static_cast<void*>(texture), level.Width, level.Height, unsigned(level.Format), measured->shine,
+                            measured->gloss, static_cast<unsigned long long>(metadata.hash));
+                    }
+                }
+                IDirect3DBaseTexture9_Release(texture);
+            }
+        }
+        patched = g.shaders.Get(device, shader, metadata, skinned, reflections,
+            replaceNative && metadata.reflectionSceneSampler >= 0, defaultSpecular);
+        if (!patched) {
+            static std::array<std::uint64_t, 16> logged{};
+            const std::uint64_t key = metadata.hash ^ (skinned ? 1 : 0);
+            if (std::find(logged.begin(), logged.end(), key) == logged.end()) {
+                if (auto free = std::find(logged.begin(), logged.end(), 0ull); free != logged.end()) {
+                    *free = key;
+                    Log("status stage=gbuffer-skipped shader=0x%016llX skinned=%d reason=no-tangent-frame-or-diffuse-read",
+                        static_cast<unsigned long long>(metadata.hash), skinned);
                 }
             }
-            IDirect3DBaseTexture9_Release(texture);
+            return false;
         }
-    }
-    auto* patched = g.shaders.Get(device, shader, metadata, skinned, reflections,
-        replaceNative && metadata.reflectionSceneSampler >= 0, defaultSpecular);
-    if (!patched) {
-        static std::array<std::uint64_t, 16> logged{};
-        const std::uint64_t key = metadata.hash ^ (skinned ? 1 : 0);
-        if (std::find(logged.begin(), logged.end(), key) == logged.end()) {
-            if (auto free = std::find(logged.begin(), logged.end(), 0ull); free != logged.end()) {
-                *free = key;
-                Log("status stage=gbuffer-skipped shader=0x%016llX skinned=%d reason=no-tangent-frame-or-diffuse-read",
-                    static_cast<unsigned long long>(metadata.hash), skinned);
-            }
-        }
-        return false;
     }
     if (!g.cleared) {
         // Alpha 0: nothing drawn there, the effects fall back to what they reconstruct from depth
@@ -3087,9 +3092,11 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
         UnbindMotion(device);
         return false;
     }
-    IDirect3DDevice9_SetPixelShader(device, patched);
-    device_ = device;
-    shader_ = shader;
+    if (patched) {
+        IDirect3DDevice9_SetPixelShader(device, patched);
+        device_ = device;
+        shader_ = shader;
+    }
     g.written = true;
     g.srgb = srgb != 0;
     if (reflections) {
@@ -3104,8 +3111,8 @@ bool GBufferDraw::Apply(IDirect3DDevice9* device)
         }
     }
     if (!g.reported) {
-        Log("status stage=gbuffer-active shader=0x%016llX size=%ux%u srgb=%d", static_cast<unsigned long long>(metadata.hash),
-            g.width, g.height, g.srgb);
+        Log("status stage=gbuffer-active shader=0x%016llX size=%ux%u srgb=%d native=%d",
+            static_cast<unsigned long long>(metadata.hash), g.width, g.height, g.srgb, native ? 1 : 0);
         g.reported = true;
     }
     return true;

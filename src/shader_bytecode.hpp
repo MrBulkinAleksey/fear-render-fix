@@ -54,7 +54,14 @@ struct Metadata {
 
     bool depthEncodeRG = false;
     bool depthEncodeBA = false;
+    bool nativeGBuffer = false; // pixel shader writes oC1 (world normal) natively without bytecode patching
 };
+
+constexpr bool IsShadowBlur(const Metadata& m)
+{
+    return m.hash == SikkmodShadowBlur ||
+        (m.depthSampler >= 0 && m.screenRes >= 0 && m.diffuseSampler < 0 && !m.nativeGBuffer);
+}
 
 template <typename Integral>
 Integral ReadValue(const char* bytes)
@@ -241,6 +248,13 @@ inline Metadata Inspect(std::span<const std::uint32_t> shader)
                 if (color >= 0) preshaderColor = color;
             }
         } else {
+            const auto opcode = token & 0xffff;
+            if (type == 0xffff && length >= 2 && opcode != 0 && opcode != 0x1f && opcode != 0x51 &&
+                opcode != 0x52 && opcode != 0x53) {
+                const auto dest = shader[offset + 1];
+                const auto regType = ((dest >> 28) & 7u) | ((dest >> 8) & 0x18u);
+                if (regType == 8u && (dest & 0x7ffu) == 1u) result.nativeGBuffer = true;
+            }
             for (auto word : shader.subspan(offset, length)) hashWord(word);
         }
         offset += length;
