@@ -816,6 +816,9 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection,
     float4 bound = 0;
     float attenuations[4] = {0, 0, 0, 0};
     float3 fill = 0;
+    uint state = Hash(asuint(world.x) ^ Hash(asuint(world.y) ^ Hash(asuint(world.z) ^ (frame * 0x9e3779b9u))));
+    float reservoirTotal = 0, chosenBound = 0, chosenAttenuated = 0;
+    uint chosen = 0xffffffffu;
     [loop]
     for (uint i = 0; i < lightCount; ++i) {
         // A fill lamp as Sikkmod's PointFill pass lights it (sikk_lighting.fxh EvaluateFillLights, FEAR build): its
@@ -836,22 +839,33 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection,
         }
         float attenuated;
         float score = LampBound(i, world, normal, attenuated);
-        if (score <= bound[3]) continue;
+        if (score <= 0) continue;
         const PointLight light = lights[i];
         if (!SpotCovers(light, world) || LampDark(light)) continue;
         uint index = i;
-        [unroll]
-        for (uint j = 0; j < 4; ++j) {
-            if (score <= bound[j]) continue;
-            const uint nextIndex = best[j];
-            const float nextScore = bound[j];
-            const float nextAttenuated = attenuations[j];
-            best[j] = index;
-            bound[j] = score;
-            attenuations[j] = attenuated;
-            index = nextIndex;
-            score = nextScore;
-            attenuated = nextAttenuated;
+        if (score > bound[3]) {
+            [unroll]
+            for (uint j = 0; j < 4; ++j) {
+                if (score <= bound[j]) continue;
+                const uint nextIndex = best[j];
+                const float nextScore = bound[j];
+                const float nextAttenuated = attenuations[j];
+                best[j] = index;
+                bound[j] = score;
+                attenuations[j] = attenuated;
+                index = nextIndex;
+                score = nextScore;
+                attenuated = nextAttenuated;
+            }
+        }
+        // Any lamp not in the top four (either below bound[3] or evicted from it) enters the reservoir in one pass.
+        if (score > 0) {
+            reservoirTotal += score;
+            if (Random(state) * reservoirTotal < score) {
+                chosen = index;
+                chosenBound = score;
+                chosenAttenuated = attenuated;
+            }
         }
     }
     // The candidates' real light with their images, best first
@@ -873,6 +887,12 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection,
             const uint k = best[b];
             best[b] = best[b + 1];
             best[b + 1] = k;
+            const float bn = bound[b];
+            bound[b] = bound[b + 1];
+            bound[b + 1] = bn;
+            const float at = attenuations[b];
+            attenuations[b] = attenuations[b + 1];
+            attenuations[b + 1] = at;
             const float3 col = colors[b];
             colors[b] = colors[b + 1];
             colors[b + 1] = col;
@@ -885,31 +905,22 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection,
             result += colors[selected];
             highlight += colors[selected] * Highlight(normal, view, lights[best[selected]].position - world, spec);
         }
-    {
-        const uint skipA = rank[0] > 0.0001 ? best[0] : 0xffffffffu, skipB = rank[1] > 0.0001 ? best[1] : 0xffffffffu;
-        uint state = Hash(asuint(world.x) ^ Hash(asuint(world.y) ^ Hash(asuint(world.z) ^ (frame * 0x9e3779b9u))));
-        float total = 0, chosenBound = 0, chosenAttenuated = 0;
-        uint chosen = 0xffffffffu;
-        [loop]
-        for (uint i = 0; i < lightCount; ++i) {
-            if (i == skipA || i == skipB || (lights[i].flags & LightFill)) continue;
-            float attenuated;
-            const float score = LampBound(i, world, normal, attenuated);
-            if (score <= 0) continue;
-            const PointLight light = lights[i];
-            if (!SpotCovers(light, world) || LampDark(light)) continue;
-            total += score;
-            if (Random(state) * total < score) {
-                chosen = i;
-                chosenBound = score;
-                chosenAttenuated = attenuated;
+    // Fold slots 2 and 3 (unshadowed top-4 runners-up) into the reservoir so every lamp beyond the top two is estimated.
+    [unroll]
+    for (uint extra = 2; extra < 4; ++extra) {
+        if (bound[extra] > 0) {
+            reservoirTotal += bound[extra];
+            if (Random(state) * reservoirTotal < bound[extra]) {
+                chosen = best[extra];
+                chosenBound = bound[extra];
+                chosenAttenuated = attenuations[extra];
             }
         }
-        if (chosen != 0xffffffffu && LampVisible(chosen, world, normal)) {
-            const float3 color = ProjectedColor(lights[chosen], world) * (chosenAttenuated * total / chosenBound);
-            result += color;
-            highlight += color * Highlight(normal, view, lights[chosen].position - world, spec);
-        }
+    }
+    if (chosen != 0xffffffffu && LampVisible(chosen, world, normal)) {
+        const float3 color = ProjectedColor(lights[chosen], world) * (chosenAttenuated * reservoirTotal / chosenBound);
+        result += color;
+        highlight += color * Highlight(normal, view, lights[chosen].position - world, spec);
     }
     // Linear light, as the game's passes sum it: RebuiltLight brings it to the screen's scale
     return result * (albedo / 3.14159265) + highlight + fill * albedo;
@@ -1230,6 +1241,24 @@ void ClearTrace(uint2 coord)
     }
 }
 
+// Bounded GGX VNDF microfacet normal (spherical-cap sampling with tail trim to avoid grazing fireflies).
+float3 SampleBoundedVNDF(float3 view, float3 normal, float alpha, float2 u)
+{
+    const float3 up = abs(normal.z) < 0.999 ? float3(0, 0, 1) : float3(1, 0, 0);
+    const float3 tx = normalize(cross(up, normal));
+    const float3 ty = cross(normal, tx);
+    const float3 vLocal = float3(dot(view, tx), dot(view, ty), max(dot(view, normal), 1e-4));
+    const float3 vHemi = normalize(float3(alpha * vLocal.x, alpha * vLocal.y, vLocal.z));
+    const float phi = 6.2831853 * u.y;
+    // Trim the outer 15% of the GGX tail so rough reflections stay clean with temporal accumulation.
+    const float z = mad(1 - u.x * 0.85, 1 + vHemi.z, -vHemi.z);
+    const float sinTheta = sqrt(saturate(1 - z * z));
+    const float3 c = float3(sinTheta * cos(phi), sinTheta * sin(phi), z);
+    const float3 hHemi = c + vHemi;
+    const float3 hLocal = normalize(float3(alpha * hHemi.x, alpha * hHemi.y, max(hHemi.z, 1e-4)));
+    return normalize(tx * hLocal.x + ty * hLocal.y + normal * hLocal.z);
+}
+
 [numthreads(8, 8, 1)]
 void Trace(uint3 id : SV_DispatchThreadID)
 {
@@ -1269,11 +1298,10 @@ void Trace(uint3 id : SV_DispatchThreadID)
     // lacks it (characters out of the scene, the weapon in hand).
     const float distance = length(position - eye);
     const float3 forward = (position - eye) / distance;
-    // Every anchor every frame: a quarter of them (1/16 of the screen on the full grid) left a turn's reflections of
-    // places just off screen blotched for seconds while the cache's cells filled in. The reflections' call alone has
-    // the full grid; the diffuse call keeps a quarter of its texels
+    // A quarter of the anchors a frame (fills every anchor within 4 frames) so matte walls skip the view ray 75% of
+    // the time on the full-resolution reflection grid
     const bool observeRadiance = (wantReflection || wantBounce) && (colorInputs & 1u) && anchor &&
-        (FullReflectionGrid() || ((cell.x & 1) | ((cell.y & 1) << 1)) == (frame & 3));
+        (((cell.x & 1) | ((cell.y & 1) << 1)) == (frame & 3));
     // A quarter of the texels a frame look for lamps the game left out although this surface is in their reach
     const bool countLamps = wantLampLight != 0 && lightCount != 0 && anchor && ((cell.x + cell.y * 3 + frame) & 3) == 0;
     const float viewDepth = dot(worldToClip[3], float4(position, 1));
@@ -1346,10 +1374,19 @@ void Trace(uint3 id : SV_DispatchThreadID)
         reflectionGuide[id.xy] = 0;
         if (reflective) {
             const float rough = reflectionNormalMode ? MaterialRoughness(specColor, specGloss) : 0;
-            // Match the SSR ray at the seam. Roughness changes the hit footprint and receiver filter.
+            // Bounded GGX VNDF for rough surfaces; exact mirror ray on smooth surfaces.
+            float3 rayDir = reflect(forward, shading);
+            if (rough > 0.08) {
+                const float2 reflRot = float2(GradientNoise(float2(id.xy) + 19, frame + 7),
+                    GradientNoise(float2(id.yx) + 53, frame + 23));
+                const float2 u = Sequence(frame, reflRot);
+                const float3 halfVec = SampleBoundedVNDF(-forward, shading, min(rough * rough, 0.22), u);
+                const float3 sampledDir = reflect(forward, halfVec);
+                if (dot(sampledDir, normal) > 0.01 && dot(sampledDir, shading) > 0.01) rayDir = sampledDir;
+            }
             RayDesc ray;
             ray.Origin = origin;
-            ray.Direction = reflect(forward, shading);
+            ray.Direction = rayDir;
             ray.TMin = 2;
             ray.TMax = 4000; // as the screen reflection's ray (1200 left a room's far wall out)
             float hit = -1;
@@ -1928,6 +1965,17 @@ void AtrousWrite(uint2 texel, uint iteration, float4 value)
     else bounceB[texel] = value;
 }
 
+float3 AtrousNormal(int2 texel)
+{
+    if (reflectionNormalMode == 0) return 0;
+    const float4 encoded = reflectionNormals[PixelOf(uint2(texel))];
+    if (encoded.a <= 0.5) return 0;
+    const float3 decoded = reflectionNormalMode == 2 ? DecodeSrgb(encoded.rgb) : encoded.rgb;
+    const float3 n = decoded * 2 - 1;
+    const float lenSq = dot(n, n);
+    return lenSq > 0.25 ? n * rsqrt(lenSq) : 0;
+}
+
 [numthreads(8, 8, 1)]
 void Atrous(uint3 id : SV_DispatchThreadID)
 {
@@ -1941,6 +1989,8 @@ void Atrous(uint3 id : SV_DispatchThreadID)
         AtrousWrite(id.xy, iteration, centre);
         return;
     }
+    const float3 centreNormal = AtrousNormal(int2(id.xy));
+    const bool hasCentreNormal = dot(centreNormal, centreNormal) > 0.5;
     // The spread around the texel, a little smoothed so one noisy estimate does not decide
     float spread = 0, spreadWeight = 0;
     [unroll] for (int i = 0; i < 9; ++i) {
@@ -1962,12 +2012,18 @@ void Atrous(uint3 id : SV_DispatchThreadID)
             if (any(tap < 0) || any(tap >= int2(traceSize))) continue;
             const float4 neighbourGuide = parity == 0 ? historyB[tap] : historyA[tap];
             if (neighbourGuide.z <= 0) continue;
+            float normalWeight = 1;
+            if (hasCentreNormal) {
+                const float3 tapNormal = AtrousNormal(tap);
+                if (dot(tapNormal, tapNormal) > 0.5) normalWeight = pow(saturate(dot(centreNormal, tapNormal)), 16);
+            }
             const float4 value = AtrousRead(tap, iteration);
             // Brightness: how far apart the two are against both their spreads, a statistical test as in
             // denoisers that weigh means with their variances; a settled, sure texel keeps its value
             const float difference = Luma(value.rgb) - brightness;
             const float spreads = centreSpread + max(value.a, 0) + 1e-6;
-            const float w = kernel[abs(x)] * kernel[abs(y)] * exp(-abs(neighbourGuide.y - guide.y) / distanceScale) *
+            const float w = kernel[abs(x)] * kernel[abs(y)] * normalWeight *
+                exp(-abs(neighbourGuide.y - guide.y) / distanceScale) *
                 exp(-difference * difference / (8 * spreads));
             sum += w * value.rgb;
             variance += w * w * value.a;
@@ -2004,7 +2060,7 @@ void Spatial(uint3 id : SV_DispatchThreadID)
             const float w = exp(-(x * x + y * y) / (2 * spread * spread)) * same;
             weight += w;
             sum += w * neighbour.x;
-            if (wantBounce != 0) {
+            if (wantBounce != 0 && atrousStep == 0) {
                 const float wb = exp(-(x * x + y * y) / (2 * 2.5 * 2.5)) * same;
                 bounceWeight += wb;
                 bounceSum += wb * (parity == 0 ? bounceB[tap] : bounceA[tap]).rgb;

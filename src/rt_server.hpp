@@ -131,7 +131,7 @@ public:
             auto diffuse = settings;
             diffuse.reflection = false;
             const bool traced = Trace(list, depth, color, clipToWorld, width, height, diffuse, gameOcclusion, gameBounce,
-                nullptr, gameShadows, nullptr, nativeColor, nullptr, nullptr, ambientColor);
+                nullptr, gameShadows, reflectionNormals, nativeColor, nullptr, nullptr, ambientColor);
             auto reflection = settings;
             reflection.occlusion = false;
             reflection.bounce = false;
@@ -265,7 +265,8 @@ public:
         constants.wantReflection = settings.reflection;
         constants.wantOcclusion = settings.occlusion;
         constants.wantLampLight = settings.lampLight;
-        constants.reflectionNormalMode = reflectionNormals && reflectionSpecular ? (settings.reflectionNormalsSrgb ? 2 : 1) : 0;
+        constants.reflectionNormalMode = reflectionNormals && (!settings.reflection || reflectionSpecular) ?
+            (settings.reflectionNormalsSrgb ? 2 : 1) : 0;
         constants.colorInputs = (useNativeColor ? 1u : 0u) | (reflectionSource ? 2u : 0u) | (ambientColor ? 4u : 0u);
         constants.shadowLightCount = settings.shadowLightCount;
         constants.reflectionHistoryValid = settings.historyValid && lastReflectionFrame_ != 0 && lastReflectionFrame_ + 1 == settings.frame &&
