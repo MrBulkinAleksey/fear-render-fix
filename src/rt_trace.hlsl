@@ -1281,8 +1281,8 @@ float3 CompositeReflectionParticles(RayDesc ray, float maxT, float3 background)
         if (p.alpha > 0) {
             // Smoke/dust vertex colours are near white while their sprite texture is dark wispy grey;
             // keep them in natural linear room range instead of ExpandLinear HDR blow-out.
-            const float op = saturate(p.alpha * profile * 0.50);
-            smokeLight += (p.color * 0.25) * (op * trans);
+            const float op = saturate(p.alpha * profile * 0.45);
+            smokeLight += (p.color * 0.16) * (op * trans);
             trans *= 1 - op;
         } else {
             addLight += (p.color * 1.2) * (-p.alpha * profile * 0.60 * trans);

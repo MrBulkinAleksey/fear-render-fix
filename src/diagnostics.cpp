@@ -7243,6 +7243,21 @@ void GatherRtParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base
         }
     }
 
+    // Camera forward vector in world space (row 3 of viewProjection is view-space Z axis).
+    float camFwd[3] = {0, 0, 1};
+    bool hasCamFwd = false;
+    try {
+        const auto vp = fsr_live::RecoverCamera(live.camera).viewProjection;
+        const double fl = std::sqrt(vp[3][0] * vp[3][0] + vp[3][1] * vp[3][1] + vp[3][2] * vp[3][2]);
+        if (fl > 1e-6) {
+            camFwd[0] = float(vp[3][0] / fl);
+            camFwd[1] = float(vp[3][1] / fl);
+            camFwd[2] = float(vp[3][2] / fl);
+            hasCamFwd = true;
+        }
+    } catch (const std::runtime_error&) {}
+    if (!hasCamFwd) return;
+
     const bool additive = (dst == D3DBLEND_ONE);
     auto processVertices = [&](const std::uint8_t* bytes, std::size_t byteSize, UINT stride, UINT streamOffset) {
         if (!bytes || stride < UINT(posOffset + 12) || (colOffset >= 0 && stride < UINT(colOffset + 4))) return;
@@ -7264,12 +7279,28 @@ void GatherRtParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base
                 0.25f * (wpos[0][1] + wpos[1][1] + wpos[2][1] + wpos[3][1]),
                 0.25f * (wpos[0][2] + wpos[1][2] + wpos[2][2] + wpos[3][2]),
             };
-            float r2 = 0;
+            float r2Max = 0, r2Min = 1e30f;
             for (UINT k = 0; k < 4; ++k) {
                 const float dx = wpos[k][0] - center[0], dy = wpos[k][1] - center[1], dz = wpos[k][2] - center[2];
-                r2 = std::max(r2, dx * dx + dy * dy + dz * dz);
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                r2Max = std::max(r2Max, d2);
+                r2Min = std::min(r2Min, d2);
             }
-            const float radius = std::sqrt(r2) * 0.65f;
+            // Reject irregular triangles/glass shards: billboard sprites have 4 equidistant corners.
+            if (r2Max <= 0 || r2Min < 0.65f * r2Max) continue;
+            // Reject world-aligned floor shards / wall decals: billboard particles face the camera.
+            const float e1[3] = {wpos[1][0] - wpos[0][0], wpos[1][1] - wpos[0][1], wpos[1][2] - wpos[0][2]};
+            const float e2[3] = {wpos[2][0] - wpos[0][0], wpos[2][1] - wpos[0][1], wpos[2][2] - wpos[0][2]};
+            const float qn[3] = {
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            };
+            const float qnLen = std::sqrt(qn[0] * qn[0] + qn[1] * qn[1] + qn[2] * qn[2]);
+            if (qnLen < 1e-4f) continue;
+            const float facing = std::abs(qn[0] * camFwd[0] + qn[1] * camFwd[1] + qn[2] * camFwd[2]) / qnLen;
+            if (facing < 0.80f) continue;
+            const float radius = std::sqrt(r2Max) * 0.65f;
             if (!std::isfinite(radius) || radius < 3.0f || radius > 90.0f) continue;
 
             float col[3] = {0.55f, 0.55f, 0.55f};
