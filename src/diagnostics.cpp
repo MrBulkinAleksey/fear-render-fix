@@ -190,6 +190,7 @@ bool rtFastReflections = true;
 std::uint32_t rtSkip = 0; // live rt-skip: trace parts left out for a cost measurement
 bool rtCharacters = true; // [RayTracing] Characters: characters and bodies in the traced scene
 std::vector<rt_link::Light> rtFrameLights;
+std::vector<rt_link::Particle> rtFrameParticles;
 // [RayTracing] LightRadius: kept level lamps whose reach comes this close to the eye light the rays (game units)
 float rtLightRadius = 3000.0f;
 std::array<rt_link::Light, rt_link::ShadowLights> rtShadowLights{};
@@ -1907,12 +1908,16 @@ void PropDepthStep(IDirect3DDevice9* device);
 void PollLightScan();
 std::uint32_t ReadRtTexture(IDirect3DDevice9* device, DWORD sampler);
 
+void GatherRtParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT startVertexOrIndex,
+    UINT primCount, bool indexed, const void* upVertices = nullptr, UINT upStride = 0);
+
 HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
 {
     LiveBeforeDraw(device);
     ProbeDraw(device);
     CaptureAmbientOnly(device);
     RtSceneSampleDraw(device, count);
+    GatherRtParticles(device, type, 0, start, count, false);
     const MotionDraw motionDraw(device, (std::uint64_t(type) << 56) ^ (std::uint64_t(start) << 24) ^ count);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
@@ -1938,6 +1943,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     CaptureAmbientOnly(device);
     // Before MotionDraw puts its own copy of the depth pass's pixel shader in, and before JitterDraw shifts mObjectToClip
     RtSceneDraw(device, type, base, minIndex, vertices, start, count);
+    GatherRtParticles(device, type, base, start, count, true);
     const MotionDraw motionDraw(device, (std::uint64_t(type) << 56) ^ (std::uint64_t(std::uint32_t(base)) << 40) ^ (std::uint64_t(minIndex) << 28) ^ (std::uint64_t(vertices) << 16) ^ (std::uint64_t(start) * 0x10001) ^ (std::uint64_t(count) << 4) ^ 1);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
@@ -1961,6 +1967,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
     LiveBeforeDraw(device);
     ProbeDraw(device);
     CaptureAmbientOnly(device);
+    GatherRtParticles(device, type, 0, 0, count, false, vertices, stride);
     const MotionDraw motionDraw(device, 0);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
@@ -4665,6 +4672,7 @@ void LiveEndFrame(bool togglePressed)
     gbufferTargets.skinnedDraws = 0;
     if (!live.wroteOutput) RtCopied(false, false);
     rtFrameLights.clear();
+    rtFrameParticles.clear();
     live.evaluated = false;
     live.sceneCopied = false;
     live.sceneDepthFresh = false;
@@ -5153,12 +5161,25 @@ ULONG WINAPI SentinelAddRef(IUnknown* self)
 {
     return ULONG(InterlockedIncrement(&reinterpret_cast<Sentinel*>(self)->references));
 }
+std::unordered_map<const void*, std::vector<std::uint8_t>> dynamicShadows;
+struct PendingDynamic {
+    void* gpuPtr = nullptr;
+    UINT offset = 0;
+    UINT size = 0;
+};
+std::unordered_map<const void*, PendingDynamic> pendingDynamic;
+
 ULONG WINAPI SentinelRelease(IUnknown* self)
 {
     auto* sentinel = reinterpret_cast<Sentinel*>(self);
     const LONG references = InterlockedDecrement(&sentinel->references);
     if (!references) {
         store.Erase(sentinel->buffer);
+        {
+            std::lock_guard lock(pendingMutex);
+            dynamicShadows.erase(sentinel->buffer);
+            pendingDynamic.erase(sentinel->buffer);
+        }
         delete sentinel;
     }
     return ULONG(references);
@@ -5214,15 +5235,58 @@ HRESULT WINAPI LockVertex(IDirect3DVertexBuffer9* buffer, UINT offset, UINT size
     const bool described = SUCCEEDED(originalVertex.GetDesc(buffer, &desc));
     if (described) Locked(vertex, desc.Pool, desc.Usage, flags);
     const HRESULT result = originalVertex.Lock(buffer, offset, size, data, flags);
-    if (SUCCEEDED(result) && described && data && *data && Copied(desc.Pool, desc.Usage, flags))
-        Remember(buffer, *data, offset, size, desc.Size, 0);
+    if (SUCCEEDED(result) && described && data && *data) {
+        if (Copied(desc.Pool, desc.Usage, flags)) {
+            Remember(buffer, *data, offset, size, desc.Size, 0);
+        } else if (copyBuffers && (desc.Usage & D3DUSAGE_DYNAMIC) && !(flags & D3DLOCK_READONLY) &&
+                   desc.Size > 0 && desc.Size <= 512u * 1024u && offset < desc.Size) {
+            const UINT span = size ? std::min(size, desc.Size - offset) : (desc.Size - offset);
+            bool fresh = false;
+            {
+                std::lock_guard lock(pendingMutex);
+                auto& shadow = dynamicShadows[buffer];
+                fresh = shadow.empty();
+                if (shadow.size() != desc.Size) shadow.resize(desc.Size);
+                pendingDynamic[buffer] = {*data, offset, span};
+                *data = shadow.data() + offset;
+            }
+            if (fresh) AttachSentinel(buffer, originalVertex.SetPrivateData);
+        }
+    }
     return result;
 }
 
 HRESULT WINAPI UnlockVertex(IDirect3DVertexBuffer9* buffer)
 {
-    if (copyBuffers && Take(buffer)) AttachSentinel(buffer, originalVertex.SetPrivateData);
+    if (copyBuffers) {
+        PendingDynamic dyn{};
+        bool hadDyn = false;
+        {
+            std::lock_guard lock(pendingMutex);
+            const auto found = pendingDynamic.find(buffer);
+            if (found != pendingDynamic.end()) {
+                dyn = found->second;
+                pendingDynamic.erase(found);
+                const auto sh = dynamicShadows.find(buffer);
+                if (sh != dynamicShadows.end() && dyn.offset + dyn.size <= sh->second.size()) {
+                    std::memcpy(dyn.gpuPtr, sh->second.data() + dyn.offset, dyn.size);
+                }
+                hadDyn = true;
+            }
+        }
+        if (!hadDyn && Take(buffer)) AttachSentinel(buffer, originalVertex.SetPrivateData);
+    }
     return originalVertex.Unlock(buffer);
+}
+
+template <typename Fn>
+bool WithDynamicVertexCopy(const void* buffer, Fn&& fn)
+{
+    std::lock_guard lock(pendingMutex);
+    const auto found = dynamicShadows.find(buffer);
+    if (found == dynamicShadows.end() || found->second.empty()) return false;
+    fn(found->second.data(), found->second.size());
+    return true;
 }
 
 HRESULT WINAPI LockIndex(IDirect3DIndexBuffer9* buffer, UINT offset, UINT size, void** data, DWORD flags)
@@ -6710,6 +6774,7 @@ void RtWritePayload()
     header.geometryBytes = std::uint32_t(rtLink.geometry.size());
     header.instanceCount = std::uint32_t(rtLink.instances.size());
     header.emitterCount = 0;
+    header.particleCount = 0;
     auto& candidates = rtLink.lightCandidates;
     candidates.clear();
     double eye[3]{};
@@ -6745,6 +6810,20 @@ void RtWritePayload()
         std::partial_sort(emitters.begin(), emitters.begin() + header.emitterCount, emitters.end(),
             [&](const auto& a, const auto& b) { return emitterPriority(a) > emitterPriority(b); });
         std::copy_n(emitters.begin(), header.emitterCount, header.emitters);
+        if (!rtFrameParticles.empty()) {
+            header.particleCount = static_cast<std::uint32_t>(std::min<std::size_t>(rtFrameParticles.size(), rt_link::MaxParticles));
+            const auto particlePriority = [&](const rt_link::Particle& p) {
+                double d2 = 0;
+                for (unsigned i = 0; i < 3; ++i) {
+                    const double o = p.position[i] - eye[i];
+                    d2 += o * o;
+                }
+                return double(p.radius) * std::abs(double(p.alpha)) / (2500.0 + d2);
+            };
+            std::partial_sort(rtFrameParticles.begin(), rtFrameParticles.begin() + header.particleCount, rtFrameParticles.end(),
+                [&](const auto& a, const auto& b) { return particlePriority(a) > particlePriority(b); });
+            std::copy_n(rtFrameParticles.begin(), header.particleCount, header.particles);
+        }
         const auto priority = [&](const rt_link::Light& light) {
             double distance = 0;
             for (unsigned i = 0; i < 3; ++i) {
@@ -7069,6 +7148,188 @@ std::uint32_t ReadRtAmbientColor(IDirect3DDevice9* device)
         encoded |= static_cast<std::uint32_t>(std::lround(255.0f * std::clamp(rgb[i], minimum[i], 1.0f))) << (8 * i);
     }
     return encoded;
+}
+
+void GatherRtParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT startVertexOrIndex,
+    UINT primCount, bool indexed, const void* upVertices, UINT upStride)
+{
+    if (!rtEnabled || !rtReflections || !LiveActive() || live.evaluated || !live.cameraSeen ||
+        type != D3DPT_TRIANGLELIST || primCount < 2 || rtFrameParticles.size() >= 256) return;
+    DWORD blend = 0, zEnable = 0, zWrite = 1, src = 0, dst = 0;
+    if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ZENABLE, &zEnable)) || !zEnable ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ZWRITEENABLE, &zWrite)) || zWrite ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_SRCBLEND, &src)) || src != D3DBLEND_SRCALPHA ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_DESTBLEND, &dst)) ||
+        (dst != D3DBLEND_INVSRCALPHA && dst != D3DBLEND_ONE)) return;
+    IDirect3DSurface9* target = nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
+    const bool mainScene = target == live.backBuffer;
+    IDirect3DSurface9_Release(target);
+    if (!mainScene) return;
+
+    // Skip glass/light passes (they have inverseLightRadius or normalSampler).
+    IDirect3DPixelShader9* ps = nullptr;
+    if (SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &ps)) && ps) {
+        UseShaderTable(device);
+        const auto& pm = LookupShader(ps);
+        if (pm.inverseLightRadius >= 0 || pm.normalSampler >= 0 || pm.nativeGBuffer) return;
+    }
+
+    // Locate POSITION (float3) and optional COLOR0 (D3DCOLOR) in the active vertex format.
+    int posOffset = -1, colOffset = -1;
+    IDirect3DVertexDeclaration9* decl = nullptr;
+    if (SUCCEEDED(IDirect3DDevice9_GetVertexDeclaration(device, &decl)) && decl) {
+        UINT elemCount = 0;
+        if (SUCCEEDED(IDirect3DVertexDeclaration9_GetDeclaration(decl, nullptr, &elemCount)) && elemCount > 0 && elemCount <= 32) {
+            D3DVERTEXELEMENT9 elems[32]{};
+            if (SUCCEEDED(IDirect3DVertexDeclaration9_GetDeclaration(decl, elems, &elemCount))) {
+                for (UINT i = 0; i < elemCount && elems[i].Stream != 0xff; ++i) {
+                    if (elems[i].Stream != 0) continue;
+                    if (elems[i].Usage == D3DDECLUSAGE_POSITIONT) { IDirect3DVertexDeclaration9_Release(decl); return; }
+                    if (elems[i].Usage == D3DDECLUSAGE_POSITION && elems[i].UsageIndex == 0 &&
+                        (elems[i].Type == D3DDECLTYPE_FLOAT3 || elems[i].Type == D3DDECLTYPE_FLOAT4))
+                        posOffset = elems[i].Offset;
+                    if (elems[i].Usage == D3DDECLUSAGE_COLOR && elems[i].UsageIndex == 0 && elems[i].Type == D3DDECLTYPE_D3DCOLOR)
+                        colOffset = elems[i].Offset;
+                }
+            }
+        }
+        IDirect3DVertexDeclaration9_Release(decl);
+    } else {
+        DWORD fvf = 0;
+        if (SUCCEEDED(IDirect3DDevice9_GetFVF(device, &fvf)) && fvf) {
+            if ((fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW) return;
+            if ((fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZ) {
+                posOffset = 0;
+                int off = 12;
+                if (fvf & D3DFVF_NORMAL) off += 12;
+                if (fvf & D3DFVF_PSIZE) off += 4;
+                if (fvf & D3DFVF_DIFFUSE) colOffset = off;
+            }
+        }
+    }
+    if (posOffset < 0) return;
+
+    // Recover objectToWorld transform (identity if vertices are already in world space).
+    double o2w[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+    IDirect3DVertexShader9* vs = nullptr;
+    if (SUCCEEDED(IDirect3DDevice9_GetVertexShader(device, &vs)) && vs) {
+        UseShaderTable(device);
+        const auto& vm = LookupShader(vs);
+        float m[4][4]{};
+        if (vm.objectToWorld >= 0 && SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vm.objectToWorld, &m[0][0], 4))) {
+            for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) o2w[r][c] = m[r][c];
+        } else if (vm.objectToClip >= 0 && SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vm.objectToClip, &m[0][0], 4))) {
+            try {
+                const auto invVp = fsr_live::Inverse(fsr_live::RecoverCamera(live.camera).viewProjection);
+                for (int r = 0; r < 4; ++r)
+                    for (int c = 0; c < 4; ++c) {
+                        double s = 0;
+                        for (int k = 0; k < 4; ++k) s += invVp[r][k] * m[k][c];
+                        o2w[r][c] = s;
+                    }
+            } catch (const std::runtime_error&) {
+                return;
+            }
+        }
+    } else {
+        D3DMATRIX wm{};
+        if (SUCCEEDED(IDirect3DDevice9_GetTransform(device, D3DTS_WORLD, &wm))) {
+            // D3D fixed-function matrices are transposed relative to row-major HLSL mul(M, v)
+            for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) o2w[r][c] = wm.m[c][r];
+        }
+    }
+
+    const bool additive = (dst == D3DBLEND_ONE);
+    auto processVertices = [&](const std::uint8_t* bytes, std::size_t byteSize, UINT stride, UINT streamOffset) {
+        if (!bytes || stride < UINT(posOffset + 12) || (colOffset >= 0 && stride < UINT(colOffset + 4))) return;
+        const UINT quads = std::min<UINT>(primCount / 2, 64);
+        const UINT firstVertex = indexed ? UINT(std::max<INT>(0, base)) : startVertexOrIndex;
+        for (UINT q = 0; q < quads; ++q) {
+            const UINT v0 = firstVertex + q * 4;
+            const std::size_t need = std::size_t(streamOffset) + std::size_t(v0 + 4) * stride;
+            if (need > byteSize) break;
+            float wpos[4][3]{};
+            for (UINT k = 0; k < 4; ++k) {
+                float p[3]{};
+                std::memcpy(p, bytes + streamOffset + std::size_t(v0 + k) * stride + posOffset, 12);
+                for (int r = 0; r < 3; ++r)
+                    wpos[k][r] = float(o2w[r][0] * p[0] + o2w[r][1] * p[1] + o2w[r][2] * p[2] + o2w[r][3]);
+            }
+            float center[3] = {
+                0.25f * (wpos[0][0] + wpos[1][0] + wpos[2][0] + wpos[3][0]),
+                0.25f * (wpos[0][1] + wpos[1][1] + wpos[2][1] + wpos[3][1]),
+                0.25f * (wpos[0][2] + wpos[1][2] + wpos[2][2] + wpos[3][2]),
+            };
+            float r2 = 0;
+            for (UINT k = 0; k < 4; ++k) {
+                const float dx = wpos[k][0] - center[0], dy = wpos[k][1] - center[1], dz = wpos[k][2] - center[2];
+                r2 = std::max(r2, dx * dx + dy * dy + dz * dz);
+            }
+            const float radius = std::sqrt(r2) * 0.72f;
+            if (!std::isfinite(radius) || radius < 4.0f || radius > 280.0f) continue;
+
+            float col[3] = {0.55f, 0.55f, 0.55f};
+            float alpha = 0.35f;
+            if (colOffset >= 0) {
+                DWORD argb = 0xffffffffu;
+                std::memcpy(&argb, bytes + streamOffset + std::size_t(v0) * stride + colOffset, 4);
+                const float b = float(argb & 0xffu) / 255.0f;
+                const float g = float((argb >> 8) & 0xffu) / 255.0f;
+                const float r = float((argb >> 16) & 0xffu) / 255.0f;
+                const float a = float((argb >> 24) & 0xffu) / 255.0f;
+                col[0] = r * r;
+                col[1] = g * g;
+                col[2] = b * b;
+                alpha = a;
+            }
+            if (alpha < 0.04f) continue;
+            const float signedAlpha = additive ? -std::min(alpha, 1.0f) : std::min(alpha * 0.55f, 0.65f);
+            // Merge nearby overlapping sprites of the same blend mode into one cloud sphere.
+            bool merged = false;
+            for (auto& existing : rtFrameParticles) {
+                if ((existing.alpha < 0) != additive) continue;
+                const float dx = existing.position[0] - center[0];
+                const float dy = existing.position[1] - center[1];
+                const float dz = existing.position[2] - center[2];
+                const float mergeDist = 0.65f * (existing.radius + radius);
+                if (dx * dx + dy * dy + dz * dz <= mergeDist * mergeDist) {
+                    const float wNew = std::abs(signedAlpha), wOld = std::abs(existing.alpha);
+                    const float invW = 1.0f / std::max(wOld + wNew, 1e-4f);
+                    for (int c = 0; c < 3; ++c) {
+                        existing.position[c] = (existing.position[c] * wOld + center[c] * wNew) * invW;
+                        existing.color[c] = (existing.color[c] * wOld + col[c] * wNew) * invW;
+                    }
+                    existing.radius = std::min(std::max(existing.radius, radius) * 1.12f, 280.0f);
+                    if (additive) existing.alpha = -std::min(-existing.alpha + wNew * 0.5f, 2.0f);
+                    else existing.alpha = std::min(existing.alpha + (1.0f - existing.alpha) * signedAlpha * 0.6f, 0.85f);
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged && rtFrameParticles.size() < 256) {
+                rt_link::Particle p{};
+                std::memcpy(p.position, center, 12);
+                p.radius = radius;
+                std::memcpy(p.color, col, 12);
+                p.alpha = signedAlpha;
+                rtFrameParticles.push_back(p);
+            }
+        }
+    };
+
+    if (upVertices) {
+        processVertices(static_cast<const std::uint8_t*>(upVertices), std::size_t(primCount) * 3 * upStride, upStride, 0);
+        return;
+    }
+    IDirect3DVertexBuffer9* vb = nullptr;
+    UINT offsetBytes = 0, stride = 0;
+    if (FAILED(IDirect3DDevice9_GetStreamSource(device, 0, &vb, &offsetBytes, &stride)) || !vb) return;
+    buffer_census::WithDynamicVertexCopy(vb, [&](const std::uint8_t* data, std::size_t size) {
+        processVertices(data, size, stride, offsetBytes);
+    });
+    IDirect3DVertexBuffer9_Release(vb);
 }
 
 void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start,

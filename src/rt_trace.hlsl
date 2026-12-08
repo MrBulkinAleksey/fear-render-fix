@@ -48,6 +48,14 @@ struct Emitter
     float power;
 };
 
+struct Particle
+{
+    float3 position;
+    float radius;
+    float3 color;
+    float alpha; // >0 alpha-blended smoke/dust, <0 additive sparks/fire/flash
+};
+
 cbuffer Constants : register(b0)
 {
     row_major float4x4 clipToWorld;
@@ -89,6 +97,9 @@ cbuffer Constants : register(b0)
     uint fastReflections;          // [RayTracing] FastReflections: smooth receivers in a checkerboard (ReflectionCheckerSkipped)
     uint skip;                     // live rt-skip: parts of the trace left out to measure their cost (Skip*)
     float ambientScale;            // [RayTracing] AmbientScale: the rebuilt ambient times this
+    uint particleCount;
+    uint2 particlePad;
+    Particle particles[64];        // rt_link::MaxParticles
 };
 
 // rt-skip bits: each leaves one part of the trace out, for a cost measurement only (the image is wrong meanwhile)
@@ -1244,6 +1255,38 @@ void ClearTrace(uint2 coord)
     }
 }
 
+// Analytical ray-sphere compositing for smoke, dust, sparks and muzzle flashes along a reflection ray.
+float3 CompositeReflectionParticles(RayDesc ray, float maxT, float3 background)
+{
+    if (particleCount == 0) return background;
+    float trans = 1;
+    float3 smokeLight = 0;
+    float3 addLight = 0;
+    [loop]
+    for (uint i = 0; i < particleCount; ++i) {
+        const Particle p = particles[i];
+        const float3 oc = ray.Origin - p.position;
+        const float b = dot(oc, ray.Direction);
+        if (b > p.radius || -b - p.radius > maxT) continue;
+        const float tClosest = clamp(-b, 0.0, maxT);
+        const float3 closest = oc + ray.Direction * tClosest;
+        const float distSq = dot(closest, closest);
+        const float r2 = p.radius * p.radius;
+        if (distSq >= r2) continue;
+        const float soft = 1 - distSq / r2;
+        const float profile = soft * soft;
+        const float3 col = ExpandLinear(p.color);
+        if (p.alpha > 0) {
+            const float op = saturate(p.alpha * profile);
+            smokeLight += col * (op * trans);
+            trans *= 1 - op;
+        } else {
+            addLight += col * (-p.alpha * profile * trans);
+        }
+    }
+    return background * trans + smokeLight + addLight;
+}
+
 [numthreads(8, 8, 1)]
 void Trace(uint3 id : SV_DispatchThreadID)
 {
@@ -1372,7 +1415,14 @@ void Trace(uint3 id : SV_DispatchThreadID)
             // The hit's light over a third of the lobe's width (LightAt keeps at least a pixel either way): the full width
             // smeared the floor next to the sharp screen reflection, none left each half-size texel's hit snapping between
             // screen pixels with FSR's shift, a noise the history took long to settle
-            if (cosine > 0 && dot(ray.Direction, normal) > 0 && !(skip & SkipReflectionRay)) reflection = HitRadiance(ray, eye, true, rough * rough * 0.07 * 0.3, hit);
+            if (cosine > 0 && dot(ray.Direction, normal) > 0 && !(skip & SkipReflectionRay)) {
+                reflection = HitRadiance(ray, eye, true, rough * rough * 0.07 * 0.3, hit);
+                if (particleCount > 0) {
+                    const float maxT = hit > 0 ? hit : ray.TMax;
+                    reflection = CompositeReflectionParticles(ray, maxT, reflection);
+                    if (hit < 0 && RadiancePeak(reflection) > 0.005) hit = 200;
+                }
+            }
             reflectionRaw[id.xy] = float4(reflection, viewDepth);
             reflectionGuide[id.xy] = float4(PackNormal(shading), hit, rough);
         }

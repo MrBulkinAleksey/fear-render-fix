@@ -14,7 +14,7 @@
 namespace rt_link {
 
 constexpr std::uint32_t Magic = 0x31545246; // FRT1, little endian
-constexpr std::uint32_t Version = 12;
+constexpr std::uint32_t Version = 13;
 
 constexpr std::size_t HeaderBytes = 40960;
 constexpr std::size_t MaxInstances = 16384;
@@ -32,6 +32,7 @@ constexpr unsigned MaxLights = 256;
 // Slots of the game's level lamp registry; the helper keeps a state per slot (rt_trace.hlsl LampStateSlots)
 constexpr unsigned LightSlots = 1024;
 constexpr unsigned MaxEmitters = 32;
+constexpr unsigned MaxParticles = 64;
 constexpr unsigned ShadowLights = 4;
 constexpr unsigned ShadowFaceSize = 1024; // a fence's wire (~0.5 unit) needs ~0.1 unit a texel at 100 units
 constexpr unsigned ShadowWidth = 3 * ShadowFaceSize;
@@ -69,6 +70,16 @@ struct Emitter {
     float power; // approximate emissive intensity times world area, for selection; shading uses the actual texture
 };
 static_assert(sizeof(Emitter) == 48);
+
+// Translucent smoke/dust/spark/flash cloud for analytical ray-sphere compositing in DXR reflections.
+// alpha > 0: alpha-blended smoke/dust (opacity 0..1); alpha < 0: additive glow/sparks/muzzle flash (intensity = -alpha).
+struct Particle {
+    float position[3];
+    float radius;
+    float color[3]; // linear RGB
+    float alpha;
+};
+static_assert(sizeof(Particle) == 32);
 
 struct TextureRecord {
     std::uint32_t id;
@@ -162,8 +173,10 @@ struct Header {
     std::uint32_t textureBytes;
     std::uint32_t materialBytes;
     std::uint32_t emitterCount;
+    std::uint32_t particleCount;
     Light lights[MaxLights];    // the first shadowLightCount also get shadow maps
     Emitter emitters[MaxEmitters];
+    Particle particles[MaxParticles];
 
     // The helper's, for the game's log
     State state;

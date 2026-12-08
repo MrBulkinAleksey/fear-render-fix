@@ -278,7 +278,9 @@ public:
         constants.fastReflections = settings.fastReflections ? 1u : 0u;
         constants.skip = settings.skip;
         constants.ambientScale = settings.ambientScale;
+        constants.particleCount = settings.reflection ? activeParticleCount_ : 0;
         std::copy_n(activeEmitters_.begin(), constants.emitterCount, constants.emitters);
+        std::copy_n(activeParticles_.begin(), constants.particleCount, constants.particles);
         const bool cacheRadiance = (settings.reflection || settings.bounce) && useNativeColor;
         const bool clearRadiance = cacheRadiance && (!reflectionRadianceValid_ || !settings.historyValid || fresh || reflectionSourceChanged);
         std::memcpy(constants.lights, settings.lights, sizeof(constants.lights));
@@ -634,6 +636,8 @@ public:
             emitter.instance = tlasIndices[emitter.instance];
             activeEmitters_[activeEmitterCount_++] = emitter;
         }
+        activeParticleCount_ = std::min(header.particleCount, rt_link::MaxParticles);
+        std::copy_n(header.particles, activeParticleCount_, activeParticles_.begin());
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
         build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
         build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
@@ -733,7 +737,11 @@ private:
         std::uint32_t fastReflections; // smooth receivers on the full grid in a checkerboard, half of them a frame
         std::uint32_t skip; // live rt-skip: trace parts left out for a cost measurement
         float ambientScale; // the rebuilt ambient at hits, times this ([RayTracing] AmbientScale)
+        std::uint32_t particleCount;
+        std::uint32_t particlePad[2];
+        rt_link::Particle particles[rt_link::MaxParticles];
     };
+    static_assert(offsetof(TraceConstants, particles) % 16 == 0);
     static_assert(offsetof(TraceConstants, lights) == 20 * 16);
     static_assert(rt_link::MaxLights == 256 && rt_link::ShadowLights == 4); // rt_trace.hlsl's cbuffer and atlas channels
     static_assert(rt_link::MaxEmitters == 32 && offsetof(TraceConstants, emitters) == 20 * 16 + 256 * 128 &&
@@ -1123,6 +1131,8 @@ private:
     std::unordered_map<std::uint32_t, std::uint32_t> textureSlots_;
     std::array<rt_link::Emitter, rt_link::MaxEmitters> activeEmitters_{};
     std::uint32_t activeEmitterCount_ = 0;
+    std::array<rt_link::Particle, rt_link::MaxParticles> activeParticles_{};
+    std::uint32_t activeParticleCount_ = 0;
     std::size_t textureWritten_ = 0, texcoordsWritten_ = 0;
     struct MaterialCopy { std::size_t destination, offset, bytes; };
     std::vector<MaterialCopy> materialCopies_;
