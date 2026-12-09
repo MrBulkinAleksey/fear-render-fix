@@ -495,6 +495,9 @@ float ReadRadiance(uint key, uint table, out float3 color)
     if ((packed >> 18) != RadianceTag(key)) return 0;
     const uint stored = reflectionRadiance[at + uint2(1, 0)];
     if (stored == 0) return 0;
+    // Reflection cache entries stay valid until refreshed on screen or cleared on a cut: aging them out cell by cell
+    // dissolved off-screen highlights into ragged patches and then erased them while standing still.
+    if (table == 1) return 1;
     const uint age = frame + 1 - stored;
     return age >= 2 * RadianceLife ? 0 : 1 - saturate(float(int(age) - int(RadianceLife)) / RadianceLife);
 }
