@@ -1136,12 +1136,15 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
             const float ambPeak = RadiancePeak(amb);
             const float ambSat = (ambPeak - min(amb.r, min(amb.g, amb.b))) / max(ambPeak, 1e-4);
             const float fromAmbient = smoothstep(satLow, satHigh, ambSat) * smoothstep(0.004, 0.025, ambPeak);
-            if (fromAmbient < 1) {
-                const float3 baseColor = SampleMaterial(diffuse, 0, uv, true);
-                const float basePeak = RadiancePeak(baseColor);
-                const float baseSat = (basePeak - min(baseColor.r, min(baseColor.g, baseColor.b))) / max(basePeak, 1e-4);
-                chroma *= max(fromAmbient, smoothstep(0.35, 0.65, baseSat));
-            }
+            const float3 baseColor = SampleMaterial(diffuse, 0, uv, true);
+            const float basePeak = RadiancePeak(baseColor);
+            const float baseMin = min(baseColor.r, min(baseColor.g, baseColor.b));
+            const float baseSat = (basePeak - baseMin) / max(basePeak, 1e-4);
+            // Reject warm wood/leather/rust (R > G > B with G well above B) so lit wooden furniture does not glow.
+            const float warmWood = baseColor.r > baseColor.g && baseColor.g > baseColor.b
+                ? smoothstep(0.12, 0.30, (baseColor.g - baseColor.b) / max(baseColor.r - baseColor.b, 1e-4))
+                : 0.0;
+            chroma *= max(fromAmbient, smoothstep(0.65, 0.85, baseSat)) * (1.0 - warmWood);
             const float3 excess = max(source - lowest, 0);
             const float3 tint = min(pow(excess, 0.65) * 0.65, 0.90) * chroma;
             measured += tint * ((emissiveBoost - 1) * visible);
