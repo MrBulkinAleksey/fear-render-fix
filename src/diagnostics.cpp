@@ -240,6 +240,7 @@ bool cloudsEnabled = true;
 float cloudCoverage = 0.4f;
 float cloudOpacity = 1.0f;
 ULONGLONG cloudFrameTime = 0;
+unsigned cloudFrameIndex = 0;
 bool skyProbeFrame = false;
 bool skyProbeAutoDone = false;
 unsigned skyProbeRemaining = 0;
@@ -4167,6 +4168,7 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
                         IDirect3DDevice9_GetRenderState(device, D3DRS_SRGBWRITEENABLE, &srgbWrite);
                         constants[0][3] = srgbWrite ? 1.0f : 0.0f;
                         constants[1][3] = 1.0f; // overlay mode (straight alpha over starry sky dome)
+                        constants[2][3] = float(cloudFrameIndex & 63u);
                         HRESULT result = S_OK;
                         auto* overlay = cloudResources.GetOverlay(device, result);
                         if (overlay && binding_.Apply(device, original, pixel, overlay, cloudResources, constants)) {
@@ -4202,6 +4204,7 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
     DWORD srgbWrite = 0;
     IDirect3DDevice9_GetRenderState(device, D3DRS_SRGBWRITEENABLE, &srgbWrite);
     constants[0][3] = srgbWrite ? 1.0f : 0.0f;
+    constants[2][3] = float(cloudFrameIndex & 63u);
     HRESULT result = S_OK;
     auto* patched = cloudResources.Get(device, pixel, cube, result);
     if (!patched) {
@@ -5057,6 +5060,7 @@ void EndCloudFrame(bool togglePressed)
         Log("status stage=volumetric-clouds enabled=%d coverage=%.3f opacity=%.3f", cloudsEnabled, cloudCoverage, cloudOpacity);
     }
     cloudFrameTime = GetTickCount64();
+    ++cloudFrameIndex;
 }
 
 void FrameBoundary(IDirect3DDevice9* device, bool present)

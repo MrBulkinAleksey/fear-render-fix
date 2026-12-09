@@ -2,7 +2,7 @@
 // the engine's sky geometry, alpha test, and depth test define exactly where it is visible.
 float4 RayX : register(c210); // .w = 1 when D3DRS_SRGBWRITEENABLE is active (linear output), 0 for sRGB output
 float4 RayY : register(c211); // .w = 1 for straight-alpha overlay over an already-drawn starry sky dome
-float3 RayZ : register(c212);
+float4 RayZ : register(c212); // .w = frame index & 63 for temporal IGN raymarch jitter
 float4 CloudSettings : register(c213); // wind in metres, nominal coverage, opacity, evolution
 sampler2D CoverageTex : register(s14);
 sampler3D DetailTex : register(s15);
@@ -80,13 +80,13 @@ float4 VolumetricClouds(float4 sky : COLOR0, float2 pixel : VPOS) : COLOR0
     const bool overlay = RayY.w > 0.5;
     const float3 screen = float3(pixel, 1.0);
     // F.E.A.R. is Y-up. The FusionFix cloud field is Z-up.
-    const float3 ray = normalize(float3(dot(screen, RayX.xyz), dot(screen, RayZ), dot(screen, RayY.xyz)));
+    const float3 ray = normalize(float3(dot(screen, RayX.xyz), dot(screen, RayZ.xyz), dot(screen, RayY.xyz)));
     if (ray.z <= 0.04)
         return overlay ? float4(0, 0, 0, 0) : sky;
 
     const float first = Base / ray.z;
     const float last = min((Base + Thickness * 1.25) / ray.z, 16000.0);
-    const float stepLength = (last - first) / 40.0;
+    const float stepLength = (last - first) / 48.0;
     if (stepLength <= 0.0)
         return overlay ? float4(0, 0, 0, 0) : sky;
 
@@ -95,10 +95,14 @@ float4 VolumetricClouds(float4 sky : COLOR0, float2 pixel : VPOS) : COLOR0
     float transmittance = 1.0;
     float sunSum = 0.0, shadeSum = 0.0, silver = 0.0, glow = 0.0;
     float firstHit = last;
-    float distance = first + 0.5 * stepLength;
+    // Temporal interleaved gradient noise breaks up raymarch contour banding ("stepping") at grazing angles;
+    // FSR TAA resolves the fine jitter into smooth clouds. Keep the light march unjittered to avoid dot grids.
+    const float2 jitterPixel = pixel + 5.588238 * RayZ.w;
+    const float startJitter = frac(52.9829189 * frac(dot(jitterPixel, float2(0.06711056, 0.00583715))));
+    float distance = first + startJitter * stepLength;
     // A single native sky draw uses a shorter budget than the half-resolution FusionFix scene pass.
     [loop]
-    for (int i = 0; i < 40; ++i)
+    for (int i = 0; i < 48; ++i)
     {
         const float3 p = ray * distance;
         const float2 uv = (p.xy + WindDir * CloudSettings.x) / CoverageScale;
