@@ -296,7 +296,11 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
             }
             // SSR first: it shows this frame's image exactly where it reaches (characters included); the DXR hit, a
             // frame old and reprojected, fills only what SSR's confidence leaves (off screen, behind things, misses)
-            if (rayWeight > 0) radiance += raySum / rayWeight * (saturate(rayWeight) * (1 - saturate(coverage)));
+            if (rayWeight > 0) {
+                const float fill = saturate(rayWeight) * (1 - saturate(coverage));
+                radiance += raySum / rayWeight * fill;
+                coverage += fill;
+            }
         }
     }
 
@@ -313,10 +317,12 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
     float grazing = 1 - saturate(dot(n, normalize(-p)));
     float3 f90 = saturate(f0 * 4 + 0.04) * (1 - 0.85 * roughness);
     float3 fresnel = lerp(f0, max(f0, f90), pow(grazing, 5));
-    float3 light = radiance * fresnel * Reflection.x * (1 - 0.72 * roughness) *
+    float3 reflectFactor = fresnel * Reflection.x * (1 - 0.72 * roughness) *
         (1 - smoothstep(ReflectionFadeStart, ReflectionFadeEnd, roughness));
-    // HDR light added to the unpacked scene and packed back: an untouched pixel comes back exactly, a bright
-    // reflection rolls off instead of clipping
-    if (Reflection.z > 0) return float4(PackHdr(UnpackHdr(scene.rgb) + light), scene.a);
-    return float4(sqrt(saturate(scene.rgb * scene.rgb + light)), scene.a);
+    float3 light = radiance * reflectFactor;
+    // Energy-conserving attenuation of the underlying scene where a reflection hit exists, so dark reflected
+    // silhouettes (lamp shades, stems, furniture) read clearly over brightly lit metallic panels.
+    float3 baseKeep = 1 - saturate(reflectFactor * 0.65) * saturate(coverage);
+    if (Reflection.z > 0) return float4(PackHdr(UnpackHdr(scene.rgb) * baseKeep + light), scene.a);
+    return float4(sqrt(saturate(scene.rgb * scene.rgb * baseKeep + light)), scene.a);
 }
