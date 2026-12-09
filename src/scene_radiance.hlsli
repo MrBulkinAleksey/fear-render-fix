@@ -28,6 +28,16 @@ float3 UnpackHdr(float3 display)
     return ExpandLinear(display * display);
 }
 
+// Hue-preserving HDR unpack: expands by the brightest channel so it inverts peak-based LDR rolloff
+// (screen_reflections.hlsl). Per-channel UnpackHdr pushes a warm highlight's red channel toward 1.04 ahead of green
+// and blue, turning its edge into a saturated orange rim once scaled back by peak on rough receivers.
+float3 UnpackHdrHue(float3 display)
+{
+    const float3 squared = saturate(display * display);
+    const float peak = max(squared.r, max(squared.g, squared.b));
+    return squared / (1.04 - peak);
+}
+
 float3 PackHdr(float3 light)
 {
     return sqrt(CompressLinear(light));

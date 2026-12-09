@@ -384,8 +384,8 @@ float3 SceneLight(int2 at, bool reflection)
     if (reflection && (colorInputs & 2u)) color = reflectionSource[at].bgr;
     else if (colorInputs & 1u) color = nativeColor[at].bgr;
     else color = sceneColor[at].rgb;
+    if (reflection) return UnpackHdrHue(color);
     const float3 light = UnpackHdr(color);
-    if (reflection) return light;
     // Only the lamps' share is rolled off where the scene before the lamps is known: a glowing panel or a bright
     // ambient surface bounces as it is, a lamp's clipped highlight on a wall no longer as a yellow stripe
     if (colorInputs & 4u) {
@@ -1030,7 +1030,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     const uint table = reflection ? 1 : 0;
     float confidence = visible;
     float3 measured = shown * visible;
-    if ((colorInputs & 1u) && surface.level && !(skip & SkipRadianceCache)) {
+    if ((colorInputs & 1u) && (surface.level || surface.prop) && !(skip & SkipRadianceCache)) {
         const float3 cellPosition = world / 6;
         const int3 cell = int3(round(cellPosition));
         const uint key = RadianceKey(cell, surface);
@@ -1406,7 +1406,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     }
     const bool onScene = hit >= 0 && abs(hit - distance) < max(4.0, 0.03 * distance);
     const float3 surface = onScene ? eye + forward * hit : position;
-    if (observeRadiance && primary.level && abs(hit - distance) <= max(2, 0.01 * distance)) {
+    if (observeRadiance && (primary.level || primary.prop) && abs(hit - distance) <= max(2, 0.01 * distance)) {
         const uint key = RadianceKey(int3(round(surface / 6)), primary);
         if (wantBounce) StoreRadiance(key, SceneLight(pixel, false), 0);
         // Over the albedo as the reflection hits store it (479ac81): stored as the colour, a cell last seen directly read

@@ -37,7 +37,7 @@ float3 LinearScene(float2 uv)
 {
     float3 rgb = tex2Dlod(Scene, float4(uv, 0, 0)).rgb;
     // With DXR the reflections are HDR light, on the same scale as the ray-traced ones (rt_trace.hlsl SceneLight)
-    return Reflection.z > 0 ? UnpackHdr(rgb) : rgb * rgb;
+    return Reflection.z > 0 ? UnpackHdrHue(rgb) : rgb * rgb;
 }
 
 bool SkinnedAt(float2 uv)
