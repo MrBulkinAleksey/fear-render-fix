@@ -1148,7 +1148,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
             const float warmWood = baseColor.r > baseColor.g && baseColor.g > baseColor.b
                 ? smoothstep(0.12, 0.30, (baseColor.g - baseColor.b) / max(baseColor.r - baseColor.b, 1e-4))
                 : 0.0;
-            chroma *= max(fromAmbient, smoothstep(0.65, 0.85, baseSat)) * (1.0 - warmWood);
+            chroma *= max(fromAmbient, smoothstep(0.38, 0.68, baseSat)) * (1.0 - warmWood);
             const float3 excess = max(source - lowest, 0);
             const float3 tint = min(pow(excess, 0.65) * 0.65, 0.90) * chroma;
             measured += tint * ((emissiveBoost - 1) * visible);
