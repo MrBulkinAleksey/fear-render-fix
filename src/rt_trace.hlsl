@@ -443,7 +443,8 @@ float LightAt(float3 world, float3 eye, bool reflection, float spread, bool read
 }
 
 // The texel indexes the low 20 bits of the key. Its 13-bit tag carries all remaining bits plus an empty sentinel,
-// alongside 6:7:6 display RGB. Update them atomically so concurrent stores cannot pair different colours and tags.
+// alongside symmetric 6:6:6 display RGB (6:7:6 rounded bright cached whites higher in G near PackHdr's 1.04 asymptote,
+// turning cached highlights mint green). Update them atomically so concurrent stores cannot pair different colours and tags.
 uint RadianceKey(int3 cell, HitSurface surface)
 {
     return Hash(asuint(cell.x) * 73856093u ^ asuint(cell.y) * 19349663u ^ asuint(cell.z) * 83492791u ^
@@ -471,8 +472,8 @@ void StoreRadiance(uint key, float3 color, uint table)
     // HDR light, packed as the scene is; the reflections' table (light over albedo) a quarter of it, as PackHdr clips at
     // 25: a dark material under a lamp went past that, and its reflection off screen came back darker than the screen
     const float3 encoded = PackHdr(table == 1 ? color * 0.25 : color);
-    const uint3 rgb = uint3(round(saturate(encoded) * float3(63, 127, 63)));
-    const uint packed = (RadianceTag(key) << 19) | (rgb.b << 13) | (rgb.g << 6) | rgb.r;
+    const uint3 rgb = uint3(round(saturate(encoded) * 63.0));
+    const uint packed = (RadianceTag(key) << 18) | (rgb.b << 12) | (rgb.g << 6) | rgb.r;
     const uint2 at = RadianceTexel(key, table);
     uint unused;
     InterlockedExchange(reflectionRadiance[at], packed, unused);
@@ -486,9 +487,9 @@ float ReadRadiance(uint key, uint table, out float3 color)
     // A plain load: a 32-bit word is never torn, and an entry another thread replaces this frame is as good either way
     // (a hit off screen reads up to four cells, each an atomic before)
     const uint packed = reflectionRadiance[at];
-    const float3 rgb = float3(packed & 63, (packed >> 6) & 127, (packed >> 13) & 63) / float3(63, 127, 63);
+    const float3 rgb = float3(packed & 63, (packed >> 6) & 63, (packed >> 12) & 63) / 63.0;
     color = UnpackHdr(rgb) * (table == 1 ? 4.0 : 1.0);
-    if ((packed >> 19) != RadianceTag(key)) return 0;
+    if ((packed >> 18) != RadianceTag(key)) return 0;
     const uint stored = reflectionRadiance[at + uint2(1, 0)];
     if (stored == 0) return 0;
     const uint age = frame + 1 - stored;
