@@ -472,9 +472,9 @@ uint RadianceTag(uint key)
 
 void StoreRadiance(uint key, float3 color, uint table)
 {
-    // HDR light, packed as the scene is; the reflections' table (light over albedo) a quarter of it, as PackHdr clips at
-    // 25: a dark material under a lamp went past that, and its reflection off screen came back darker than the screen
-    const float3 encoded = PackHdr(table == 1 ? color * 0.25 : color);
+    // HDR light, packed as the scene is; the reflections' table (light over albedo) is scaled by 1/16 so bright
+    // specular highlights on dark metal (up to 25 / 0.08 ≈ 312) do not clip at 64 and turn pale when read from cache
+    const float3 encoded = PackHdr(table == 1 ? color * 0.0625 : color);
     const uint3 rgb = uint3(round(saturate(encoded) * 63.0));
     const uint packed = (RadianceTag(key) << 18) | (rgb.b << 12) | (rgb.g << 6) | rgb.r;
     const uint2 at = RadianceTexel(key, table);
@@ -491,7 +491,7 @@ float ReadRadiance(uint key, uint table, out float3 color)
     // (a hit off screen reads up to four cells, each an atomic before)
     const uint packed = reflectionRadiance[at];
     const float3 rgb = float3(packed & 63, (packed >> 6) & 63, (packed >> 12) & 63) / 63.0;
-    color = UnpackHdr(rgb) * (table == 1 ? 4.0 : 1.0);
+    color = UnpackHdr(rgb) * (table == 1 ? 16.0 : 1.0);
     if ((packed >> 18) != RadianceTag(key)) return 0;
     const uint stored = reflectionRadiance[at + uint2(1, 0)];
     if (stored == 0) return 0;
@@ -1004,7 +1004,7 @@ float EmissionGain(bool fixture)
 float3 CacheAlbedo(HitSurface surface)
 {
     const uint diffuse = surface.material.z & 0xffffu;
-    return max(diffuse && surface.material.z ? SampleMaterial(diffuse, 0, SurfaceUv(surface), true) : 0.18, 0.04);
+    return max(diffuse && surface.material.z ? SampleMaterial(diffuse, 0, SurfaceUv(surface), true) : 0.18, 0.08);
 }
 
 float3 FixtureGlow(float3 world)
@@ -1047,7 +1047,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
         // colour, a 6-unit cell gave whole patches one flat tone and a mirror-like partition showed a smear
         const float3 albedo = reflection ? CacheAlbedo(surface) : 1;
         if (visible >= 0.6) {
-            if (reflection) StoreRadiance(key, min(shown / albedo, 64.0), table);
+            if (reflection) StoreRadiance(key, min(shown / albedo, 384.0), table);
             measured = shown;
             confidence = 1;
         } else {
@@ -1433,7 +1433,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         // back times the albedo again, three to five times too dark, and a room off screen came out blotched (cells a
         // reflection had stored beside cells seen directly), then dark
         if (wantReflection) StoreRadiance(RadianceKey(int3(round(surface / 4.0)), primary, normal),
-            min(SceneLight(pixel, true) / CacheAlbedo(primary), 64.0), 1);
+            min(SceneLight(pixel, true) / CacheAlbedo(primary), 384.0), 1);
     }
 
     const float3 tangentSeed = abs(normal.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
