@@ -244,6 +244,8 @@ bool skyProbeFrame = false;
 bool skyProbeAutoDone = false;
 unsigned skyProbeRemaining = 0;
 unsigned skyCloudSkipWindow = 0;
+unsigned backbufferDrawsThisFrame = 0;
+bool skyCloudsDrawnThisFrame = false;
 vertex_jitter::Shaders vertexJitterShaders;
 temporal_noise::Shaders noiseShaders;
 detail_texture::Shaders detailShaders;
@@ -4111,8 +4113,9 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
     const auto& metadata = LookupShader(pixel);
     const std::uint64_t hash = metadata.hash;
     const bool isSky = shader_bytecode::IsSkyMaterial(metadata);
-    const bool checkSkip = skyCloudSkipWindow > 0;
-    if (!isSky && !skyProbeFrame && skyProbeRemaining == 0 && !checkSkip) return;
+    const bool isFlatCloud = metadata.controlMap && metadata.diffuseSampler >= 0 && metadata.samplerCount == 2;
+    const bool checkSkip = skyCloudSkipWindow > 0 || (isFlatCloud && backbufferDrawsThisFrame < 12);
+    if (!isSky && !skyProbeFrame && skyProbeRemaining == 0 && !checkSkip && backbufferDrawsThisFrame >= 12) return;
     if (!LiveBackBuffer(device)) return;
 
     IDirect3DSurface9* target = nullptr;
@@ -4120,6 +4123,8 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
     const bool mainScene = target == live.backBuffer;
     IDirect3DSurface9_Release(target);
     if (!mainScene) return;
+    ++backbufferDrawsThisFrame;
+    if (!isSky && !skyProbeFrame && skyProbeRemaining == 0 && !checkSkip) return;
 
     IDirect3DVertexShader9* vertex = nullptr;
     if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertex)) || !vertex) return;
@@ -4133,20 +4138,53 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
         LogSkyProbeDraw(device, 24 - skyProbeRemaining, pixel, metadata, vm);
         --skyProbeRemaining;
     }
+    const bool enabledNow = cloudsEnabled && cloudCoverage > 0.0f && cloudOpacity > 0.0f;
     if (!isSky) {
-        if (skyCloudSkipWindow > 0) {
-            --skyCloudSkipWindow;
-            if (cloudsEnabled && cloudCoverage > 0.0f && cloudOpacity > 0.0f &&
-                metadata.controlMap && metadata.diffuseSampler >= 0 && metadata.samplerCount == 2) {
-                DWORD blend = 0, zwrite = 1;
-                IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend);
-                IDirect3DDevice9_GetRenderState(device, D3DRS_ZWRITEENABLE, &zwrite);
-                if (blend && !zwrite) skip_ = true;
+        if (skyCloudSkipWindow > 0) --skyCloudSkipWindow;
+        if (enabledNow && isFlatCloud && checkSkip) {
+            DWORD blend = 0, zwrite = 1;
+            IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend);
+            IDirect3DDevice9_GetRenderState(device, D3DRS_ZWRITEENABLE, &zwrite);
+            if (blend && !zwrite) {
+                if (skyCloudsDrawnThisFrame) {
+                    skip_ = true;
+                    return;
+                }
+                // Starry sky levels draw the sky dome via diffuse.fx followed by alpha-blended flat cloud layers
+                // (sControlMapSampler + sDiffuseMapSampler). Replace the first flat cloud layer with our volumetric
+                // cloud overlay and skip the remaining flat layers.
+                const int transform = vm.objectToClip;
+                float clip[4][4]{};
+                D3DVIEWPORT9 viewport{};
+                if (transform >= 0 && SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, transform, clip[0], 4)) &&
+                    SUCCEEDED(IDirect3DDevice9_GetViewport(device, &viewport))) {
+                    volumetric_clouds::Constants constants{};
+                    if (volumetric_clouds::ProjectRays(clip, viewport, constants)) {
+                        static const ULONGLONG start = GetTickCount64();
+                        const float seconds = cloudFrameTime > start ? float(double(cloudFrameTime - start) * 0.001) : 0.0f;
+                        constants[3] = {4200.0f + seconds * 35.0f, cloudCoverage, cloudOpacity, 0.53f + seconds * 0.0015f};
+                        DWORD srgbWrite = 0;
+                        IDirect3DDevice9_GetRenderState(device, D3DRS_SRGBWRITEENABLE, &srgbWrite);
+                        constants[0][3] = srgbWrite ? 1.0f : 0.0f;
+                        constants[1][3] = 1.0f; // overlay mode (straight alpha over starry sky dome)
+                        HRESULT result = S_OK;
+                        auto* overlay = cloudResources.GetOverlay(device, result);
+                        if (overlay && binding_.Apply(device, original, pixel, overlay, cloudResources, constants)) {
+                            skyCloudsDrawnThisFrame = true;
+                            skyCloudSkipWindow = 8;
+                            static bool reportedOverlay = false;
+                            if (!reportedOverlay) {
+                                reportedOverlay = true;
+                                Log("status stage=volumetric-clouds-overlay shader=0x%016llX", static_cast<unsigned long long>(hash));
+                            }
+                        }
+                    }
+                }
             }
         }
         return;
     }
-    if (!cloudsEnabled || cloudCoverage <= 0.0f || cloudOpacity <= 0.0f) return;
+    if (!enabledNow || skyCloudsDrawnThisFrame) return;
 
     const int transform = vm.objectToClip;
     float clip[4][4]{};
@@ -4173,7 +4211,8 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
     }
     static std::array<bool, 2> reported{};
     if (binding_.Apply(device, original, pixel, patched, cloudResources, constants)) {
-        skyCloudSkipWindow = 4;
+        skyCloudsDrawnThisFrame = true;
+        skyCloudSkipWindow = 8;
         if (!reported[cube]) {
             reported[cube] = true;
             Log("status stage=volumetric-clouds-active shader=0x%016llX", static_cast<unsigned long long>(hash));
@@ -4735,6 +4774,8 @@ void LiveEndFrame(bool togglePressed)
     if (live_server::skyProbeRequest.exchange(false, std::memory_order_relaxed)) skyProbeFrame = true;
     skyProbeRemaining = 0;
     skyCloudSkipWindow = 0;
+    backbufferDrawsThisFrame = 0;
+    skyCloudsDrawnThisFrame = false;
     int requested = live_server::fsrRequest.exchange(-1, std::memory_order_relaxed);
     if (togglePressed) requested = live.enabled ? 0 : 1;
     if (requested >= 0 && bool(requested) != live.enabled) {

@@ -1,7 +1,7 @@
 // F.E.A.R. port of FusionFix's Clouds.fx. Linked after the native sky shader so that
 // the engine's sky geometry, alpha test, and depth test define exactly where it is visible.
 float4 RayX : register(c210); // .w = 1 when D3DRS_SRGBWRITEENABLE is active (linear output), 0 for sRGB output
-float3 RayY : register(c211);
+float4 RayY : register(c211); // .w = 1 for straight-alpha overlay over an already-drawn starry sky dome
 float3 RayZ : register(c212);
 float4 CloudSettings : register(c213); // wind in metres, nominal coverage, opacity, evolution
 sampler2D CoverageTex : register(s14);
@@ -77,17 +77,18 @@ float Density(float3 p, float cover, float2 weatherShape, bool detail, out float
 
 float4 VolumetricClouds(float4 sky : COLOR0, float2 pixel : VPOS) : COLOR0
 {
+    const bool overlay = RayY.w > 0.5;
     const float3 screen = float3(pixel, 1.0);
     // F.E.A.R. is Y-up. The FusionFix cloud field is Z-up.
-    const float3 ray = normalize(float3(dot(screen, RayX.xyz), dot(screen, RayZ), dot(screen, RayY)));
+    const float3 ray = normalize(float3(dot(screen, RayX.xyz), dot(screen, RayZ), dot(screen, RayY.xyz)));
     if (ray.z <= 0.04)
-        return sky;
+        return overlay ? float4(0, 0, 0, 0) : sky;
 
     const float first = Base / ray.z;
     const float last = min((Base + Thickness * 1.25) / ray.z, 16000.0);
     const float stepLength = (last - first) / 40.0;
     if (stepLength <= 0.0)
-        return sky;
+        return overlay ? float4(0, 0, 0, 0) : sky;
 
     const float cosTheta = dot(ray, LightDir);
     const float powderView = 0.35 - 0.35 * cosTheta;
@@ -154,5 +155,12 @@ float4 VolumetricClouds(float4 sky : COLOR0, float2 pixel : VPOS) : COLOR0
     const float towardsSun = max(cosTheta, 0.0);
     const float3 cloud = shade * shadeSum + lit * (sunSum + 0.35 * towardsSun * towardsSun * silver + 0.25 * forward * glow);
     const float haze = exp(-firstHit / 25000.0) * smoothstep(0.04, 0.12, ray.z) * CloudSettings.z;
+    if (overlay)
+        return float4(saturate(cloud / max(cover, 1e-3)), saturate(cover * haze));
     return float4(saturate(sky.rgb + (cloud - sky.rgb * cover) * haze), sky.a);
+}
+
+float4 VolumetricCloudsOverlay(float2 pixel : VPOS) : COLOR0
+{
+    return VolumetricClouds(float4(0, 0, 0, 0), pixel);
 }

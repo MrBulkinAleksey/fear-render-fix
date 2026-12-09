@@ -114,6 +114,8 @@ public:
             if (entry.shader) IDirect3DPixelShader9_Release(entry.shader);
             entry = {};
         }
+        if (overlay_.shader) IDirect3DPixelShader9_Release(overlay_.shader);
+        overlay_ = {};
         if (coverage_) IDirect3DTexture9_Release(coverage_);
         if (detail_) IDirect3DVolumeTexture9_Release(detail_);
         device_ = nullptr;
@@ -157,6 +159,29 @@ public:
         return SUCCEEDED(result) ? entry.shader : nullptr;
     }
 
+    IDirect3DPixelShader9* GetOverlay(IDirect3DDevice9* device, HRESULT& result)
+    {
+        if (device != device_) {
+            Reset();
+            device_ = device;
+        }
+        result = S_OK;
+        if (!texturesAttempted_) {
+            texturesAttempted_ = true;
+            result = CreateCoverage(device, &coverage_);
+            if (SUCCEEDED(result)) result = CreateDetail(device, &detail_);
+            if (FAILED(result) && coverage_) {
+                IDirect3DTexture9_Release(coverage_);
+                coverage_ = nullptr;
+            }
+        }
+        if (!coverage_ || !detail_) return nullptr;
+        if (overlay_.attempted) return overlay_.shader;
+        overlay_.attempted = true;
+        result = IDirect3DDevice9_CreatePixelShader(device, CloudOverlayBytecode, &overlay_.shader);
+        return SUCCEEDED(result) ? overlay_.shader : nullptr;
+    }
+
     IDirect3DBaseTexture9* CoverageTexture() const { return reinterpret_cast<IDirect3DBaseTexture9*>(coverage_); }
     IDirect3DBaseTexture9* DetailTexture() const { return reinterpret_cast<IDirect3DBaseTexture9*>(detail_); }
 
@@ -166,6 +191,7 @@ private:
         IDirect3DPixelShader9* shader = nullptr;
     };
     std::array<Entry, 2> shaders_{};
+    Entry overlay_{};
     IDirect3DDevice9* device_ = nullptr;
     IDirect3DTexture9* coverage_ = nullptr;
     IDirect3DVolumeTexture9* detail_ = nullptr;
