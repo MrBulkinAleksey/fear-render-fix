@@ -69,9 +69,9 @@ float3 EvaluateDirectLight( float3 N, float3 V, float3 L, float3 lightColor, flo
     float3 light = lightColor * NdotL;
     // Hue-preserving soft rolloff on direct specular so bright nearby point lamps do not clip into huge flat white
     // ovals on glossy walls/panels and overpower the actual DXR fixture reflection.
-    float3 specLight = spec * light * 0.55;
+    float3 specLight = spec * light * 0.35;
     float specPeak = max( specLight.r, max( specLight.g, specLight.b ) );
-    specLight /= ( 1.0 + specPeak * 0.90 );
+    specLight /= ( 1.0 + specPeak * 2.0 );
     return diff * light + specLight;
 }
 
