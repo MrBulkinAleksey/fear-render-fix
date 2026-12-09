@@ -49,6 +49,7 @@ jobs:
           REFLECTION_COMPOSITE_PSO_BASE64: ${{ needs.fsr-replay.outputs.reflection-composite-pso }}
           CONTACT_PSO_BASE64: ${{ needs.fsr-replay.outputs.contact-pso }}
           LAMP_PSO_BASE64: ${{ needs.fsr-replay.outputs.lamp-pso }}
+          CLOUDS_PSO_BASE64: ${{ needs.fsr-replay.outputs.clouds-pso }}
         run: |
           echo "$INDIRECT_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/IndirectLight.pso"
           mkdir -p "$RUNNER_TEMP/shaders" "$RUNNER_TEMP/fear-shaders" "$RUNNER_TEMP/fsr-replay"
@@ -56,6 +57,7 @@ jobs:
           echo "$REFLECTION_COMPOSITE_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ReflectionComposite.pso"
           echo "$CONTACT_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/ContactVisibility.pso"
           echo "$LAMP_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/LampVisibility.pso"
+          echo "$CLOUDS_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/VolumetricClouds.pso"
           gh release download latest -p fear-shaders.zip -p FEAR.FsrReplay.zip -D "$RUNNER_TEMP"
           python3 -m zipfile -e "$RUNNER_TEMP/fear-shaders.zip" "$RUNNER_TEMP/fear-shaders"
           python3 -m zipfile -e "$RUNNER_TEMP/FEAR.FsrReplay.zip" "$RUNNER_TEMP/fsr-replay"
@@ -78,6 +80,7 @@ jobs:
       reflection-composite-pso: ${{ steps.compile.outputs.reflection-composite-pso }}
       contact-pso: ${{ steps.compile.outputs.contact-pso }}
       lamp-pso: ${{ steps.compile.outputs.lamp-pso }}
+      clouds-pso: ${{ steps.compile.outputs.clouds-pso }}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -104,7 +107,8 @@ jobs:
             @('reflection-trace-pso', 'ReflectionTrace', 'src/screen_reflections.hlsl', '/O3'),
             @('reflection-composite-pso', 'ReflectionComposite', 'src/screen_reflections.hlsl', '/O3'),
             @('contact-pso', 'ContactVisibility', 'src/contact_shadows.hlsl', '/O1'),
-            @('lamp-pso', 'LampVisibility', 'src/contact_shadows.hlsl', '/O1'))
+            @('lamp-pso', 'LampVisibility', 'src/contact_shadows.hlsl', '/O1'),
+            @('clouds-pso', 'VolumetricClouds', 'src/volumetric_clouds.hlsl', '/O3'))
           foreach ($entry in $entries) {
             $output = "$env:RUNNER_TEMP/$($entry[1]).pso"
             fxc /nologo /T ps_3_0 /E $entry[1] $entry[3] /Fo $output $entry[2]

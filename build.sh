@@ -19,6 +19,7 @@ if [ -n "${FEAR_SHADER_DIR:-}" ]; then
         ReflectionCompositePixelShader
     { cat build/reflection_trace.hpp; tail -n +4 build/reflection_composite.hpp; } > src/screen_reflections_bytecode.hpp
     python3 tools/embed_contact_shader.py "$FEAR_SHADER_DIR/ContactVisibility.pso" src/contact_shadow_bytecode.hpp
+    python3 tools/embed_pixel_shader.py "$FEAR_SHADER_DIR/VolumetricClouds.pso" src/volumetric_clouds_bytecode.hpp CloudBytecode
     python3 tools/embed_contact_shader.py --lamp "$FEAR_SHADER_DIR/LampVisibility.pso" src/lamp_shadow_bytecode.hpp
 fi
 
