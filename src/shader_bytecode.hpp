@@ -58,6 +58,7 @@ struct Metadata {
     int samplerCount = 0;       // total sampler entries in CTAB (ShadowBlur has only sDepthMapSampler)
     bool sky = false;           // standalone sky.fx or skybox.fx
     bool skybox = false;        // standalone cubemap skybox.fx
+    bool controlMap = false;    // sControlMapSampler (F.E.A.R.'s flat scrolling sky cloud layer)
 };
 
 constexpr bool IsSkyMaterial(const Metadata& m)
@@ -128,6 +129,7 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
                 result.sky = true;
                 result.skybox = true;
             }
+            if (!std::strcmp(name, "sControlMapSampler")) result.controlMap = true;
             constexpr const char* materialSamplers[] = {
                 "sNormalMapSampler", "sDetailNormalMapSampler", "sNormalMapDetailSampler",
                 "sFabricNormalMapSampler", "sTerrainNormalMapSampler", "sTerrainDetailNormalMapSampler",

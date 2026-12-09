@@ -243,6 +243,7 @@ ULONGLONG cloudFrameTime = 0;
 bool skyProbeFrame = false;
 bool skyProbeAutoDone = false;
 unsigned skyProbeRemaining = 0;
+unsigned skyCloudSkipWindow = 0;
 vertex_jitter::Shaders vertexJitterShaders;
 temporal_noise::Shaders noiseShaders;
 detail_texture::Shaders detailShaders;
@@ -1598,9 +1599,11 @@ private:
 class CloudDraw {
 public:
     explicit CloudDraw(IDirect3DDevice9* device);
+    bool Skipped() const { return skip_; }
 
 private:
     volumetric_clouds::Binding binding_;
+    bool skip_ = false;
 };
 
 class ContactDraw {
@@ -1933,6 +1936,7 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     const CloudDraw clouds(device);
+    if (clouds.Skipped()) return S_OK;
     const HRESULT drawn = original.DrawPrimitive(device, type, start, count);
     Pick(device, [&] { original.DrawPrimitive(device, type, start, count); });
     return drawn;
@@ -1959,6 +1963,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     const CloudDraw clouds(device);
+    if (clouds.Skipped()) return S_OK;
     const HRESULT drawn = original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
     Pick(device, [&] { original.DrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });
     return drawn;
@@ -1983,6 +1988,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     const CloudDraw clouds(device);
+    if (clouds.Skipped()) return S_OK;
     const HRESULT drawn = original.DrawPrimitiveUP(device, type, count, vertices, stride);
     Pick(device, [&] { original.DrawPrimitiveUP(device, type, count, vertices, stride); });
     return drawn;
@@ -2006,6 +2012,7 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
     const ContactDraw contact(device);
     const NoiseDraw noise(device);
     const CloudDraw clouds(device);
+    if (clouds.Skipped()) return S_OK;
     const HRESULT drawn = original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
     Pick(device, [&] { original.DrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride); });
     return drawn;
@@ -4104,7 +4111,8 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
     const auto& metadata = LookupShader(pixel);
     const std::uint64_t hash = metadata.hash;
     const bool isSky = shader_bytecode::IsSkyMaterial(metadata);
-    if (!isSky && skyProbeRemaining == 0) return;
+    const bool checkSkip = skyCloudSkipWindow > 0;
+    if (!isSky && skyProbeRemaining == 0 && !checkSkip) return;
     if (!LiveBackBuffer(device)) return;
 
     IDirect3DSurface9* target = nullptr;
@@ -4125,7 +4133,20 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
         LogSkyProbeDraw(device, 24 - skyProbeRemaining, pixel, metadata, vm);
         --skyProbeRemaining;
     }
-    if (!isSky || !cloudsEnabled || cloudCoverage <= 0.0f || cloudOpacity <= 0.0f) return;
+    if (!isSky) {
+        if (skyCloudSkipWindow > 0) {
+            --skyCloudSkipWindow;
+            if (cloudsEnabled && cloudCoverage > 0.0f && cloudOpacity > 0.0f &&
+                metadata.controlMap && metadata.diffuseSampler >= 0 && metadata.samplerCount == 2) {
+                DWORD blend = 0, zwrite = 1;
+                IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend);
+                IDirect3DDevice9_GetRenderState(device, D3DRS_ZWRITEENABLE, &zwrite);
+                if (blend && !zwrite) skip_ = true;
+            }
+        }
+        return;
+    }
+    if (!cloudsEnabled || cloudCoverage <= 0.0f || cloudOpacity <= 0.0f) return;
 
     const int transform = vm.objectToClip;
     float clip[4][4]{};
@@ -4138,7 +4159,7 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
     if (!volumetric_clouds::ProjectRays(clip, viewport, constants)) return;
     static const ULONGLONG start = GetTickCount64();
     const float seconds = cloudFrameTime > start ? float(double(cloudFrameTime - start) * 0.001) : 0.0f;
-    constants[3] = {4200.0f + seconds * 6.0f, cloudCoverage, cloudOpacity, 0.53f + seconds * 0.0003f};
+    constants[3] = {4200.0f + seconds * 35.0f, cloudCoverage, cloudOpacity, 0.53f + seconds * 0.0015f};
     const bool cube = shader_bytecode::IsSkyboxMaterial(metadata);
     HRESULT result = S_OK;
     auto* patched = cloudResources.Get(device, pixel, cube, result);
@@ -4148,9 +4169,12 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
         return;
     }
     static std::array<bool, 2> reported{};
-    if (binding_.Apply(device, original, pixel, patched, cloudResources, constants) && !reported[cube]) {
-        reported[cube] = true;
-        Log("status stage=volumetric-clouds-active shader=0x%016llX", static_cast<unsigned long long>(hash));
+    if (binding_.Apply(device, original, pixel, patched, cloudResources, constants)) {
+        skyCloudSkipWindow = 4;
+        if (!reported[cube]) {
+            reported[cube] = true;
+            Log("status stage=volumetric-clouds-active shader=0x%016llX", static_cast<unsigned long long>(hash));
+        }
     }
 }
 
@@ -4707,6 +4731,7 @@ void LiveEndFrame(bool togglePressed)
     if (live_server::detailPickRequest.exchange(false, std::memory_order_relaxed)) pickFrame = true;
     if (live_server::skyProbeRequest.exchange(false, std::memory_order_relaxed)) skyProbeFrame = true;
     skyProbeRemaining = 0;
+    skyCloudSkipWindow = 0;
     int requested = live_server::fsrRequest.exchange(-1, std::memory_order_relaxed);
     if (togglePressed) requested = live.enabled ? 0 : 1;
     if (requested >= 0 && bool(requested) != live.enabled) {

@@ -142,9 +142,10 @@ float4 VolumetricClouds(float4 sky : COLOR0, float2 pixel : VPOS) : COLOR0
 
     const float cover = 1.0 - transmittance;
     // Use the map sky's color as the illumination input in place of GTA IV's weather and timecycle, with a subtle
-    // moonlit floor so pitch-black starry skies still show atmospheric night clouds instead of black silhouettes.
+    // moonlit floor (in linear space for SRGBWriteEnable=true skybox) so pitch-black starry skies still show moody
+    // night clouds without turning pale grey.
     const float skyLuma = dot(sky.rgb, float3(0.2126, 0.7152, 0.0722));
-    const float3 lit = max(lerp(skyLuma.xxx, sky.rgb, 0.32) * 1.8, float3(0.065, 0.074, 0.105));
+    const float3 lit = max(lerp(skyLuma.xxx, sky.rgb, 0.32) * 1.8, float3(0.008, 0.010, 0.014));
     const float3 shade = lit * 0.55;
     const float lobe2 = exp(2.0 * (cosTheta - 1.0));
     const float lobe4 = lobe2 * lobe2;
