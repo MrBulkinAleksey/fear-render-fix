@@ -445,10 +445,13 @@ float LightAt(float3 world, float3 eye, bool reflection, float spread, bool read
 // The texel indexes the low 20 bits of the key. Its 13-bit tag carries all remaining bits plus an empty sentinel,
 // alongside symmetric 6:6:6 display RGB (6:7:6 rounded bright cached whites higher in G near PackHdr's 1.04 asymptote,
 // turning cached highlights mint green). Update them atomically so concurrent stores cannot pair different colours and tags.
-uint RadianceKey(int3 cell, HitSurface surface)
+uint RadianceKey(int3 cell, HitSurface surface, float3 fallbackNormal)
 {
+    const float3 n = dot(surface.normal, surface.normal) > 0.5 ? surface.normal : fallbackNormal;
+    const int3 nb = clamp(int3(round(n * 2)), -2, 2);
+    const uint normalId = uint(nb.x + 2) + uint(nb.y + 2) * 5u + uint(nb.z + 2) * 25u;
     return Hash(asuint(cell.x) * 73856093u ^ asuint(cell.y) * 19349663u ^ asuint(cell.z) * 83492791u ^
-        Hash(surface.slot * 65537u + surface.primitive + (surface.frontFace ? 0x9e3779b9u : 0u)));
+        Hash(surface.slot * 65537u + normalId * 17u + (surface.frontFace ? 0x9e3779b9u : 0u)));
 }
 
 // Reflection hits may store a roughness-filtered observation. Keep those out of the diffuse cache.
@@ -460,7 +463,7 @@ uint2 RadianceTexel(uint key, uint table)
 // An entry counts fully for RadianceLife frames after it was stored, then fades out over as many again. The table was
 // cleared a band of rows a frame (every row once in 256 frames): the entries of a room just off screen, spread over the
 // table by their hash, dropped out one by one, and its reflection went blotched before it went to the world's light
-static const uint RadianceLife = 600;
+static const uint RadianceLife = 1200;
 
 uint RadianceTag(uint key)
 {
@@ -1032,9 +1035,10 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     float confidence = visible;
     float3 measured = shown * visible;
     if ((colorInputs & 1u) && (surface.level || surface.prop) && !(skip & SkipRadianceCache)) {
-        const float3 cellPosition = world / 6;
+        const float cellStep = reflection ? 4.0 : 6.0;
+        const float3 cellPosition = world / cellStep;
         const int3 cell = int3(round(cellPosition));
-        const uint key = RadianceKey(cell, surface);
+        const uint key = RadianceKey(cell, surface, -ray.Direction);
         // The reflections' table keeps the light falling on a cell (the screen's colour over the hit's own albedo), not
         // the colour: read back times the albedo where the ray lands, a reflection off screen keeps its texture. As
         // colour, a 6-unit cell gave whole patches one flat tone and a mirror-like partition showed a smear
@@ -1066,7 +1070,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
                 int3 across = 0;
                 across[a] = offset[a] >= 0 ? 1 : -1;
                 const float w = centreWeight / max(1 - toward[a], 1e-3) * toward[a];
-                const float fresh = w > 0.01 ? ReadRadiance(RadianceKey(cell + across, surface), table, value) * w : 0;
+                const float fresh = w > 0.01 ? ReadRadiance(RadianceKey(cell + across, surface, -ray.Direction), table, value) * w : 0;
                 if (fresh > 0) {
                     cached += value * fresh;
                     found += fresh;
@@ -1421,12 +1425,12 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const bool onScene = hit >= 0 && abs(hit - distance) < max(4.0, 0.03 * distance);
     const float3 surface = onScene ? eye + forward * hit : position;
     if (observeRadiance && (primary.level || primary.prop) && abs(hit - distance) <= max(2, 0.01 * distance)) {
-        const uint key = RadianceKey(int3(round(surface / 6)), primary);
-        if (wantBounce) StoreRadiance(key, SceneLight(pixel, false), 0);
+        if (wantBounce) StoreRadiance(RadianceKey(int3(round(surface / 6.0)), primary, normal), SceneLight(pixel, false), 0);
         // Over the albedo as the reflection hits store it (479ac81): stored as the colour, a cell last seen directly read
         // back times the albedo again, three to five times too dark, and a room off screen came out blotched (cells a
         // reflection had stored beside cells seen directly), then dark
-        if (wantReflection) StoreRadiance(key, min(SceneLight(pixel, true) / CacheAlbedo(primary), 64.0), 1);
+        if (wantReflection) StoreRadiance(RadianceKey(int3(round(surface / 4.0)), primary, normal),
+            min(SceneLight(pixel, true) / CacheAlbedo(primary), 64.0), 1);
     }
 
     const float3 tangentSeed = abs(normal.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
