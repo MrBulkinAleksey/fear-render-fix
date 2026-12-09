@@ -87,6 +87,7 @@ public:
     }
 
     bool Posted() const { return posted_; }
+    HANDLE ProcessHandle() const { return process_; }
 
     // Waits for the answer to the posted request; false if it failed, the helper exited or the wait timed out
     bool Collect(DWORD timeoutMs)

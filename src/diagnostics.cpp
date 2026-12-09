@@ -4479,6 +4479,9 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         shared.height = live.height;
         shared.outputWidth = outputWidth;
         shared.outputHeight = outputHeight;
+        shared.configureFlags = live.bridge->IsWine() ? fsr_link::ConfigureWine : 0u;
+        if (live.bridge->PrepareGameFence(shared, live.helper.ProcessHandle()))
+            shared.configureFlags |= fsr_link::ConfigureGameFence;
         if (!live.helper.Call(fsr_link::Command::Configure, 10000)) {
             LiveFail("configure", live.helper.failure, static_cast<long>(live.helper.error), live.helper.Message());
             return false;
@@ -4488,7 +4491,8 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
             return false;
         }
         live.reset = true;
-        Log("status stage=fsr-configured width=%u height=%u output=%ux%u", live.width, live.height, outputWidth, outputHeight);
+        Log("status stage=fsr-configured width=%u height=%u output=%ux%u wine=%d cpu_sync=%d",
+            live.width, live.height, outputWidth, outputHeight, live.bridge->IsWine(), live.bridge->WaitOnCpu());
     }
     return true;
 }
@@ -4739,13 +4743,16 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     if (diffuseOnly) {
         if (!live.helper.Call(fsr_link::Command::TraceDiffuse, 2000)) {
             LiveFail("trace-diffuse", live.helper.failure, static_cast<long>(live.helper.error), live.helper.Message());
-        } else if (shared.diffuseReady) {
-            diffuse.occlusion = rtOcclusion;
-            diffuse.bounce = rtBounced;
-            static bool reported = false;
-            if (!reported) {
-                Log("status stage=rt-current-diffuse bounce=%d occlusion=%d", rtBounced != nullptr, rtOcclusion != nullptr);
-                reported = true;
+        } else {
+            if (live.bridge->WaitOnCpu()) live.bridge->FinishOutput();
+            if (shared.diffuseReady) {
+                diffuse.occlusion = rtOcclusion;
+                diffuse.bounce = rtBounced;
+                static bool reported = false;
+                if (!reported) {
+                    Log("status stage=rt-current-diffuse bounce=%d occlusion=%d", rtBounced != nullptr, rtOcclusion != nullptr);
+                    reported = true;
+                }
             }
         }
         LARGE_INTEGER end{};
@@ -4753,7 +4760,18 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
         if (live.frequency.QuadPart) diffuse.cpuMs = double(end.QuadPart - start.QuadPart) * 1000.0 / double(live.frequency.QuadPart);
         return;
     }
-    if (!live.helper.Post(fsr_link::Command::Evaluate)) {
+    if (live.bridge->WaitOnCpu()) {
+        if (!live.helper.Call(fsr_link::Command::Evaluate, 10000)) {
+            LiveFail("evaluate", live.helper.failure, static_cast<long>(live.helper.error), live.helper.Message());
+            return;
+        }
+        if (!live.bridge->FinishOutput()) {
+            static unsigned reported = 0;
+            if (reported++ < 5) Log("error stage=fsr-output reason=%s code=%d", live.bridge->failure, live.bridge->result);
+            live.reset = true;
+            return;
+        }
+    } else if (!live.helper.Post(fsr_link::Command::Evaluate)) {
         LiveFail("evaluate", live.helper.failure, static_cast<long>(live.helper.error));
         return;
     }

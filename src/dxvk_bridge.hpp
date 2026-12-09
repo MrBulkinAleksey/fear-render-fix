@@ -57,6 +57,7 @@ struct Vulkan {
     PFN_vkCreateSemaphore vkCreateSemaphore = nullptr;
     PFN_vkDestroySemaphore vkDestroySemaphore = nullptr;
     PFN_vkImportSemaphoreWin32HandleKHR vkImportSemaphoreWin32HandleKHR = nullptr;
+    PFN_vkGetSemaphoreWin32HandleKHR vkGetSemaphoreWin32HandleKHR = nullptr;
     PFN_vkSignalSemaphore vkSignalSemaphore = nullptr;
     PFN_vkCreateCommandPool vkCreateCommandPool = nullptr;
     PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers = nullptr;
@@ -70,9 +71,10 @@ struct Vulkan {
     PFN_vkWaitForFences vkWaitForFences = nullptr;
     PFN_vkResetFences vkResetFences = nullptr;
 
-    bool Load(VkInstance instance, VkDevice device)
+    bool Load(VkInstance instance, VkDevice device, bool wine)
     {
-        const HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
+        HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
+        if (!loader) loader = GetModuleHandleW(L"winevulkan.dll");
         if (!loader) return false;
         vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
             reinterpret_cast<void*>(GetProcAddress(loader, "vkGetInstanceProcAddr")));
@@ -93,6 +95,7 @@ struct Vulkan {
         FEAR_VK_DEVICE(vkCreateSemaphore);
         FEAR_VK_DEVICE(vkDestroySemaphore);
         FEAR_VK_DEVICE(vkImportSemaphoreWin32HandleKHR);
+        FEAR_VK_DEVICE(vkGetSemaphoreWin32HandleKHR);
         FEAR_VK_DEVICE(vkSignalSemaphore);
         FEAR_VK_DEVICE(vkCreateCommandPool);
         FEAR_VK_DEVICE(vkAllocateCommandBuffers);
@@ -107,12 +110,14 @@ struct Vulkan {
         FEAR_VK_DEVICE(vkResetFences);
 #undef FEAR_VK_INSTANCE
 #undef FEAR_VK_DEVICE
-        // The external memory and semaphore functions exist only when DXVK enabled their extensions
-        return vkCreateImage && vkDestroyImage && vkGetImageMemoryRequirements && vkAllocateMemory && vkFreeMemory &&
-            vkBindImageMemory && vkGetMemoryWin32HandlePropertiesKHR && vkCreateSemaphore && vkDestroySemaphore &&
-            vkImportSemaphoreWin32HandleKHR && vkSignalSemaphore && vkCreateCommandPool && vkAllocateCommandBuffers &&
+        // On Windows DXVK, external memory properties and fence import are required. On Wine/Proton, opaque Win32
+        // memory handles do not use vkGetMemoryWin32HandlePropertiesKHR and fences are exported or CPU-synced.
+        const bool base = vkCreateImage && vkDestroyImage && vkGetImageMemoryRequirements && vkAllocateMemory && vkFreeMemory &&
+            vkBindImageMemory && vkCreateSemaphore && vkDestroySemaphore && vkCreateCommandPool && vkAllocateCommandBuffers &&
             vkBeginCommandBuffer && vkEndCommandBuffer && vkResetCommandBuffer && vkCmdPipelineBarrier && vkCmdCopyImage &&
             vkQueueSubmit && vkCreateFence && vkWaitForFences && vkResetFences;
+        if (!base) return false;
+        return wine || (vkGetMemoryWin32HandlePropertiesKHR && vkImportSemaphoreWin32HandleKHR && vkSignalSemaphore);
     }
 };
 
@@ -169,9 +174,16 @@ public:
     int result = 0;
     LUID luid{};
 
+    static bool DetectWine()
+    {
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return (ntdll && GetProcAddress(ntdll, "wine_get_version")) || GetModuleHandleW(L"winevulkan.dll") != nullptr;
+    }
+
     template <typename Device>
     bool Init(Device* d3d9)
     {
+        wine_ = DetectWine();
         if (FAILED(d3d9->lpVtbl->QueryInterface(d3d9, InteropDeviceId, reinterpret_cast<void**>(&interop_))) || !interop_) {
             interop_ = nullptr;
             return Fail("no-dxvk-interop");
@@ -180,7 +192,7 @@ public:
         uint32_t queueIndex = 0;
         interop_->GetSubmissionQueue(&queue_, &queueIndex, &queueFamily_);
         if (!instance_ || !physicalDevice_ || !device_ || !queue_) return Fail("no-vulkan-handles");
-        if (!vk_.Load(instance_, device_)) return Fail("vulkan-external-functions");
+        if (!vk_.Load(instance_, device_, wine_)) return Fail("vulkan-external-functions");
 
         VkPhysicalDeviceIDProperties id{};
         id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
@@ -214,15 +226,39 @@ public:
     }
 
     bool Ready() const { return images_[fsr_link::Output].image != VK_NULL_HANDLE; }
+    bool IsWine() const { return wine_; }
+    bool WaitOnCpu() const { return wine_ && !gameFence_; }
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     uint32_t OutputWidth() const { return outputWidth_; }
     uint32_t OutputHeight() const { return outputHeight_; }
 
+    // Wine/Proton: create two exportable timeline semaphores on DXVK's device and duplicate their handles into the
+    // helper before Configure. If unavailable, falls back to CPU sync.
+    bool PrepareGameFence(fsr_link::Shared& shared, HANDLE helperProcess)
+    {
+        DestroySemaphores();
+        shared.inputFenceHandle = 0;
+        shared.outputFenceHandle = 0;
+        if (!wine_ || !helperProcess || !vk_.vkGetSemaphoreWin32HandleKHR) return false;
+        if (!ExportSemaphore(inputSemaphore_, helperProcess, shared.inputFenceHandle) ||
+            !ExportSemaphore(outputSemaphore_, helperProcess, shared.outputFenceHandle)) {
+            DestroySemaphores();
+            shared.inputFenceHandle = 0;
+            shared.outputFenceHandle = 0;
+            return false;
+        }
+        return true;
+    }
+
     // The textures and fences of a Configure answer. The game owns the handles and closes them, imported or not.
     bool Import(fsr_link::Shared& shared, uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight)
     {
-        ReleaseImports();
+        // Release previous images (under Wine, keep the game semaphores PrepareGameFence just created if GameFence held)
+        ReleaseImages();
+        gameFence_ = wine_ && (shared.configureFlags & fsr_link::ConfigureGameFence) != 0;
+        if (!gameFence_) DestroySemaphores();
+
         bool ok = true;
         for (unsigned i = 0; i < fsr_link::TextureCount && ok; ++i) {
             // The occlusion and the bounce at half the render size, the reflections at the render size (fsr_server.hpp)
@@ -233,8 +269,10 @@ public:
                 shadows ? rt_link::ShadowHeight : output ? outputHeight : half ? (height + 1) / 2 : height,
                 lighting ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM);
         }
-        ok = ok && ImportFence(inputSemaphore_, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.inputFenceHandle))) &&
-            ImportFence(outputSemaphore_, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.outputFenceHandle)));
+        if (!wine_) {
+            ok = ok && ImportFence(inputSemaphore_, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.inputFenceHandle))) &&
+                ImportFence(outputSemaphore_, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.outputFenceHandle)));
+        }
         for (auto& handle : shared.textureHandles) {
             if (handle) CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)));
             handle = 0;
@@ -400,6 +438,25 @@ public:
             0, nullptr, barriers, give);
         vk_.vkEndCommandBuffer(output);
 
+        if (WaitOnCpu()) {
+            // Wine without shared semaphores: submit the input copies and wait on the CPU so the helper sees them,
+            // then FinishOutput submits the output copies once the helper has answered Evaluate.
+            VkSubmitInfo submit{};
+            submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &inputs;
+            interop_->LockSubmissionQueue();
+            const VkResult submitted = vk_.vkQueueSubmit(queue_, 1, &submit, slot.fence);
+            interop_->ReleaseSubmissionQueue();
+            if (!Check(submitted, "queue-submit-inputs")) return false;
+            const VkResult waited = vk_.vkWaitForFences(device_, 1, &slot.fence, VK_TRUE, 2000000000ull);
+            vk_.vkResetFences(device_, 1, &slot.fence);
+            if (!Check(waited, "wait-inputs")) return false;
+            pendingOutputSlot_ = slot_;
+            hasPendingOutput_ = true;
+            return true;
+        }
+
         // Two batches: the copies in and the input fence, then the wait for the helper and the copy out
         const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         VkTimelineSemaphoreSubmitInfo signalValue{}, waitValue{};
@@ -430,10 +487,28 @@ public:
         return true;
     }
 
+    // Wine CPU-sync: submit the output copy recorded by SubmitFrame once the helper has answered Evaluate.
+    bool FinishOutput()
+    {
+        if (!hasPendingOutput_) return true;
+        hasPendingOutput_ = false;
+        auto& slot = slots_[pendingOutputSlot_];
+        VkSubmitInfo submit{};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &slot.output;
+        interop_->LockSubmissionQueue();
+        const VkResult submitted = vk_.vkQueueSubmit(queue_, 1, &submit, slot.fence);
+        interop_->ReleaseSubmissionQueue();
+        if (!Check(submitted, "queue-submit-output")) return false;
+        slot.submitted = true;
+        return true;
+    }
+
     // The helper will not signal value any more: the copy that waits for it is let go from the CPU
     void SignalFromCpu(uint64_t value)
     {
-        if (!outputSemaphore_) return;
+        if (!outputSemaphore_ || !vk_.vkSignalSemaphore) return;
         VkSemaphoreSignalInfo signal{};
         signal.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
         signal.semaphore = outputSemaphore_;
@@ -443,21 +518,10 @@ public:
 
     void ReleaseImports()
     {
-        for (auto& slot : slots_) {
-            if (!slot.submitted) continue;
-            vk_.vkWaitForFences(device_, 1, &slot.fence, VK_TRUE, 2000000000ull);
-            vk_.vkResetFences(device_, 1, &slot.fence);
-            slot.submitted = false;
-        }
-        for (auto& image : images_) {
-            if (image.image) vk_.vkDestroyImage(device_, image.image, nullptr);
-            if (image.memory) vk_.vkFreeMemory(device_, image.memory, nullptr);
-            image = {};
-        }
-        for (auto* semaphore : {&inputSemaphore_, &outputSemaphore_}) {
-            if (*semaphore) vk_.vkDestroySemaphore(device_, *semaphore, nullptr);
-            *semaphore = VK_NULL_HANDLE;
-        }
+        ReleaseImages();
+        DestroySemaphores();
+        gameFence_ = false;
+        hasPendingOutput_ = false;
         width_ = height_ = outputWidth_ = outputHeight_ = 0;
     }
 
@@ -488,6 +552,64 @@ private:
     VkSemaphore inputSemaphore_ = VK_NULL_HANDLE;
     VkSemaphore outputSemaphore_ = VK_NULL_HANDLE;
     uint32_t width_ = 0, height_ = 0, outputWidth_ = 0, outputHeight_ = 0;
+    bool wine_ = false;
+    bool gameFence_ = false;
+    unsigned pendingOutputSlot_ = 0;
+    bool hasPendingOutput_ = false;
+
+    void ReleaseImages()
+    {
+        for (auto& slot : slots_) {
+            if (!slot.submitted) continue;
+            vk_.vkWaitForFences(device_, 1, &slot.fence, VK_TRUE, 2000000000ull);
+            vk_.vkResetFences(device_, 1, &slot.fence);
+            slot.submitted = false;
+        }
+        for (auto& image : images_) {
+            if (image.image) vk_.vkDestroyImage(device_, image.image, nullptr);
+            if (image.memory) vk_.vkFreeMemory(device_, image.memory, nullptr);
+            image = {};
+        }
+    }
+
+    void DestroySemaphores()
+    {
+        for (auto* semaphore : {&inputSemaphore_, &outputSemaphore_}) {
+            if (*semaphore) vk_.vkDestroySemaphore(device_, *semaphore, nullptr);
+            *semaphore = VK_NULL_HANDLE;
+        }
+    }
+
+    bool ExportSemaphore(VkSemaphore& semaphore, HANDLE helperProcess, uint64_t& target)
+    {
+        VkExportSemaphoreCreateInfo exportInfo{};
+        exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+        exportInfo.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        VkSemaphoreTypeCreateInfo type{};
+        type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+        type.pNext = &exportInfo;
+        type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        VkSemaphoreCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        info.pNext = &type;
+        if (vk_.vkCreateSemaphore(device_, &info, nullptr, &semaphore) != VK_SUCCESS) {
+            semaphore = VK_NULL_HANDLE;
+            return false;
+        }
+        HANDLE handle = nullptr;
+        VkSemaphoreGetWin32HandleInfoKHR get{};
+        get.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR;
+        get.semaphore = semaphore;
+        get.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        HANDLE duplicate = nullptr;
+        if (vk_.vkGetSemaphoreWin32HandleKHR(device_, &get, &handle) != VK_SUCCESS || !handle ||
+            !DuplicateHandle(GetCurrentProcess(), handle, helperProcess, &duplicate, 0, FALSE,
+                DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE)) {
+            return false;
+        }
+        target = reinterpret_cast<uintptr_t>(duplicate);
+        return true;
+    }
 
     bool Fail(const char* step, int code = 0)
     {
@@ -528,11 +650,12 @@ private:
         return slot;
     }
 
-    // A D3D12 resource handle of the helper, in the format of the D3D12 texture
+    // Windows: D3D12 resource handle. Wine/Proton: opaque Win32 handle with SAMPLED usage (matching vkd3d-proton).
     bool ImportImage(SharedImage& target, HANDLE handle, uint32_t width, uint32_t height, VkFormat format)
     {
         if (!handle) return Fail("import-missing-handle");
-        constexpr auto handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+        const auto handleType = wine_ ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
+                                      : VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
         VkExternalMemoryImageCreateInfo external{};
         external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
         external.handleTypes = handleType;
@@ -546,19 +669,23 @@ private:
         info.arrayLayers = 1;
         info.samples = VK_SAMPLE_COUNT_1_BIT;
         info.tiling = VK_IMAGE_TILING_OPTIMAL;
-        info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            (wine_ ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u);
         info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (!Check(vk_.vkCreateImage(device_, &info, nullptr, &target.image), "import-create-image")) return false;
 
         VkMemoryRequirements requirements{};
         vk_.vkGetImageMemoryRequirements(device_, target.image, &requirements);
-        VkMemoryWin32HandlePropertiesKHR handleProperties{};
-        handleProperties.sType = VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR;
-        if (!Check(vk_.vkGetMemoryWin32HandlePropertiesKHR(device_, handleType, handle, &handleProperties), "import-handle-properties")) {
-            return false;
+        uint32_t types = requirements.memoryTypeBits;
+        if (!wine_) {
+            VkMemoryWin32HandlePropertiesKHR handleProperties{};
+            handleProperties.sType = VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR;
+            if (!Check(vk_.vkGetMemoryWin32HandlePropertiesKHR(device_, handleType, handle, &handleProperties), "import-handle-properties")) {
+                return false;
+            }
+            types &= handleProperties.memoryTypeBits;
         }
-        const uint32_t types = requirements.memoryTypeBits & handleProperties.memoryTypeBits;
         VkPhysicalDeviceMemoryProperties memory{};
         vk_.vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memory);
         uint32_t typeIndex = UINT32_MAX;

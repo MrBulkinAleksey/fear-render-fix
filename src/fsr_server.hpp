@@ -197,6 +197,9 @@ private:
     ComPtr<ID3D12Fence> inputFence_;
     ComPtr<ID3D12Fence> outputFence_;
     ComPtr<ID3D12Resource> sharedTextures_[fsr_link::TextureCount];
+    ComPtr<ID3D12Resource> uavTextures_[fsr_link::TextureCount]; // Wine: private UAV targets copied to sharedTextures_
+    bool wine_ = false;
+    bool cpuSync_ = false;
     ComPtr<ID3D12Resource> color_, depth_, motion_, upscaled_;
     ComPtr<ID3D12Resource> reactive_; // FSR's reactive mask, kept in the unordered-access state
     std::uint32_t width_ = 0, height_ = 0, outputWidth_ = 0, outputHeight_ = 0;
@@ -479,6 +482,23 @@ private:
         return theirs;
     }
 
+    ID3D12Resource* WriteTarget(fsr_link::Texture texture) const
+    {
+        return (wine_ && uavTextures_[texture]) ? uavTextures_[texture].Get() : sharedTextures_[texture].Get();
+    }
+
+    void CopyFromUav(ID3D12GraphicsCommandList* list, fsr_link::Texture texture) const
+    {
+        if (!wine_ || !uavTextures_[texture] || !sharedTextures_[texture]) return;
+        D3D12_RESOURCE_BARRIER barriers[2];
+        Transition(barriers[0], uavTextures_[texture].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Transition(barriers[1], sharedTextures_[texture].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(2, barriers);
+        list->CopyResource(sharedTextures_[texture].Get(), uavTextures_[texture].Get());
+        for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        list->ResourceBarrier(2, barriers);
+    }
+
     void Configure()
     {
         const std::uint32_t width = shared_->width, height = shared_->height;
@@ -492,11 +512,35 @@ private:
         contextReady_ = false;
         hasPrevious_ = false;
         for (auto& texture : sharedTextures_) texture.Reset();
+        for (auto& texture : uavTextures_) texture.Reset();
         color_.Reset();
         depth_.Reset();
         motion_.Reset();
         upscaled_.Reset();
         width_ = height_ = outputWidth_ = outputHeight_ = 0;
+        wine_ = (shared_->configureFlags & fsr_link::ConfigureWine) != 0;
+        cpuSync_ = false;
+        if (wine_) {
+            inputFence_.Reset();
+            outputFence_.Reset();
+            HANDLE inHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared_->inputFenceHandle));
+            HANDLE outHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared_->outputFenceHandle));
+            shared_->inputFenceHandle = 0;
+            shared_->outputFenceHandle = 0;
+            bool opened = false;
+            if ((shared_->configureFlags & fsr_link::ConfigureGameFence) && inHandle && outHandle) {
+                opened = SUCCEEDED(device_->OpenSharedHandle(inHandle, IID_PPV_ARGS(inputFence_.GetAddressOf()))) &&
+                    SUCCEEDED(device_->OpenSharedHandle(outHandle, IID_PPV_ARGS(outputFence_.GetAddressOf())));
+            }
+            if (inHandle) CloseHandle(inHandle);
+            if (outHandle) CloseHandle(outHandle);
+            if (!opened) {
+                inputFence_.Reset();
+                outputFence_.Reset();
+                shared_->configureFlags &= ~fsr_link::ConfigureGameFence;
+                cpuSync_ = true;
+            }
+        }
 
         constexpr auto rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
         sharedTextures_[fsr_link::Color] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
@@ -507,13 +551,15 @@ private:
         sharedTextures_[fsr_link::ReflectionSource] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::NativeColor] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::AmbientColor] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
-        sharedTextures_[fsr_link::Output] = Texture2D(outputWidth, outputHeight, rgba, true, true, D3D12_RESOURCE_STATE_COMMON);
+        sharedTextures_[fsr_link::Output] = Texture2D(outputWidth, outputHeight, rgba, !wine_, true, D3D12_RESOURCE_STATE_COMMON);
+        if (wine_) uavTextures_[fsr_link::Output] = Texture2D(outputWidth, outputHeight, rgba, true, false, D3D12_RESOURCE_STATE_COMMON);
         // The occlusion and the bounce at half the render size, the reflections at the render size (rt_server.hpp Trace)
         for (auto texture : {fsr_link::Occlusion, fsr_link::Bounce, fsr_link::Reflection, fsr_link::LampShadows}) {
             const bool shadows = texture == fsr_link::LampShadows, full = texture == fsr_link::Reflection;
-            sharedTextures_[texture] = Texture2D(shadows ? rt_link::ShadowWidth : full ? width : (width + 1) / 2,
-                shadows ? rt_link::ShadowHeight : full ? height : (height + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, true, true,
-                D3D12_RESOURCE_STATE_COMMON);
+            const std::uint32_t w = shadows ? rt_link::ShadowWidth : full ? width : (width + 1) / 2;
+            const std::uint32_t h = shadows ? rt_link::ShadowHeight : full ? height : (height + 1) / 2;
+            sharedTextures_[texture] = Texture2D(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, !wine_, true, D3D12_RESOURCE_STATE_COMMON);
+            if (wine_) uavTextures_[texture] = Texture2D(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, false, D3D12_RESOURCE_STATE_COMMON);
         }
         constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         color_ = Texture2D(width, height, rgba, true, false, write);
@@ -534,7 +580,7 @@ private:
         Read(NullRead, nullptr, rgba);
         Read(NullRead2, nullptr, rgba);
         Read(NullRead3, nullptr, rgba);
-        Write(SharedOutputWrite, sharedTextures_[fsr_link::Output].Get(), rgba);
+        Write(SharedOutputWrite, WriteTarget(fsr_link::Output), rgba);
         Write(NullWrite1, nullptr, DXGI_FORMAT_R32_FLOAT);
         Write(NullWrite2, nullptr, DXGI_FORMAT_R32G32_FLOAT);
         Write(NullWrite3, nullptr, DXGI_FORMAT_R8_UNORM);
@@ -542,13 +588,16 @@ private:
         for (unsigned i = 0; i < fsr_link::TextureCount; ++i) {
             shared_->textureHandles[i] = reinterpret_cast<std::uintptr_t>(Share(sharedTextures_[i].Get()));
         }
-        shared_->inputFenceHandle = reinterpret_cast<std::uintptr_t>(Share(inputFence_.Get()));
-        shared_->outputFenceHandle = reinterpret_cast<std::uintptr_t>(Share(outputFence_.Get()));
+        if (!wine_) {
+            shared_->inputFenceHandle = reinterpret_cast<std::uintptr_t>(Share(inputFence_.Get()));
+            shared_->outputFenceHandle = reinterpret_cast<std::uintptr_t>(Share(outputFence_.Get()));
+        }
         width_ = width;
         height_ = height;
         outputWidth_ = outputWidth;
         outputHeight_ = outputHeight;
-        Log("Configured: render %ux%u, output %ux%u", width, height, outputWidth, outputHeight);
+        Log("Configured: render %ux%u, output %ux%u%s", width, height, outputWidth, outputHeight,
+            wine_ ? (cpuSync_ ? " (Wine, CPU sync)" : " (Wine, game fence)") : "");
     }
 
     static void Transition(D3D12_RESOURCE_BARRIER& barrier, ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
@@ -595,12 +644,13 @@ private:
     void SubmitList(std::uint64_t value)
     {
         Check(list_->Close(), "Close command list");
-        Check(queue_->Wait(inputFence_.Get(), value), "Wait for the game's input");
+        if (!cpuSync_) Check(queue_->Wait(inputFence_.Get(), value), "Wait for the game's input");
         ID3D12CommandList* lists[] = {list_.Get()};
         queue_->ExecuteCommandLists(1, lists);
-        Check(queue_->Signal(outputFence_.Get(), value), "Signal the output");
+        if (!cpuSync_) Check(queue_->Signal(outputFence_.Get(), value), "Signal the output");
         Check(queue_->Signal(localFence_.Get(), ++localValue_), "Signal the helper fence");
         slotValues_[slot_] = localValue_;
+        if (cpuSync_) WaitLocal(localValue_);
     }
 
     void LetGo(std::uint64_t value)
@@ -619,7 +669,7 @@ private:
         ++statsPassthrough_;
         auto* list = BeginList();
         ID3D12Resource* sharedColor = sharedTextures_[fsr_link::Color].Get();
-        ID3D12Resource* sharedOutput = sharedTextures_[fsr_link::Output].Get();
+        ID3D12Resource* sharedOutput = WriteTarget(fsr_link::Output);
         D3D12_RESOURCE_BARRIER barriers[2];
         if (outputWidth_ == width_ && outputHeight_ == height_) {
             Transition(barriers[0], sharedColor, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -640,6 +690,7 @@ private:
         }
         for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
         list->ResourceBarrier(2, barriers);
+        CopyFromUav(list, fsr_link::Output);
         SubmitList(value);
     }
 
@@ -724,7 +775,7 @@ private:
         ID3D12Resource* sharedColor = sharedTextures_[fsr_link::Color].Get();
         ID3D12Resource* sharedDepth = sharedTextures_[fsr_link::PackedDepth].Get();
         ID3D12Resource* sharedMotion = sharedTextures_[fsr_link::ObjectMotion].Get();
-        ID3D12Resource* sharedOutput = sharedTextures_[fsr_link::Output].Get();
+        ID3D12Resource* sharedOutput = WriteTarget(fsr_link::Output);
         constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
         constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -810,10 +861,10 @@ private:
                     for (unsigned i = 0; i < 3; ++i) settings.previousEye[i] = static_cast<float>(eye[i] / eye[3]);
                 }
                 // The game's copies, in the common state between frames like the other shared textures
-                ID3D12Resource* gameOcclusion = rtForGame && rtView != 3 ? sharedTextures_[fsr_link::Occlusion].Get() : nullptr;
-                ID3D12Resource* gameBounce = bounceForGame && rtView != 3 ? sharedTextures_[fsr_link::Bounce].Get() : nullptr;
-                ID3D12Resource* gameReflection = reflectionForGame && rtView != 3 ? sharedTextures_[fsr_link::Reflection].Get() : nullptr;
-                ID3D12Resource* gameShadows = lampShadows ? sharedTextures_[fsr_link::LampShadows].Get() : nullptr;
+                ID3D12Resource* gameOcclusion = rtForGame && rtView != 3 ? WriteTarget(fsr_link::Occlusion) : nullptr;
+                ID3D12Resource* gameBounce = bounceForGame && rtView != 3 ? WriteTarget(fsr_link::Bounce) : nullptr;
+                ID3D12Resource* gameReflection = reflectionForGame && rtView != 3 ? WriteTarget(fsr_link::Reflection) : nullptr;
+                ID3D12Resource* gameShadows = lampShadows ? WriteTarget(fsr_link::LampShadows) : nullptr;
                 ID3D12Resource* reflectionNormals = settings.reflection && (shared_->rtView & fsr_link::RtReflectionNormals)
                     ? sharedTextures_[fsr_link::ReflectionNormals].Get() : nullptr;
                 ID3D12Resource* reflectionSpecular = reflectionNormals ? sharedTextures_[fsr_link::ReflectionSpecular].Get() : nullptr;
@@ -845,6 +896,12 @@ private:
             for (unsigned i = 0; i < handed; ++i)
                 std::swap(handOver[i].Transition.StateBefore, handOver[i].Transition.StateAfter);
             if (handed) list->ResourceBarrier(handed, handOver);
+            if (wine_ && traced) {
+                if (rtForGame && rtView != 3) CopyFromUav(list, fsr_link::Occlusion);
+                if (bounceForGame && rtView != 3) CopyFromUav(list, fsr_link::Bounce);
+                if (reflectionForGame && rtView != 3) CopyFromUav(list, fsr_link::Reflection);
+                if (lampShadows) CopyFromUav(list, fsr_link::LampShadows);
+            }
         }
 
         if (diffuseOnly) {
@@ -884,6 +941,7 @@ private:
         Transition(barriers[0], upscaled_.Get(), read, write);
         Transition(barriers[1], sharedOutput, write, common);
         list->ResourceBarrier(2, barriers);
+        CopyFromUav(list, fsr_link::Output);
         finishTiming();
         SubmitList(value);
         previous_ = camera;

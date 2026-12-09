@@ -16,7 +16,11 @@
 namespace fsr_link {
 
 constexpr std::uint32_t Magic = 0x314b4c46; // FLK1, little endian
-constexpr std::uint32_t Version = 19;
+constexpr std::uint32_t Version = 20;
+
+// Shared::configureFlags: set by the game before Configure, GameFence cleared by the helper if it falls back to CPU sync
+constexpr std::uint32_t ConfigureWine = 1u << 0;      // Wine/Proton: shared textures without UAV, opaque Win32 handles
+constexpr std::uint32_t ConfigureGameFence = 1u << 1; // Wine/Proton: fence handles are the game's exported timeline semaphores
 
 enum class Command : std::uint32_t { None, Configure, Evaluate, Shutdown, TraceDiffuse };
 enum class Status : std::uint32_t { Pending, Ok, Failed };
@@ -92,7 +96,7 @@ struct Shared {
     float bounceEmissive;          // Evaluate: the traced bounce's light from glowing surfaces, times this ([RayTracing]
                                    // BounceEmissive)
     float ambientScale;            // Evaluate: the rebuilt ambient at traced hits, times this ([RayTracing] AmbientScale)
-    std::uint32_t sharedPadding;
+    std::uint32_t configureFlags;  // Configure: ConfigureWine, ConfigureGameFence
 };
 
 // The same layout in the 32-bit plugin and the 64-bit helper
