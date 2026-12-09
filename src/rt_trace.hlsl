@@ -940,6 +940,10 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection,
         result += color;
         highlight += color * Highlight(normal, view, lights[chosen].position - world, spec);
     }
+    // Match lighting.fxh EvaluateDirectLight's hue-preserving specular rolloff so off-screen wall highlights in
+    // reflections do not glare far brighter than on-screen walls.
+    highlight *= 0.35;
+    highlight /= (1.0 + RadiancePeak(highlight) * 2.0);
     // Linear light, as the game's passes sum it: RebuiltLight brings it to the screen's scale
     return result * (albedo / 3.14159265) + highlight + fill * albedo;
 }
@@ -989,10 +993,10 @@ float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection
     // view direction so off-screen characters in reflections still receive lamp and fill light instead of going black.
     const float3 lampNormal = dot(surface.normal, surface.normal) > 0.5 ? surface.normal : view;
     if (wantLampLight != 0) rebuilt += LampRadiance(world, lampNormal, albedo, reflection, view, spec);
-    // On the screen's scale: the game's passes clip the linear sum at 1 and SceneLight reads a pixel back through
-    // UnpackHdr, whose expansion (x / (1.04 - x)) makes a mid tone up to three times its linear light. Compared linear
-    // against that, the rebuilt light needed a world light match of 2 to 8 that changed with the view
-    return ExpandLinear(rebuilt);
+    // On the screen's scale, expanding by peak (matching UnpackHdrHue) so warm off-screen highlights do not get a
+    // saturated orange rim when compressed back by peak on rough receivers.
+    const float3 clamped = saturate(rebuilt);
+    return clamped / (1.04 - RadiancePeak(clamped));
 }
 
 // A lamp's own fixture glows at its regular strength: the gain is for vending machines, screens and signs. The
