@@ -1083,7 +1083,9 @@ private:
                 boxDistance2 += outside * outside;
                 centerDistance2 += offset * offset;
             }
-            if (compact && boxDistance2 <= 16 * 16 && (mesh.emissiveSlot || centerDistance2 <= 20 * 20)) {
+            // Hanging pendant/saucer fixtures include their ceiling rod in the bbox, putting the bbox center 30-55 units
+            // above the bulb while the bulb still sits inside/within 16 units of the box.
+            if (compact && boxDistance2 <= 16 * 16 && (mesh.emissiveSlot || centerDistance2 <= 64 * 64)) {
                 fixture = true;
                 if (i < FixtureLights) {
                     mask &= ~(1u << i);
