@@ -4067,7 +4067,7 @@ std::string ShaderCtabNames(IDirect3DPixelShader9* shader)
             i += 1 + words;
             continue;
         }
-        const auto len = shader_bytecode::TokenLength(code, i);
+        const auto len = shader_bytecode::TokenLength(std::span<const DWORD>(code), i);
         if (!len) break;
         i += len;
     }
@@ -4075,7 +4075,7 @@ std::string ShaderCtabNames(IDirect3DPixelShader9* shader)
 }
 
 void LogSkyProbeDraw(IDirect3DDevice9* device, unsigned idx, IDirect3DPixelShader9* pixel,
-    const shader_bytecode::Metadata& pm, IDirect3DVertexShader9* vertex, const shader_bytecode::Metadata& vm)
+    const shader_bytecode::Metadata& pm, const shader_bytecode::Metadata& vm)
 {
     DWORD blend = 0, src = 0, dst = 0, zen = 0, zwrite = 0, zfunc = 0;
     IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend);
@@ -4122,7 +4122,7 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
         skyProbeRemaining = 24;
     }
     if (skyProbeRemaining > 0) {
-        LogSkyProbeDraw(device, 24 - skyProbeRemaining, pixel, metadata, vertex, vm);
+        LogSkyProbeDraw(device, 24 - skyProbeRemaining, pixel, metadata, vm);
         --skyProbeRemaining;
     }
     if (!isSky || !cloudsEnabled || cloudCoverage <= 0.0f || cloudOpacity <= 0.0f) return;
