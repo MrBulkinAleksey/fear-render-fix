@@ -4541,6 +4541,41 @@ void LiveSceneEnd(IDirect3DDevice9* device)
     ScaleAfterCopy(device, source);
 }
 
+// Full-screen post-processing (such as Slow-Mo blur/desaturation) draws into the back buffer with depth disabled
+// while sampling a render-target texture (the copied scene or a blur buffer). HUD draws only sample regular UI textures.
+bool SamplesRenderTarget(IDirect3DDevice9* device)
+{
+    std::uint16_t mask = 0;
+    IDirect3DPixelShader9* pixel = nullptr;
+    if (SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &pixel)) && pixel) {
+        mask = LookupShader(pixel).usedSamplers;
+        if (!mask) mask = 1u;
+    } else {
+        for (DWORD stage = 0; stage < 4; ++stage) {
+            DWORD colorOp = D3DTOP_DISABLE;
+            if (FAILED(IDirect3DDevice9_GetTextureStageState(device, stage, D3DTSS_COLOROP, &colorOp)) ||
+                colorOp == D3DTOP_DISABLE) break;
+            mask |= std::uint16_t(1u << stage);
+        }
+    }
+    for (DWORD slot = 0; slot < 16 && mask; ++slot, mask >>= 1) {
+        if (!(mask & 1u)) continue;
+        IDirect3DBaseTexture9* base = nullptr;
+        if (FAILED(IDirect3DDevice9_GetTexture(device, slot, &base)) || !base) continue;
+        bool isRt = false;
+        if (IDirect3DBaseTexture9_GetType(base) == D3DRTYPE_TEXTURE) {
+            D3DSURFACE_DESC desc{};
+            if (SUCCEEDED(IDirect3DTexture9_GetLevelDesc(reinterpret_cast<IDirect3DTexture9*>(base), 0, &desc)) &&
+                (desc.Usage & D3DUSAGE_RENDERTARGET)) {
+                isRt = true;
+            }
+        }
+        IDirect3DBaseTexture9_Release(base);
+        if (isRt) return true;
+    }
+    return false;
+}
+
 // A draw that starts the HUD: into the back buffer, without depth, in screen space or with a parallel projection
 bool HudStarts(IDirect3DDevice9* device)
 {
@@ -4549,6 +4584,7 @@ bool HudStarts(IDirect3DDevice9* device)
     const bool backBuffer = target == live.backBuffer;
     IDirect3DSurface9_Release(target);
     if (!backBuffer) return false;
+    bool hud = false;
     DWORD depth = 0;
     if (SUCCEEDED(IDirect3DDevice9_GetRenderState(device, D3DRS_ZENABLE, &depth)) && !depth) {
         // Keep a late translucent sky draw before FSR even when it tests no depth.
@@ -4557,22 +4593,27 @@ bool HudStarts(IDirect3DDevice9* device)
             if (SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &pixel)) && pixel &&
                 shader_bytecode::IsSkyMaterial(LookupShader(pixel))) return false;
         }
-        return true;
+        hud = true;
+    } else {
+        IDirect3DVertexShader9* vertexShader = nullptr;
+        if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertexShader))) return false;
+        if (vertexShader) {
+            const auto& vertex = LookupShader(vertexShader);
+            float clip[4][4]{};
+            hud = vertex.objectToClip >= 0 &&
+                SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToClip, &clip[0][0], 4)) &&
+                clip[3][0] == 0.0f && clip[3][1] == 0.0f && clip[3][2] == 0.0f;
+        } else {
+            DWORD fvf = 0;
+            D3DMATRIX projection{};
+            if (SUCCEEDED(IDirect3DDevice9_GetFVF(device, &fvf)) && (fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW)
+                hud = true;
+            else
+                hud = SUCCEEDED(IDirect3DDevice9_GetTransform(device, D3DTS_PROJECTION, &projection)) &&
+                    (projection.m[3][3] != 0.0f || projection.m[2][3] == 0.0f);
+        }
     }
-    IDirect3DVertexShader9* vertexShader = nullptr;
-    if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertexShader))) return false;
-    if (vertexShader) {
-        const auto& vertex = LookupShader(vertexShader);
-        float clip[4][4]{};
-        return vertex.objectToClip >= 0 &&
-            SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vertex.objectToClip, &clip[0][0], 4)) &&
-            clip[3][0] == 0.0f && clip[3][1] == 0.0f && clip[3][2] == 0.0f;
-    }
-    DWORD fvf = 0;
-    D3DMATRIX projection{};
-    if (SUCCEEDED(IDirect3DDevice9_GetFVF(device, &fvf)) && (fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW) return true;
-    return SUCCEEDED(IDirect3DDevice9_GetTransform(device, D3DTS_PROJECTION, &projection)) &&
-        (projection.m[3][3] != 0.0f || projection.m[2][3] == 0.0f);
+    return hud && !SamplesRenderTarget(device);
 }
 
 

@@ -56,6 +56,7 @@ struct Metadata {
     bool depthEncodeBA = false;
     bool nativeGBuffer = false; // pixel shader writes oC1 (world normal) natively without bytecode patching
     int samplerCount = 0;       // total sampler entries in CTAB (ShadowBlur has only sDepthMapSampler)
+    std::uint16_t usedSamplers = 0; // sampler slots declared in CTAB or dcl instructions
     bool sky = false;           // standalone sky.fx or skybox.fx
     bool skybox = false;        // standalone cubemap skybox.fx
     bool controlMap = false;    // sControlMapSampler (F.E.A.R.'s flat scrolling sky cloud layer)
@@ -111,6 +112,7 @@ inline void ReadConstants(std::span<const std::uint32_t> comment, Metadata& resu
         const auto slot = ReadValue<std::uint16_t>(entry + 6);
         const auto registerCount = ReadValue<std::uint16_t>(entry + 8);
         if (registerSet == 3 && slot < 16 && registerCount == 1) {
+            result.usedSamplers |= std::uint16_t(1u << slot);
             ++result.samplerCount;
             if (!std::strcmp(name, "sDepthMapSampler")) result.depthSampler = slot;
             if (!std::strcmp(name, "sDiffuseMapSampler")) result.diffuseSampler = slot;
@@ -270,6 +272,12 @@ inline Metadata Inspect(std::span<const std::uint32_t> shader)
             }
         } else {
             const auto opcode = token & 0xffff;
+            if (type == 0xffff && opcode == 0x1f && length >= 3) {
+                const auto dest = shader[offset + 2];
+                const auto regType = ((dest >> 28) & 7u) | ((dest >> 8) & 0x18u);
+                if (regType == 10u && (dest & 0x7ffu) < 16u)
+                    result.usedSamplers |= std::uint16_t(1u << (dest & 0x7ffu));
+            }
             if (type == 0xffff && length >= 2 && opcode != 0 && opcode != 0x1f && opcode != 0x51 &&
                 opcode != 0x52 && opcode != 0x53) {
                 const auto dest = shader[offset + 1];
