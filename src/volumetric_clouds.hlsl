@@ -1,6 +1,6 @@
 // F.E.A.R. port of FusionFix's Clouds.fx. Linked after the native sky shader so that
 // the engine's sky geometry, alpha test, and depth test define exactly where it is visible.
-float3 RayX : register(c210);
+float4 RayX : register(c210); // .w = 1 when D3DRS_SRGBWRITEENABLE is active (linear output), 0 for sRGB output
 float3 RayY : register(c211);
 float3 RayZ : register(c212);
 float4 CloudSettings : register(c213); // wind in metres, nominal coverage, opacity, evolution
@@ -79,7 +79,7 @@ float4 VolumetricClouds(float4 sky : COLOR0, float2 pixel : VPOS) : COLOR0
 {
     const float3 screen = float3(pixel, 1.0);
     // F.E.A.R. is Y-up. The FusionFix cloud field is Z-up.
-    const float3 ray = normalize(float3(dot(screen, RayX), dot(screen, RayZ), dot(screen, RayY)));
+    const float3 ray = normalize(float3(dot(screen, RayX.xyz), dot(screen, RayZ), dot(screen, RayY)));
     if (ray.z <= 0.04)
         return sky;
 
@@ -142,10 +142,11 @@ float4 VolumetricClouds(float4 sky : COLOR0, float2 pixel : VPOS) : COLOR0
 
     const float cover = 1.0 - transmittance;
     // Use the map sky's color as the illumination input in place of GTA IV's weather and timecycle, with a subtle
-    // moonlit floor (in linear space for SRGBWriteEnable=true skybox) so pitch-black starry skies still show moody
-    // night clouds without turning pale grey.
+    // moonlit floor matched to the sky pass's color space (linear for SRGBWriteEnable=true skybox, sRGB for sky.fx)
+    // so pitch-black starry skies show the same moody night clouds as cubemap skies.
     const float skyLuma = dot(sky.rgb, float3(0.2126, 0.7152, 0.0722));
-    const float3 lit = max(lerp(skyLuma.xxx, sky.rgb, 0.32) * 1.8, float3(0.008, 0.010, 0.014));
+    const float3 nightFloor = RayX.w > 0.5 ? float3(0.008, 0.010, 0.014) : float3(0.09, 0.10, 0.12);
+    const float3 lit = max(lerp(skyLuma.xxx, sky.rgb, 0.32) * 1.8, nightFloor);
     const float3 shade = lit * 0.55;
     const float lobe2 = exp(2.0 * (cosTheta - 1.0));
     const float lobe4 = lobe2 * lobe2;

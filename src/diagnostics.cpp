@@ -4161,6 +4161,9 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
     const float seconds = cloudFrameTime > start ? float(double(cloudFrameTime - start) * 0.001) : 0.0f;
     constants[3] = {4200.0f + seconds * 35.0f, cloudCoverage, cloudOpacity, 0.53f + seconds * 0.0015f};
     const bool cube = shader_bytecode::IsSkyboxMaterial(metadata);
+    DWORD srgbWrite = 0;
+    IDirect3DDevice9_GetRenderState(device, D3DRS_SRGBWRITEENABLE, &srgbWrite);
+    constants[0][3] = srgbWrite ? 1.0f : 0.0f;
     HRESULT result = S_OK;
     auto* patched = cloudResources.Get(device, pixel, cube, result);
     if (!patched) {

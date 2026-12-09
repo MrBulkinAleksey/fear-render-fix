@@ -1016,7 +1016,7 @@ float3 FixtureGlow(float3 world)
         const float dist = length(lights[i].position - world);
         if (dist >= 65.0) continue;
         const float w = smoothstep(65.0, 12.0, dist);
-        glow = max(glow, lights[i].color * (w * 1.8));
+        glow = max(glow, min(lights[i].color * (w * 0.55), 1.2));
     }
     return glow;
 }
@@ -1038,7 +1038,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
     float confidence = visible;
     float3 measured = shown * visible;
     if ((colorInputs & 1u) && (surface.level || surface.prop) && !(skip & SkipRadianceCache)) {
-        const float cellStep = reflection ? 4.0 : 6.0;
+        const float cellStep = reflection ? 2.0 : 6.0;
         const float3 cellPosition = world / cellStep;
         const int3 cell = int3(round(cellPosition));
         const uint key = RadianceKey(cell, surface, -ray.Direction);
@@ -1432,7 +1432,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         // Over the albedo as the reflection hits store it (479ac81): stored as the colour, a cell last seen directly read
         // back times the albedo again, three to five times too dark, and a room off screen came out blotched (cells a
         // reflection had stored beside cells seen directly), then dark
-        if (wantReflection) StoreRadiance(RadianceKey(int3(round(surface / 4.0)), primary, normal),
+        if (wantReflection) StoreRadiance(RadianceKey(int3(round(surface / 2.0)), primary, normal),
             min(SceneLight(pixel, true) / CacheAlbedo(primary), 384.0), 1);
     }
 
