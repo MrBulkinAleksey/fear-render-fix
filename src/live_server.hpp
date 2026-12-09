@@ -55,6 +55,7 @@ inline std::atomic<int> temporalNoiseRequest = -1;
 inline std::atomic<int> objectMotionRequest = -1;
 inline std::atomic<int> detailRequest = -1;
 inline std::atomic<bool> detailPickRequest = false;
+inline std::atomic<bool> skyProbeRequest = false;
 inline std::atomic<int> bicubicRequest = -1;
 inline std::atomic<int> specularAntialiasRequest = -1; // thousandths
 // detail-tune: colour low, high, bumps low, high, floor, albedo, bumps, tiling; read by the render thread once ready
@@ -464,6 +465,9 @@ inline void Serve(SOCKET client)
             SendStatus(client, true);
         } else if (command == "detail-pick") {
             detailPickRequest.store(true, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command == "sky-probe") {
+            skyProbeRequest.store(true, std::memory_order_relaxed);
             SendStatus(client, true);
         } else if (command == "bicubic on" || command == "bicubic off") {
             bicubicRequest.store(command == "bicubic on" ? 1 : 0, std::memory_order_relaxed);

@@ -240,6 +240,9 @@ bool cloudsEnabled = true;
 float cloudCoverage = 0.4f;
 float cloudOpacity = 1.0f;
 ULONGLONG cloudFrameTime = 0;
+bool skyProbeFrame = false;
+bool skyProbeAutoDone = false;
+unsigned skyProbeRemaining = 0;
 vertex_jitter::Shaders vertexJitterShaders;
 temporal_noise::Shaders noiseShaders;
 detail_texture::Shaders detailShaders;
@@ -4029,15 +4032,80 @@ ContactDraw::ContactDraw(IDirect3DDevice9* device)
     }
 }
 
+std::string ShaderCtabNames(IDirect3DPixelShader9* shader)
+{
+    UINT size = 0;
+    if (!shader || FAILED(IDirect3DPixelShader9_GetFunction(shader, nullptr, &size)) || size < 32 || size > 65536 || (size % 4))
+        return {};
+    std::vector<DWORD> code(size / 4);
+    if (FAILED(IDirect3DPixelShader9_GetFunction(shader, code.data(), &size))) return {};
+    std::string out;
+    for (std::size_t i = 1; i + 1 < code.size();) {
+        const DWORD opcode = code[i] & 0xffffu;
+        if (opcode == D3DSIO_COMMENT) {
+            const std::size_t words = (code[i] >> 16) & 0x7fffu;
+            if (i + 1 + words > code.size()) break;
+            if (words > 8 && code[i + 1] == 0x42415443u) { // CTAB
+                const auto* table = reinterpret_cast<const char*>(code.data() + i + 2);
+                const std::size_t bytes = (words - 1) * 4;
+                std::uint32_t count = 0, offset = 0;
+                std::memcpy(&count, table + 12, 4);
+                std::memcpy(&offset, table + 16, 4);
+                if (offset >= 28 && offset <= bytes) {
+                    const std::uint32_t maxCount = std::uint32_t((bytes - offset) / 20);
+                    for (std::uint32_t k = 0; k < std::min(count, maxCount); ++k) {
+                        std::uint32_t nameOff = 0;
+                        std::memcpy(&nameOff, table + offset + k * 20, 4);
+                        if (nameOff < bytes && std::memchr(table + nameOff, '\0', bytes - nameOff)) {
+                            if (!out.empty()) out += ',';
+                            out += table + nameOff;
+                            if (out.size() > 160) break;
+                        }
+                    }
+                }
+            }
+            i += 1 + words;
+            continue;
+        }
+        const auto len = shader_bytecode::TokenLength(code, i);
+        if (!len) break;
+        i += len;
+    }
+    return out;
+}
+
+void LogSkyProbeDraw(IDirect3DDevice9* device, unsigned idx, IDirect3DPixelShader9* pixel,
+    const shader_bytecode::Metadata& pm, IDirect3DVertexShader9* vertex, const shader_bytecode::Metadata& vm)
+{
+    DWORD blend = 0, src = 0, dst = 0, zen = 0, zwrite = 0, zfunc = 0;
+    IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend);
+    IDirect3DDevice9_GetRenderState(device, D3DRS_SRCBLEND, &src);
+    IDirect3DDevice9_GetRenderState(device, D3DRS_DESTBLEND, &dst);
+    IDirect3DDevice9_GetRenderState(device, D3DRS_ZENABLE, &zen);
+    IDirect3DDevice9_GetRenderState(device, D3DRS_ZWRITEENABLE, &zwrite);
+    IDirect3DDevice9_GetRenderState(device, D3DRS_ZFUNC, &zfunc);
+    float m0[4]{};
+    if (vm.objectToClip >= 0) IDirect3DDevice9_GetVertexShaderConstantF(device, vm.objectToClip, m0, 1);
+    const std::string ctab = ShaderCtabNames(pixel);
+    Log("status stage=sky-probe idx=%u ps=0x%016llX vs=0x%016llX blend=%lu(%lu,%lu) z=%lu/%lu/%lu sky=%d/%d "
+        "m0=%.4f,%.4f,%.4f,%.4f ctab=%s",
+        idx, static_cast<unsigned long long>(pm.hash), static_cast<unsigned long long>(vm.hash),
+        static_cast<unsigned long>(blend), static_cast<unsigned long>(src), static_cast<unsigned long>(dst),
+        static_cast<unsigned long>(zen), static_cast<unsigned long>(zwrite), static_cast<unsigned long>(zfunc),
+        pm.sky ? 1 : 0, pm.skybox ? 1 : 0, m0[0], m0[1], m0[2], m0[3], ctab.c_str());
+}
+
 CloudDraw::CloudDraw(IDirect3DDevice9* device)
 {
-    if (!cloudsEnabled || cloudCoverage <= 0.0f || cloudOpacity <= 0.0f || live.evaluated) return;
+    if (live.evaluated) return;
     IDirect3DPixelShader9* pixel = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return;
     UseShaderTable(device);
     const auto& metadata = LookupShader(pixel);
     const std::uint64_t hash = metadata.hash;
-    if (!shader_bytecode::IsSkyMaterial(metadata) || !LiveBackBuffer(device)) return;
+    const bool isSky = shader_bytecode::IsSkyMaterial(metadata);
+    if (!isSky && skyProbeRemaining == 0) return;
+    if (!LiveBackBuffer(device)) return;
 
     IDirect3DSurface9* target = nullptr;
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return;
@@ -4047,7 +4115,19 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
 
     IDirect3DVertexShader9* vertex = nullptr;
     if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertex)) || !vertex) return;
-    const int transform = LookupShader(vertex).objectToClip;
+    const auto& vm = LookupShader(vertex);
+    if (isSky && (skyProbeFrame || !skyProbeAutoDone)) {
+        skyProbeFrame = false;
+        skyProbeAutoDone = true;
+        skyProbeRemaining = 24;
+    }
+    if (skyProbeRemaining > 0) {
+        LogSkyProbeDraw(device, 24 - skyProbeRemaining, pixel, metadata, vertex, vm);
+        --skyProbeRemaining;
+    }
+    if (!isSky || !cloudsEnabled || cloudCoverage <= 0.0f || cloudOpacity <= 0.0f) return;
+
+    const int transform = vm.objectToClip;
     float clip[4][4]{};
     D3DVIEWPORT9 viewport{};
     if (transform < 0 || FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, transform, clip[0], 4)) ||
@@ -4625,6 +4705,8 @@ void LiveEndFrame(bool togglePressed)
 {
     FinishPick();
     if (live_server::detailPickRequest.exchange(false, std::memory_order_relaxed)) pickFrame = true;
+    if (live_server::skyProbeRequest.exchange(false, std::memory_order_relaxed)) skyProbeFrame = true;
+    skyProbeRemaining = 0;
     int requested = live_server::fsrRequest.exchange(-1, std::memory_order_relaxed);
     if (togglePressed) requested = live.enabled ? 0 : 1;
     if (requested >= 0 && bool(requested) != live.enabled) {
