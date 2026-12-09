@@ -66,7 +66,13 @@ float3 EvaluateDirectLight( float3 N, float3 V, float3 L, float3 lightColor, flo
     float roughness = DirectRoughness( specTex.rgb, specTex.a, maxPower );
     float3 diff = albedo * ( 1.0 / FEAR_PI );
     float3 spec = EvaluateGGXSpecular( N, V, L, F0, roughness );
-    return ( diff + spec ) * ( lightColor * NdotL );
+    float3 light = lightColor * NdotL;
+    // Hue-preserving soft rolloff on direct specular so bright nearby point lamps do not clip into huge flat white
+    // ovals on glossy walls/panels and overpower the actual DXR fixture reflection.
+    float3 specLight = spec * light * 0.55;
+    float specPeak = max( specLight.r, max( specLight.g, specLight.b ) );
+    specLight /= ( 1.0 + specPeak * 0.90 );
+    return diff * light + specLight;
 }
 
 float3 EvaluateDirectLight( float3 N, float3 V, float3 L, float3 lightColor, float3 albedo, float4 specTex ) {
