@@ -71,20 +71,24 @@ struct Vulkan {
     PFN_vkWaitForFences vkWaitForFences = nullptr;
     PFN_vkResetFences vkResetFences = nullptr;
 
-    bool Load(VkInstance instance, VkDevice device, bool wine)
+    bool LoadFrom(HMODULE loader, VkInstance instance, VkDevice device, bool wine, int& failCode)
     {
-        HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
-        if (!loader) loader = GetModuleHandleW(L"winevulkan.dll");
-        if (!loader) return false;
+        if (!loader) { failCode = 1; return false; }
         vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
             reinterpret_cast<void*>(GetProcAddress(loader, "vkGetInstanceProcAddr")));
-        if (!vkGetInstanceProcAddr) return false;
+        if (!vkGetInstanceProcAddr) { failCode = 2; return false; }
 #define FEAR_VK_INSTANCE(name) name = reinterpret_cast<PFN_##name>(vkGetInstanceProcAddr(instance, #name))
 #define FEAR_VK_DEVICE(name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name))
         FEAR_VK_INSTANCE(vkGetDeviceProcAddr);
+        if (!vkGetDeviceProcAddr) { failCode = 3; return false; }
         FEAR_VK_INSTANCE(vkGetPhysicalDeviceProperties2);
+        if (!vkGetPhysicalDeviceProperties2) {
+            vkGetPhysicalDeviceProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+                vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2KHR"));
+        }
+        if (!vkGetPhysicalDeviceProperties2) { failCode = 4; return false; }
         FEAR_VK_INSTANCE(vkGetPhysicalDeviceMemoryProperties);
-        if (!vkGetDeviceProcAddr || !vkGetPhysicalDeviceProperties2 || !vkGetPhysicalDeviceMemoryProperties) return false;
+        if (!vkGetPhysicalDeviceMemoryProperties) { failCode = 5; return false; }
         FEAR_VK_DEVICE(vkCreateImage);
         FEAR_VK_DEVICE(vkDestroyImage);
         FEAR_VK_DEVICE(vkGetImageMemoryRequirements);
@@ -110,14 +114,39 @@ struct Vulkan {
         FEAR_VK_DEVICE(vkResetFences);
 #undef FEAR_VK_INSTANCE
 #undef FEAR_VK_DEVICE
-        // On Windows DXVK, external memory properties and fence import are required. On Wine/Proton, opaque Win32
-        // memory handles do not use vkGetMemoryWin32HandlePropertiesKHR and fences are exported or CPU-synced.
-        const bool base = vkCreateImage && vkDestroyImage && vkGetImageMemoryRequirements && vkAllocateMemory && vkFreeMemory &&
-            vkBindImageMemory && vkCreateSemaphore && vkDestroySemaphore && vkCreateCommandPool && vkAllocateCommandBuffers &&
-            vkBeginCommandBuffer && vkEndCommandBuffer && vkResetCommandBuffer && vkCmdPipelineBarrier && vkCmdCopyImage &&
-            vkQueueSubmit && vkCreateFence && vkWaitForFences && vkResetFences;
-        if (!base) return false;
-        return wine || (vkGetMemoryWin32HandlePropertiesKHR && vkImportSemaphoreWin32HandleKHR && vkSignalSemaphore);
+        const void* const core[] = {
+            reinterpret_cast<const void*>(vkCreateImage), reinterpret_cast<const void*>(vkDestroyImage),
+            reinterpret_cast<const void*>(vkGetImageMemoryRequirements), reinterpret_cast<const void*>(vkAllocateMemory),
+            reinterpret_cast<const void*>(vkFreeMemory), reinterpret_cast<const void*>(vkBindImageMemory),
+            reinterpret_cast<const void*>(vkCreateSemaphore), reinterpret_cast<const void*>(vkDestroySemaphore),
+            reinterpret_cast<const void*>(vkCreateCommandPool), reinterpret_cast<const void*>(vkAllocateCommandBuffers),
+            reinterpret_cast<const void*>(vkBeginCommandBuffer), reinterpret_cast<const void*>(vkEndCommandBuffer),
+            reinterpret_cast<const void*>(vkResetCommandBuffer), reinterpret_cast<const void*>(vkCmdPipelineBarrier),
+            reinterpret_cast<const void*>(vkCmdCopyImage), reinterpret_cast<const void*>(vkQueueSubmit),
+            reinterpret_cast<const void*>(vkCreateFence), reinterpret_cast<const void*>(vkWaitForFences),
+            reinterpret_cast<const void*>(vkResetFences),
+        };
+        for (int i = 0; i < static_cast<int>(sizeof(core) / sizeof(core[0])); ++i) {
+            if (!core[i]) { failCode = 100 + i; return false; }
+        }
+        if (!wine) {
+            if (!vkGetMemoryWin32HandlePropertiesKHR) { failCode = 200; return false; }
+            if (!vkImportSemaphoreWin32HandleKHR) { failCode = 201; return false; }
+            if (!vkSignalSemaphore) { failCode = 202; return false; }
+        }
+        failCode = 0;
+        return true;
+    }
+
+    bool Load(VkInstance instance, VkDevice device, bool wine, int& failCode)
+    {
+        const wchar_t* first = wine ? L"winevulkan.dll" : L"vulkan-1.dll";
+        const wchar_t* second = wine ? L"vulkan-1.dll" : L"winevulkan.dll";
+        int code1 = 0, code2 = 0;
+        if (LoadFrom(GetModuleHandleW(first), instance, device, wine, code1)) return true;
+        if (LoadFrom(GetModuleHandleW(second), instance, device, wine, code2)) return true;
+        failCode = (wine ? 1000000 : 0) + code1 * 1000 + code2;
+        return false;
     }
 };
 
@@ -192,7 +221,8 @@ public:
         uint32_t queueIndex = 0;
         interop_->GetSubmissionQueue(&queue_, &queueIndex, &queueFamily_);
         if (!instance_ || !physicalDevice_ || !device_ || !queue_) return Fail("no-vulkan-handles");
-        if (!vk_.Load(instance_, device_, wine_)) return Fail("vulkan-external-functions");
+        int loadCode = 0;
+        if (!vk_.Load(instance_, device_, wine_, loadCode)) return Fail("vulkan-external-functions", loadCode);
 
         VkPhysicalDeviceIDProperties id{};
         id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
