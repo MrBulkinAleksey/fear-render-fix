@@ -942,8 +942,8 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection,
     }
     // Match lighting.fxh EvaluateDirectLight's hue-preserving specular rolloff so off-screen wall highlights in
     // reflections do not glare far brighter than on-screen walls.
-    highlight *= 0.35;
-    highlight /= (1.0 + RadiancePeak(highlight) * 2.0);
+    highlight *= 0.15;
+    highlight /= (1.0 + RadiancePeak(highlight) * 1.2);
     // Linear light, as the game's passes sum it: RebuiltLight brings it to the screen's scale
     return result * (albedo / 3.14159265) + highlight + fill * albedo;
 }
@@ -985,8 +985,8 @@ float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection
             gloss = 0.15;
         }
         const float peak = max(level.r, max(level.g, level.b));
-        const float fromPower = clamp(rsqrt(max(64.0 * saturate(gloss), 1.0) * 0.5 + 1.0), 0.10, 0.90);
-        const float fromLevel = lerp(0.88, 0.16, saturate(peak * 2.0));
+        const float fromPower = clamp(rsqrt(max(64.0 * saturate(gloss), 1.0) + 1.0), 0.08, 0.85);
+        const float fromLevel = lerp(0.85, 0.14, saturate(peak * 2.0));
         spec = float4(min(level * level * 0.75, 0.70), max(fromPower, fromLevel));
     }
     // Skinned characters have no per-frame triangle normals (rt_server.hpp BuildPose): fall back to the incoming

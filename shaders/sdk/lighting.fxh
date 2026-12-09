@@ -33,9 +33,9 @@ float3 DirectSpecularF0( float3 specLevel ) {
 
 float DirectRoughness( float3 specular, float gloss, float maxPower ) {
     float expVal = max( maxPower * saturate( gloss ), 1.0 );
-    float fromPower = clamp( rsqrt( expVal * 0.5 + 1.0 ), 0.10, 0.90 );
+    float fromPower = clamp( rsqrt( expVal + 1.0 ), 0.08, 0.85 );
     float peak = max( specular.r, max( specular.g, specular.b ) );
-    float fromLevel = lerp( 0.88, 0.16, saturate( peak * 2.0 ) );
+    float fromLevel = lerp( 0.85, 0.14, saturate( peak * 2.0 ) );
     return max( fromPower, fromLevel );
 }
 
@@ -67,11 +67,10 @@ float3 EvaluateDirectLight( float3 N, float3 V, float3 L, float3 lightColor, flo
     float3 diff = albedo * ( 1.0 / FEAR_PI );
     float3 spec = EvaluateGGXSpecular( N, V, L, F0, roughness );
     float3 light = lightColor * NdotL;
-    // Hue-preserving soft rolloff on direct specular so bright nearby point lamps do not clip into huge flat white
-    // ovals on glossy walls/panels and overpower the actual DXR fixture reflection.
-    float3 specLight = spec * light * 0.35;
+    // Tighter linear scale + gentle peak cap preserves a crisp GGX falloff without flattening the peak into a wide smear.
+    float3 specLight = spec * light * 0.15;
     float specPeak = max( specLight.r, max( specLight.g, specLight.b ) );
-    specLight /= ( 1.0 + specPeak * 2.0 );
+    specLight /= ( 1.0 + specPeak * 1.2 );
     return diff * light + specLight;
 }
 
