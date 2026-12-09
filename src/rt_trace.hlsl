@@ -1108,18 +1108,31 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
         return measured;
     }
     if (readAmbient && visible > 0) {
-        // A prop may have a coloured panel without a separate emissive map. Use only its light already
-        // present before the additive passes. A coloured light cast by a lamp on the prop adds no bonus.
-        const float3 source = min(beforeLamps, shown);
+        // A coloured panel (vending machine, screen, sign) may be lit or drawn in additive passes after the ambient
+        // copy, leaving beforeLamps near zero while shown is bright and saturated. Check shown itself, gated by the
+        // hit's own diffuse albedo saturation when beforeLamps is dark so a coloured lamp on a grey wall adds no bonus.
+        const float3 source = shown;
         const float lowest = min(source.r, min(source.g, source.b));
         const float peak = RadiancePeak(source);
         const float saturation = (peak - lowest) / max(peak, 1e-4);
         const float satLow = surface.level ? 0.45 : 0.28;
         const float satHigh = surface.level ? 0.72 : 0.58;
-        const float chroma = smoothstep(satLow, satHigh, saturation) * smoothstep(0.004, 0.025, peak);
-        const float3 excess = max(source - lowest, 0);
-        const float3 tint = min(pow(excess, 0.65) * 0.65, 0.90) * chroma;
-        measured += tint * ((emissiveBoost - 1) * visible);
+        float chroma = smoothstep(satLow, satHigh, saturation) * smoothstep(0.004, 0.025, peak);
+        [branch] if (chroma > 0) {
+            const float3 amb = min(beforeLamps, shown);
+            const float ambPeak = RadiancePeak(amb);
+            const float ambSat = (ambPeak - min(amb.r, min(amb.g, amb.b))) / max(ambPeak, 1e-4);
+            const float fromAmbient = smoothstep(satLow, satHigh, ambSat) * smoothstep(0.004, 0.025, ambPeak);
+            if (fromAmbient < 1) {
+                const float3 baseColor = SampleMaterial(diffuse, 0, uv, true);
+                const float basePeak = RadiancePeak(baseColor);
+                const float baseSat = (basePeak - min(baseColor.r, min(baseColor.g, baseColor.b))) / max(basePeak, 1e-4);
+                chroma *= max(fromAmbient, smoothstep(0.35, 0.65, baseSat));
+            }
+            const float3 excess = max(source - lowest, 0);
+            const float3 tint = min(pow(excess, 0.65) * 0.65, 0.90) * chroma;
+            measured += tint * ((emissiveBoost - 1) * visible);
+        }
     }
     if (confidence >= 0.999 && !emissive) return measured * falloff;
     const float emissionScale = reflection || !emissive ? 1 : EmissionGain(surface.fixture);
