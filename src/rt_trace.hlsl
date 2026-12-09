@@ -985,7 +985,10 @@ float3 RebuiltLight(HitSurface surface, float3 world, float2 uv, bool reflection
         const float fromLevel = lerp(0.88, 0.16, saturate(peak * 2.0));
         spec = float4(min(level * level * 0.75, 0.70), max(fromPower, fromLevel));
     }
-    if (wantLampLight != 0) rebuilt += LampRadiance(world, surface.normal, albedo, reflection, view, spec);
+    // Skinned characters have no per-frame triangle normals (rt_server.hpp BuildPose): fall back to the incoming
+    // view direction so off-screen characters in reflections still receive lamp and fill light instead of going black.
+    const float3 lampNormal = dot(surface.normal, surface.normal) > 0.5 ? surface.normal : view;
+    if (wantLampLight != 0) rebuilt += LampRadiance(world, lampNormal, albedo, reflection, view, spec);
     // On the screen's scale: the game's passes clip the linear sum at 1 and SceneLight reads a pixel back through
     // UnpackHdr, whose expansion (x / (1.04 - x)) makes a mid tone up to three times its linear light. Compared linear
     // against that, the rebuilt light needed a world light match of 2 to 8 that changed with the view
@@ -1007,16 +1010,21 @@ float3 CacheAlbedo(HitSurface surface)
     return max(diffuse && surface.material.z ? SampleMaterial(diffuse, 0, SurfaceUv(surface), true) : 0.18, 0.08);
 }
 
-float3 FixtureGlow(float3 world)
+float3 FixtureGlow(float3 world, float3 normal)
 {
+    const bool hasNormal = dot(normal, normal) > 0.5;
     float3 glow = 0;
     [loop]
     for (uint i = 0; i < lightCount; ++i) {
         if ((lights[i].flags & LightFill) || LampDark(lights[i])) continue;
-        const float dist = length(lights[i].position - world);
+        const float3 toLight = lights[i].position - world;
+        const float dist = length(toLight);
         if (dist >= 65.0) continue;
-        const float w = smoothstep(65.0, 12.0, dist);
-        glow = max(glow, min(lights[i].color * (w * 0.55), 1.2));
+        // Only the lamp-facing side of the fixture glows; the opaque shade/housing facing away stays dark.
+        const float facing = hasNormal ? saturate(dot(normal, toLight / max(dist, 1e-3))) : 1.0;
+        if (facing <= 0.05) continue;
+        const float w = smoothstep(65.0, 12.0, dist) * facing;
+        glow = max(glow, min(lights[i].color * (w * 0.22), 0.45));
     }
     return glow;
 }
@@ -1111,10 +1119,7 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
         const float3 rebuilt = RebuiltLight(surface, world, uv, reflection, -ray.Direction, albedo);
         AddGainSample(table, shown, rebuilt, albedo);
     }
-    if (reflection && confidence >= 0.999) {
-        if (surface.fixture && wantLampLight != 0) measured = max(measured, FixtureGlow(world));
-        return measured;
-    }
+    if (reflection && confidence >= 0.999) return measured;
     if (readAmbient && visible > 0) {
         // A coloured panel (vending machine, screen, sign) may be lit or drawn in additive passes after the ambient
         // copy, leaving beforeLamps near zero while shown is bright and saturated. Check shown itself, gated by the
@@ -1166,7 +1171,8 @@ float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit
             break;
         }
     }
-    if (reflection && surface.fixture && wantLampLight != 0) light = max(light, FixtureGlow(world));
+    if (reflection && surface.fixture && wantLampLight != 0 && confidence < 1)
+        light = max(light, FixtureGlow(world, surface.normal) * (1 - confidence));
     return reflection ? light : light * falloff;
 }
 
