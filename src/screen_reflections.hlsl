@@ -307,7 +307,7 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
         // Bring the peaks towards their LDR range as the receiver gets rougher, scaling RGB together.
         const float peak = max(radiance.r, max(radiance.g, radiance.b));
         const float ldrScale = min(1, CompressLinear(peak.xxx).r / max(peak, 1e-4));
-        radiance *= lerp(1, ldrScale, smoothstep(0.25, 0.50, roughness));
+        radiance *= lerp(1, ldrScale, smoothstep(0.50, 0.72, roughness));
     }
     float3 f0 = min(spec.rgb * spec.rgb * 0.55, 0.65);
     float grazing = 1 - saturate(dot(n, normalize(-p)));
