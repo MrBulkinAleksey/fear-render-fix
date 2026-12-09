@@ -4112,7 +4112,7 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
     const std::uint64_t hash = metadata.hash;
     const bool isSky = shader_bytecode::IsSkyMaterial(metadata);
     const bool checkSkip = skyCloudSkipWindow > 0;
-    if (!isSky && skyProbeRemaining == 0 && !checkSkip) return;
+    if (!isSky && !skyProbeFrame && skyProbeRemaining == 0 && !checkSkip) return;
     if (!LiveBackBuffer(device)) return;
 
     IDirect3DSurface9* target = nullptr;
@@ -4124,7 +4124,7 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
     IDirect3DVertexShader9* vertex = nullptr;
     if (FAILED(IDirect3DDevice9_GetVertexShader(device, &vertex)) || !vertex) return;
     const auto& vm = LookupShader(vertex);
-    if (isSky && (skyProbeFrame || !skyProbeAutoDone)) {
+    if (skyProbeFrame || (isSky && !skyProbeAutoDone)) {
         skyProbeFrame = false;
         skyProbeAutoDone = true;
         skyProbeRemaining = 24;
