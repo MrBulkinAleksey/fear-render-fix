@@ -13,8 +13,10 @@ HEADERS = (
     "api/include/ffx_api_types.h",
     "api/include/dx12/ffx_api_dx12.h",
     "upscalers/include/ffx_upscale.h",
+    "framegeneration/include/ffx_framegeneration.h",
+    "framegeneration/include/ffx_framegeneration_api_types.h",
 )
-RUNTIME = ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll")
+RUNTIME = ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll")
 
 
 def fetch(root: Path, name: str) -> Path:
@@ -58,7 +60,7 @@ def main() -> None:
     if not dxc:
         raise FileNotFoundError("dxc.exe from the Windows SDK is not on PATH")
     traced = []
-    for entry in ("Trace", "FillReflection", "Temporal", "Atrous", "Spatial", "Show", "MarkShadows", "ShadowMaps"):
+    for entry in ("Fog", "BuildGrid", "UpdateProbes", "Trace", "FillReflection", "Temporal", "Atrous", "Spatial", "Show", "MarkShadows", "ShadowMaps"):
         header = output / f"rt_{entry}.h"
         subprocess.run([dxc, "-nologo", "-T", "cs_6_5", "-E", entry, "-O3", "-WX", "-Vn", f"Rt{entry}Shader",
                         "-Fh", str(header), str(repo / "src/rt_trace.hlsl")], check=True)
@@ -68,7 +70,7 @@ def main() -> None:
     executable = output / "FEAR.FsrReplay.exe"
     subprocess.run([
         "cl", "/nologo", "/std:c++20", "/EHsc", "/O2", "/W4", "/utf-8", "/MT",
-        f"/I{sdk / 'api/include'}", f"/I{sdk / 'upscalers/include'}", f"/I{output}", f"/Fe:{executable}",
+        f"/I{sdk / 'api/include'}", f"/I{sdk / 'upscalers/include'}", f"/I{sdk / 'framegeneration/include'}", f"/I{output}", f"/Fe:{executable}",
         str(repo / "src/fsr_replay.cpp"), "/link", "d3d12.lib", "dxgi.lib",
     ], cwd=output, check=True)
 

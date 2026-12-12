@@ -8,6 +8,7 @@
 #include <ffx_api.h>
 #include <dx12/ffx_api_dx12.h>
 #include <ffx_upscale.h>
+#include <ffx_framegeneration.h>
 
 #include <algorithm>
 #include <array>
@@ -261,10 +262,14 @@ struct Upscaler {
     struct {
         PfnFfxCreateContext CreateContext = nullptr;
         PfnFfxDestroyContext DestroyContext = nullptr;
+        PfnFfxConfigure Configure = nullptr;
         PfnFfxQuery Query = nullptr;
         PfnFfxDispatch Dispatch = nullptr;
     } api;
-    ffxContext context = nullptr;
+    ffxContext context = nullptr, generation = nullptr;
+    bool generationFailed = false;
+    std::uint64_t lastGenerated = 0;
+    unsigned maxWidth = 0, maxHeight = 0;
 
     ~Upscaler()
     {
@@ -293,6 +298,7 @@ struct Upscaler {
         if (!module) Check(HRESULT_FROM_WIN32(GetLastError()), "Load amd_fidelityfx_loader_dx12.dll");
         LoadExport(api.CreateContext, "ffxCreateContext");
         LoadExport(api.DestroyContext, "ffxDestroyContext");
+        LoadExport(api.Configure, "ffxConfigure");
         LoadExport(api.Query, "ffxQuery");
         LoadExport(api.Dispatch, "ffxDispatch");
     }
@@ -334,7 +340,9 @@ struct Upscaler {
         ffxCreateContextDescUpscale create{};
         create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
         create.header.pNext = &backend.header;
-        create.flags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+        maxWidth = width;
+        maxHeight = height;
+        create.flags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE | FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
         if (infiniteDepth) create.flags |= FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
         create.maxRenderSize = {width, height};
         create.maxUpscaleSize = {outputWidth, outputHeight};
@@ -349,6 +357,10 @@ struct Upscaler {
 
     void Destroy()
     {
+        if (generation) api.DestroyContext(&generation, nullptr);
+        generation = nullptr;
+        generationFailed = false;
+        lastGenerated = 0;
         if (context) api.DestroyContext(&context, nullptr);
         context = nullptr;
     }
@@ -365,6 +377,8 @@ struct Upscaler {
         bool reset;
         float jitterX = 0, jitterY = 0; // render pixels the scene was shifted by, x right and y down
     };
+
+#include "fsr_generation.inl"
 
     // Color, depth and motion in the compute read state, output in the unordered access state
     // reactive, if given: FSR's reactive mask (R8, render size) in the unordered-access state

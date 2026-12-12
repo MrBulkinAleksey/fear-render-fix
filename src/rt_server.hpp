@@ -108,6 +108,8 @@ public:
         float reflectionFullRoughness = 0.6f; // the game's [Lighting] ScreenReflectionsFullRes
         float emissiveBoost = 4.0f;           // the game's [RayTracing] BounceEmissive
         float ambientScale = 3.14159265f;     // the game's [RayTracing] AmbientScale
+        unsigned quality = 2, effects = 0, budgetMs = 10;
+        float sky[4]{};
         bool fastReflections = false;         // the game's [RayTracing] FastReflections
         std::uint32_t skip = 0;               // live rt-skip: trace parts left out (rt_trace.hlsl Skip*)
     };
@@ -130,6 +132,7 @@ public:
         if (settings.reflection && (settings.occlusion || settings.bounce || (settings.view >= 1 && settings.view <= 4))) {
             auto diffuse = settings;
             diffuse.reflection = false;
+            diffuse.effects &= ~16u;
             const bool traced = Trace(list, depth, color, clipToWorld, width, height, diffuse, gameOcclusion, gameBounce,
                 nullptr, gameShadows, reflectionNormals, nativeColor, nullptr, nullptr, ambientColor);
             auto reflection = settings;
@@ -146,6 +149,10 @@ public:
             constexpr auto half4 = DXGI_FORMAT_R16G16B16A16_FLOAT;
             reflectionRaw_ = Texture(width, height, half4);
             reflectionGuide_ = Texture(width, height, half4);
+            reflectionMotion_ = Texture(width, height, half4);
+            fog_ = Texture((width + 3) / 4, (height + 3) / 4, half4);
+            WriteView(reflectionMotion_.Get(), half4, ReflectionMotion);
+            WriteView(fog_.Get(), half4, FogWrite);
             for (unsigned i = 0; i < 2; ++i) {
                 reflectionHistory_[i] = Texture(width, height, half4);
                 reflectionGeometry_[i] = Texture(width, height, half4);
@@ -276,6 +283,31 @@ public:
         constants.reflectionFullRoughness = settings.reflectionFullRoughness;
         constants.emissiveBoost = settings.emissiveBoost;
         constants.fastReflections = settings.fastReflections ? 1u : 0u;
+        constants.effects = settings.effects;
+        constants.sceneEpoch = epoch_;
+        if (settings.reflection && motionSerial_ != payloadSerial_) {
+            if (motionSerial_ + 1 == payloadSerial_) {
+                constants.motionCount = motionCount_;
+                std::memcpy(constants.motion, motion_, motionCount_ * sizeof(motion_[0]));
+            }
+            motionSerial_ = payloadSerial_;
+        }
+        std::copy_n(settings.sky, 4, constants.sky);
+        const float minimum[] = {0.85f, 0.45f, 0.f, 0.f};
+        budgetMs_ = float(settings.budgetMs);
+        const float pressure = std::max(minimum[settings.quality & 3], (settings.effects & 2) ? tier_ : 0.f);
+        constants.pressure = pressure;
+        if (settings.quality == 3 && pressure < 0.25f) constants.fastReflections = 0;
+        if (pressure >= 0.3f) {
+            constants.fastReflections = 1;
+            constants.reflectionFullRoughness = std::min(constants.reflectionFullRoughness, pressure >= 0.7f ? 0.18f : 0.35f);
+            const unsigned divisor = pressure >= 0.7f ? 4 : 2;
+            if (constants.rays) constants.rays = std::max(1u, constants.rays / divisor);
+            if (constants.bounceRays) constants.bounceRays = std::max(1u, constants.bounceRays / divisor);
+        }
+        // Reduce reflection work in lockstep with the active FSR rectangle.
+        if ((settings.effects & 128) && tier_ >= 0.8f && constants.reflectionNormalMode)
+            constants.reflectionFullRoughness = 0;
         constants.skip = settings.skip;
         constants.ambientScale = settings.ambientScale;
         constants.particleCount = settings.reflection ? activeParticleCount_ : 0;
@@ -320,6 +352,21 @@ public:
         };
         mark();
         const UINT groupsX = (traceWidth + 7) / 8, groupsY = (traceHeight + 7) / 8;
+        if ((constants.effects & 1) && constants.lightCount) {
+            list->SetPipelineState(grid_.Get());
+            list->Dispatch(32, 1, 1);
+            Barrier(list);
+        }
+        if ((constants.effects & 4) && settings.bounce && !settings.view) {
+            list->SetPipelineState(probes_.Get());
+            list->Dispatch(12, 1, 1);
+            Barrier(list);
+        }
+        if ((settings.effects & 16) && !settings.view) {
+            list->SetPipelineState(fogPass_.Get());
+            list->Dispatch((width + 31) / 32, (height + 31) / 32, 1);
+            Barrier(list);
+        }
         if (gameShadows) {
             // Only the atlas blocks this frame's visible surfaces look along (rt_trace.hlsl MarkShadows)
             list->SetPipelineState(markShadows_.Get());
@@ -356,7 +403,7 @@ public:
             // The bounce's a-trous passes (rt_trace.hlsl Atrous), each with its own constants; Spatial runs with the
             // last pass's, whose non-zero step tells it the bounce is filtered
             auto filter = constants;
-            for (std::uint32_t pass = 0; pass < 4; ++pass) {
+            for (std::uint32_t pass = 0; pass < (pressure >= 0.7f ? 2u : 4u); ++pass) {
                 filter.atrousStep = 1u << pass;
                 filter.atrousPass = pass;
                 Bind(list, filter);
@@ -405,6 +452,21 @@ public:
         std::memcpy(ticks, static_cast<const std::uint8_t*>(mapped) + range.Begin, sizeof(ticks));
         const D3D12_RANGE none{0, 0};
         timingReadback_->Unmap(0, &none);
+        if (ticks[TimingMarks - 1] > ticks[0]) {
+            const unsigned kind = mainCall ? 0 : 1;
+            const float ms = float(double(ticks[TimingMarks - 1] - ticks[0]) * 1000.0 / double(timingFrequency_));
+            costs_[kind] += 0.12f * (ms - costs_[kind]);
+            costSerial_[kind] = timingCall_;
+            const float total = costs_[kind] + (timingCall_ - costSerial_[1 - kind] <= 3 ? costs_[1 - kind] : 0.f);
+            if (total > budgetMs_ * 1.08f) load_ = std::min(1.f, load_ + 0.025f);
+            if (total < budgetMs_ * 0.85f) load_ = std::max(0.f, load_ - 0.008f);
+            // Separate thresholds for entering and leaving each tier. Adjacent frames
+            // should not oscillate between two sample counts or FSR rectangles.
+            if (load_ >= 0.8f) tier_ = 1.f;
+            else if (tier_ == 1.f && load_ < 0.63f) tier_ = 0.5f;
+            else if (tier_ == 0.f && load_ >= 0.4f) tier_ = 0.5f;
+            else if (load_ < 0.2f) tier_ = 0.f;
+        }
         auto& sums = timingSums_[mainCall ? 0 : 1];
         for (unsigned i = 0; i + 1 < TimingMarks; ++i)
             if (ticks[i + 1] >= ticks[i]) sums[i] += double(ticks[i + 1] - ticks[i]) * 1000.0 / double(timingFrequency_);
@@ -414,10 +476,11 @@ public:
             if (!timingCalls_[kind]) continue;
             const double n = timingCalls_[kind];
             const auto& sum = timingSums_[kind];
-            log_("Ray tracing GPU by pass over %u %s calls: lamp shadow maps %.3f ms, trace %.3f, temporal %.3f, a-trous %.3f, "
+            log_("Ray tracing GPU by pass over %u %s calls: lighting and shadow maps %.3f ms, trace %.3f, temporal %.3f, a-trous %.3f, "
                 "spatial %.3f", timingCalls_[kind], kind == 0 ? "main" : "diffuse-only", sum[0] / n, sum[1] / n, sum[2] / n,
                 sum[3] / n, sum[4] / n);
         }
+        log_("DXR budget %.1f ms, filtered times %.2f + %.2f ms, pressure %.2f", budgetMs_, costs_[0], costs_[1], load_);
         timingCalls_ = {};
         timingSums_ = {};
     }
@@ -452,6 +515,9 @@ public:
 
     // The last Trace's result over an output in the unordered-access state: view 1 the occlusion on its left half,
     // 2 on all of it, 3 the alignment check, 4 the bounce
+    ID3D12Resource* Fog() const { return fog_.Get(); }
+    float Pressure() const { return tier_; }
+
     void Show(ID3D12GraphicsCommandList* list, ID3D12Resource* output, std::uint32_t width, std::uint32_t height, std::uint32_t view)
     {
         if (!occlusion_ || !output) return;
@@ -490,6 +556,9 @@ public:
         if (!device_ || header.magic != rt_link::Magic || header.version != rt_link::Version || header.serial == header.seenSerial)
             return;
         const auto start = std::chrono::steady_clock::now();
+        // Only transforms can be superseded. Meshes, materials and textures may be sent just once.
+        if (built_ && header.epoch == epoch_ && !header.geometryBytes && !header.materialBytes && !header.textureBytes &&
+            slotValues_[slot_] > fence_->GetCompletedValue()) return;
         header.seenSerial = header.serial;
         if (header.epoch != epoch_) {
             // A level went: nothing of the old one may be built on or traced again. The last frame's FSR list, which
@@ -508,6 +577,9 @@ public:
             normalStaging_.clear();
             surfaceCount_ = 0;
             poseSurfaces_.clear();
+            previousPose_.clear();
+            load_ = tier_ = costs_[0] = costs_[1] = 0;
+            timingIssued_.fill(false);
             textureSlots_.clear();
             materialCopies_.clear();
             materialUpload_.clear();
@@ -605,6 +677,8 @@ public:
         std::array<std::uint32_t, rt_link::MaxInstances> tlasIndices;
         const auto emitterCount = std::min(header.emitterCount, rt_link::MaxEmitters);
         std::array<unsigned, FixtureLights> fixtureCounts{}, stripCounts{}, nearCounts{};
+        decltype(previousPose_) nextPose;
+        motionCount_ = 0;
         UINT placed = 0;
         for (std::uint32_t i = 0; i < count; ++i) {
             const auto found = blas_.find(records[i].geometry);
@@ -623,12 +697,23 @@ public:
             desc.InstanceContributionToHitGroupIndex = found->second.surface | levelFlag | propFlag |
                 (fixture ? rt_link::FixtureHit : 0u);
             // A pose placed is in use (a body at rest out of view keeps its last pose without sending it again)
-            if (found->second.dynamic) found->second.lastPose = payloadSerial_;
+            if (found->second.dynamic) {
+                found->second.lastPose = payloadSerial_;
+                auto& at = nextPose[records[i].geometry];
+                for (unsigned axis = 0; axis < 3; ++axis) at[axis] = desc.Transform[axis][3];
+                const auto old = previousPose_.find(records[i].geometry);
+                if (old != previousPose_.end() && motionCount_ < 256 && at != old->second) {
+                    auto& delta = motion_[motionCount_++];
+                    for (unsigned axis = 0; axis < 3; ++axis) delta[axis] = old->second[axis] - at[axis];
+                    delta[3] = float(placed);
+                }
+            }
             desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
             desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
             if (emitterCount && found->second.emissiveSlot) tlasIndices[i] = placed;
             descs[placed++] = desc;
         }
+        previousPose_.swap(nextPose);
         activeEmitterCount_ = 0;
         for (std::uint32_t i = 0; i < emitterCount; ++i) {
             auto emitter = header.emitters[i];
@@ -738,8 +823,12 @@ private:
         std::uint32_t skip; // live rt-skip: trace parts left out for a cost measurement
         float ambientScale; // the rebuilt ambient at hits, times this ([RayTracing] AmbientScale)
         std::uint32_t particleCount;
-        std::uint32_t particlePad[2];
+        std::uint32_t effects;
+        float pressure;
         rt_link::Particle particles[rt_link::MaxParticles];
+        float sky[4];
+        std::uint32_t sceneEpoch, motionCount, spare[2];
+        float motion[256][4];
     };
     static_assert(offsetof(TraceConstants, particles) % 16 == 0);
     static_assert(offsetof(TraceConstants, lights) == 20 * 16);
@@ -755,8 +844,9 @@ private:
     // then the lamp shadow atlas's block mask (rt_trace.hlsl MarkShadows): a frame number per 8x8 block and lamp
     static constexpr UINT64 ShadowMaskOffset = GainReportOffset + GainReportBytes;
     static constexpr UINT64 ShadowMaskBytes = UINT64(rt_link::ShadowWidth / 8) * (rt_link::ShadowHeight / 8) * rt_link::ShadowLights * 4;
-    static_assert(rt_link::ShadowLights == 4 && rt_link::ShadowFaceSize % 8 == 0);
-    static constexpr UINT64 LampStateBytes = ShadowMaskOffset + ShadowMaskBytes;
+    static_assert(rt_link::ShadowLights == 4 && rt_link::ShadowFaceSize == 1024); // rt_grid.hlsli
+    static constexpr UINT64 LampStateBytes = ShadowMaskOffset + ShadowMaskBytes +
+        2048 * 32 + 2048 * 6 * 32 + 2 * 65536 * 16; // grid, directional probes, two reservoir banks
     static constexpr unsigned ConstantStride = (sizeof(TraceConstants) + 255) & ~255u;
     static constexpr unsigned ConstantEntries = 64;
     static constexpr unsigned RadianceSide = 1024; // one table's side, as rt_trace.hlsl's world-space radiance cache
@@ -767,7 +857,7 @@ private:
         MaterialRead, NativeColorRead, ReflectionSpecularRead, ReflectionSourceRead, AmbientColorRead,
         OcclusionWrite, OutputWrite, RawWrite, HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce,
         ReflectionRaw, GameReflection, GameShadows, ReflectionRadiance, ReflectionGuide, ReflectionHistoryA, ReflectionHistoryB,
-        ReflectionGeometryA, ReflectionGeometryB, LampState, DescriptorCount };
+        ReflectionGeometryA, ReflectionGeometryB, LampState, ReflectionMotion, FogWrite, DescriptorCount };
     static constexpr unsigned ReadDescriptors = AmbientColorRead + 1;
 
     void CreateTracing()
@@ -800,6 +890,12 @@ private:
             "Create the ray tracing root signature");
         D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
         pipeline.pRootSignature = root_.Get();
+        pipeline.CS = {RtFogShader, sizeof(RtFogShader)};
+        Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(fogPass_.GetAddressOf())), "Volumetric light");
+        pipeline.CS = {RtBuildGridShader, sizeof(RtBuildGridShader)};
+        Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(grid_.GetAddressOf())), "Light grid");
+        pipeline.CS = {RtUpdateProbesShader, sizeof(RtUpdateProbesShader)};
+        Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(probes_.GetAddressOf())), "Probe update");
         pipeline.CS = {RtTraceShader, sizeof(RtTraceShader)};
         Check(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(trace_.GetAddressOf())), "Create the trace pipeline");
         pipeline.CS = {RtFillReflectionShader, sizeof(RtFillReflectionShader)};
@@ -837,7 +933,7 @@ private:
         WriteView(nullptr, DXGI_FORMAT_R16_FLOAT, RawWrite);
         for (auto index : {HistoryA, HistoryB, GameOcclusion, BounceRaw, BounceA, BounceB, GameBounce,
                 ReflectionRaw, GameReflection, GameShadows, ReflectionGuide, ReflectionHistoryA, ReflectionHistoryB,
-                ReflectionGeometryA, ReflectionGeometryB})
+                ReflectionGeometryA, ReflectionGeometryB, ReflectionMotion, FogWrite})
             WriteView(nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, index);
         heap.NumDescriptors = 1;
         heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
@@ -966,12 +1062,12 @@ private:
     }
 
     ComPtr<ID3D12RootSignature> root_;
-    ComPtr<ID3D12PipelineState> trace_, fillReflection_, temporal_, spatial_, show_, shadowMaps_, atrous_, markShadows_;
+    ComPtr<ID3D12PipelineState> fogPass_, grid_, probes_, trace_, fillReflection_, temporal_, spatial_, show_, shadowMaps_, atrous_, markShadows_;
     ComPtr<ID3D12DescriptorHeap> heap_;
     ComPtr<ID3D12DescriptorHeap> radianceClearHeap_;
     UINT descriptorSize_ = 0;
     ComPtr<ID3D12Resource> occlusion_, raw_, history_[2], bounceRaw_, bounce_[2], reflectionRaw_;
-    ComPtr<ID3D12Resource> reflectionGuide_, reflectionHistory_[2], reflectionGeometry_[2];
+    ComPtr<ID3D12Resource> reflectionGuide_, reflectionMotion_, fog_, reflectionHistory_[2], reflectionGeometry_[2];
     ComPtr<ID3D12Resource> constants_;
     ComPtr<ID3D12Resource> reflectionRadiance_;
     ComPtr<ID3D12Resource> lampState_, gainReadback_;
@@ -1000,6 +1096,10 @@ private:
     ID3D12Resource* reflectionSourceView_ = nullptr;
     ID3D12Resource* ambientColorView_ = nullptr;
 
+    std::unordered_map<std::uint64_t, std::array<float, 3>> previousPose_;
+    float motion_[256][4]{};
+    unsigned motionCount_ = 0;
+    std::uint64_t motionSerial_ = 0;
     std::uint64_t payloadSerial_ = 0;
     // Pass timing: marks before the lamp shadow maps, the trace, the temporal pass, the a-trous passes, the spatial
     // pass and after it
@@ -1008,6 +1108,8 @@ private:
     ComPtr<ID3D12Resource> timingReadback_;
     UINT64 timingFrequency_ = 0;
     bool timingTried_ = false;
+    float load_ = 0, tier_ = 0, budgetMs_ = 10, costs_[2]{};
+    unsigned costSerial_[2]{};
     unsigned timingCall_ = 0;
     std::array<bool, TimingRing> timingIssued_{}, timingMain_{};
     std::array<std::array<double, TimingMarks - 1>, 2> timingSums_{};

@@ -106,15 +106,15 @@ private:
         std::uint32_t objectMotion;
         float reactive;
         std::uint32_t specularSrgb;
-        std::uint32_t padding[3];
+        std::uint32_t fog, inputWidth, inputHeight;
     };
     static_assert(sizeof(PrepareConstants) == 28 * 4);
 
-    // Descriptor heap: the prepare pass reads 0-2 and writes 3-5, the finish pass reads 6-8 and writes 9-11
+    // Four consecutive SRVs and UAVs per table. Fog SRVs follow the command allocator ring.
     enum Descriptor : unsigned {
         SharedColorRead, SharedDepthRead, SharedMotionRead, SharedSpecularRead, ColorWrite, DepthWrite, MotionWrite,
         ReactiveWrite, UpscaledRead, NullRead, NullRead2, NullRead3, SharedOutputWrite, NullWrite1, NullWrite2, NullWrite3,
-        DescriptorCount
+        FogTable, DescriptorCount = FogTable + 4 * Slots
     };
 
     HANDLE mapping_, request_, response_, game_;
@@ -551,6 +551,10 @@ private:
         sharedTextures_[fsr_link::ReflectionSource] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::NativeColor] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
         sharedTextures_[fsr_link::AmbientColor] = Texture2D(width, height, rgba, false, true, D3D12_RESOURCE_STATE_COMMON);
+        if (outputWidth > width && outputHeight > height) {
+            sharedTextures_[fsr_link::Generated] = Texture2D(outputWidth, outputHeight, rgba, !wine_, true, D3D12_RESOURCE_STATE_COMMON);
+            if (wine_) uavTextures_[fsr_link::Generated] = Texture2D(outputWidth, outputHeight, rgba, true, false, D3D12_RESOURCE_STATE_COMMON);
+        }
         sharedTextures_[fsr_link::Output] = Texture2D(outputWidth, outputHeight, rgba, !wine_, true, D3D12_RESOURCE_STATE_COMMON);
         if (wine_) uavTextures_[fsr_link::Output] = Texture2D(outputWidth, outputHeight, rgba, true, false, D3D12_RESOURCE_STATE_COMMON);
         // The occlusion and the bounce at half the render size, the reflections at the render size (rt_server.hpp Trace)
@@ -580,13 +584,18 @@ private:
         Read(NullRead, nullptr, rgba);
         Read(NullRead2, nullptr, rgba);
         Read(NullRead3, nullptr, rgba);
+        for (unsigned i = 0; i < Slots; ++i) {
+            Read(Descriptor(FogTable + i * 4), upscaled_.Get(), rgba);
+            Read(Descriptor(FogTable + i * 4 + 2), nullptr, rgba);
+            Read(Descriptor(FogTable + i * 4 + 3), nullptr, rgba);
+        }
         Write(SharedOutputWrite, WriteTarget(fsr_link::Output), rgba);
         Write(NullWrite1, nullptr, DXGI_FORMAT_R32_FLOAT);
         Write(NullWrite2, nullptr, DXGI_FORMAT_R32G32_FLOAT);
         Write(NullWrite3, nullptr, DXGI_FORMAT_R8_UNORM);
 
         for (unsigned i = 0; i < fsr_link::TextureCount; ++i) {
-            shared_->textureHandles[i] = reinterpret_cast<std::uintptr_t>(Share(sharedTextures_[i].Get()));
+            shared_->textureHandles[i] = sharedTextures_[i] ? reinterpret_cast<std::uintptr_t>(Share(sharedTextures_[i].Get())) : 0;
         }
         if (!wine_) {
             shared_->inputFenceHandle = reinterpret_cast<std::uintptr_t>(Share(inputFence_.Get()));
@@ -707,6 +716,7 @@ private:
 
     void Evaluate(bool diffuseOnly)
     {
+        shared_->generated = 0;
         const auto start = std::chrono::steady_clock::now();
         const std::uint64_t value = shared_->fenceValue;
         const fsr_live::CameraConstants constants = shared_->camera;
@@ -735,6 +745,7 @@ private:
         }
         const bool infinite = camera.farPlane == 0;
         if (!contextReady_ || infinite != contextInfinite_) {
+            if (contextReady_) WaitIdle();
             upscaler_.Create(device_.Get(), width_, height_, outputWidth_, outputHeight_, infinite);
             contextReady_ = true;
             contextInfinite_ = infinite;
@@ -752,6 +763,8 @@ private:
         prepare.zIntercept = static_cast<float>(camera.zIntercept);
         prepare.clipScale = static_cast<float>(clipScale);
         prepare.hasPrevious = !diffuseOnly && !reset ? 1.0f : 0.0f;
+        prepare.inputWidth = width_;
+        prepare.inputHeight = height_;
         prepare.width = width_;
         prepare.height = height_;
         prepare.objectMotion = shared_->objectMotion != 0;
@@ -816,6 +829,7 @@ private:
         const bool bounceForGame = (shared_->rtView & fsr_link::RtBounceForGame) != 0;
         const bool reflectionForGame = (shared_->rtView & fsr_link::RtReflectionForGame) != 0;
         const bool lampShadows = (shared_->rtView & fsr_link::RtLampShadowsForGame) != 0;
+        const bool fog = !diffuseOnly && !rtView && (shared_->effects & 16) && (reflectionForGame || lampShadows);
         bool traced = false;
         if ((traceView || rtForGame || bounceForGame || reflectionForGame || lampShadows) && sceneView_ && scene_.Ready() &&
             reinterpret_cast<const rt_link::Header*>(sceneView_)->state == rt_link::State::Ready) {
@@ -834,12 +848,16 @@ private:
                 settings.reflection = reflectionForGame || rtView == 5;
                 settings.reflectionNormalsSrgb = (shared_->rtView & fsr_link::RtReflectionNormalsSrgb) != 0;
                 settings.reflectionFullRoughness = shared_->reflectionFullRoughness;
+                settings.quality = shared_->quality;
+                settings.effects = shared_->effects & (fog ? ~0u : ~16u);
+                settings.budgetMs = shared_->budgetMs;
+                std::copy_n(shared_->sky, 4, settings.sky);
                 settings.fastReflections = (shared_->rtView & fsr_link::RtFastReflections) != 0;
                 settings.skip = (shared_->rtView >> fsr_link::RtSkipShift) & fsr_link::RtSkipMask;
                 settings.emissiveBoost = std::isfinite(shared_->bounceEmissive) ? std::clamp(shared_->bounceEmissive, 0.0f, 64.0f) : 4.0f;
                 settings.ambientScale = std::isfinite(shared_->ambientScale) ? std::clamp(shared_->ambientScale, 0.0f, 64.0f) : 3.14159265f;
                 settings.lampLight = (shared_->rtView & fsr_link::RtLampLight) != 0;
-                if (lampShadows || settings.lampLight || settings.bounce) {
+                if (fog || lampShadows || settings.lampLight || settings.bounce || (settings.effects & 32)) {
                     const auto& header = *reinterpret_cast<const rt_link::Header*>(sceneView_);
                     settings.lightCount = std::min(header.lightCount, rt_link::MaxLights);
                     settings.shadowLightCount = std::min({header.shadowLightCount, settings.lightCount, rt_link::ShadowLights});
@@ -916,31 +934,77 @@ private:
             return;
         }
 
-        upscaler_.Dispatch(list, color_.Get(), depth_.Get(), motion_.Get(), upscaled_.Get(), reactive_.Get(),
-            {width_, height_, outputWidth_, outputHeight_, static_cast<float>(camera.nearPlane), static_cast<float>(camera.farPlane),
-                static_cast<float>(camera.verticalFov), frameTime > 0 && frameTime < 250 ? frameTime : 1000.0f / 60, sharpness, reset,
-                jitterX, jitterY});
+        // Repack the active FSR rectangle only after DXR has consumed full-size depth and colour.
+        if ((shared_->effects & 128) && !rtView && scene_.Pressure() >= 0.5f) {
+            unsigned numerator = scene_.Pressure() >= 0.8f ? 6 : 7;
+            prepare.inputWidth = std::max(1u, width_ * numerator / 8);
+            prepare.inputHeight = std::max(1u, height_ * numerator / 8);
+            Transition(barriers[0], sharedColor, common, read);
+            Transition(barriers[1], sharedDepth, common, read);
+            Transition(barriers[2], sharedMotion, common, read);
+            Transition(barriers[3], sharedSpecular, common, read);
+            Transition(barriers[4], color_.Get(), read, write);
+            Transition(barriers[5], depth_.Get(), read, write);
+            Transition(barriers[6], motion_.Get(), read, write);
+            list->ResourceBarrier(8, barriers);
+            list->SetDescriptorHeaps(1, heaps);
+            list->SetComputeRootSignature(rootSignature_.Get());
+            list->SetComputeRoot32BitConstants(0, sizeof(prepare) / 4, &prepare, 0);
+            list->SetComputeRootDescriptorTable(1, Gpu(SharedColorRead));
+            list->SetComputeRootDescriptorTable(2, Gpu(ColorWrite));
+            list->SetPipelineState(prepare_.Get());
+            list->Dispatch((prepare.inputWidth + 7) / 8, (prepare.inputHeight + 7) / 8, 1);
+            for (unsigned i = 0; i < 7; ++i) std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
+            list->ResourceBarrier(8, barriers);
+        }
+        const Upscaler::Frame inputFrame{prepare.inputWidth, prepare.inputHeight, outputWidth_, outputHeight_,
+            float(camera.nearPlane), float(camera.farPlane), float(camera.verticalFov),
+            frameTime > 0 && frameTime < 250 ? frameTime : 1000.0f / 60, sharpness, reset,
+            jitterX * prepare.inputWidth / width_, jitterY * prepare.inputHeight / height_};
+        upscaler_.Dispatch(list, color_.Get(), depth_.Get(), motion_.Get(), upscaled_.Get(), reactive_.Get(), inputFrame);
 
         Transition(barriers[0], upscaled_.Get(), write, read);
         Transition(barriers[1], sharedOutput, common, write);
         Transition(barriers[2], color_.Get(), read, write);
-        Transition(barriers[3], depth_.Get(), read, write);
-        Transition(barriers[4], motion_.Get(), read, write);
-        list->ResourceBarrier(5, barriers);
+        prepare.fog = fog && traced && scene_.Fog();
+        if (prepare.fog) {
+            Read(Descriptor(FogTable + slot_ * 4 + 1), scene_.Fog(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            Transition(barriers[3], scene_.Fog(), write, read);
+        }
+        list->ResourceBarrier(prepare.fog ? 4 : 3, barriers);
 
         // FSR set its own descriptor heap and root signature
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRootSignature(rootSignature_.Get());
         list->SetComputeRoot32BitConstants(0, sizeof(prepare) / 4, &prepare, 0);
-        list->SetComputeRootDescriptorTable(1, Gpu(UpscaledRead));
+        list->SetComputeRootDescriptorTable(1, Gpu(prepare.fog ? Descriptor(FogTable + slot_ * 4) : UpscaledRead));
         list->SetComputeRootDescriptorTable(2, Gpu(SharedOutputWrite));
         list->SetPipelineState(finish_.Get());
         list->Dispatch((outputWidth_ + 7) / 8, (outputHeight_ + 7) / 8, 1);
         if (rtView && (traced || reuseDiffuseView)) scene_.Show(list, sharedOutput, outputWidth_, outputHeight_, rtView);
 
+        const bool generate = !rtView && (shared_->effects & 256) && sharedTextures_[fsr_link::Generated];
+        if (generate) {
+            auto* generated = WriteTarget(fsr_link::Generated);
+            Transition(barriers[0], sharedOutput, write, read);
+            Transition(barriers[1], generated, common, write);
+            list->ResourceBarrier(2, barriers);
+            shared_->generated = upscaler_.Generate(device_.Get(), list, sharedOutput, depth_.Get(), motion_.Get(),
+                generated, inputFrame, camera, frames_ + 1);
+            if (upscaler_.lastGenerated != frames_ + 1) {
+                static unsigned warnings = 0;
+                if (warnings++ < 3) Log("Frame generation unavailable for this frame, presenting the real frame only");
+            }
+            Transition(barriers[0], generated, write, common);
+            list->ResourceBarrier(1, barriers);
+            if (shared_->generated) CopyFromUav(list, fsr_link::Generated);
+        }
         Transition(barriers[0], upscaled_.Get(), read, write);
-        Transition(barriers[1], sharedOutput, write, common);
-        list->ResourceBarrier(2, barriers);
+        Transition(barriers[1], sharedOutput, generate ? read : write, common);
+        Transition(barriers[2], depth_.Get(), read, write);
+        Transition(barriers[3], motion_.Get(), read, write);
+        if (prepare.fog) Transition(barriers[4], scene_.Fog(), read, write);
+        list->ResourceBarrier(prepare.fog ? 5 : 4, barriers);
         CopyFromUav(list, fsr_link::Output);
         finishTiming();
         SubmitList(value);

@@ -98,8 +98,13 @@ cbuffer Constants : register(b0)
     uint skip;                     // live rt-skip: parts of the trace left out to measure their cost (Skip*)
     float ambientScale;            // [RayTracing] AmbientScale: the rebuilt ambient times this
     uint particleCount;
-    uint2 particlePad;
+    uint effects;
+    float pressure;
     Particle particles[64];        // rt_link::MaxParticles
+    float4 skySettings;
+    uint sceneEpoch, motionCount;
+    uint2 spare;
+    float4 instanceMotion[256];
 };
 
 // rt-skip bits: each leaves one part of the trace out, for a cost measurement only (the image is wrong meanwhile)
@@ -149,6 +154,7 @@ RWTexture2D<float4> reflectionGeometryA : register(u17); // receiver normal, eye
 RWTexture2D<float4> reflectionGeometryB : register(u18);
 // Per registry slot 16 bytes: generation, frames judged dark, receivers counted this frame. Then a world light gain for
 // reflections and one for the bounce: the screen's and the rebuilt light summed this frame, and the gain.
+RWTexture2D<float4> reflectionMotion : register(u20);
 RWByteAddressBuffer lampState : register(u19);
 
 static const uint LampStateSlots = 1024;    // rt_link::LightSlots
@@ -255,9 +261,9 @@ float AlphaAt(uint firstWord, uint width, uint x, uint y)
 }
 
 // Filter before the comparison, as the depth shader does for wrapped diffuse maps.
-bool Solid(uint instance, uint primitive, float2 barycentrics)
+float MaskOpacity(uint instance, uint primitive, float2 barycentrics)
 {
-    if (instance == 0) return true;
+    if (instance == 0) return 1;
     const uint4 info = alphaInfo.Load4((instance - 1) * 16);
     const uint at = (info.x + primitive * 6) * 4;
     const float2 a = asfloat(alphaUv.Load2(at)), b = asfloat(alphaUv.Load2(at + 8)), c = asfloat(alphaUv.Load2(at + 16));
@@ -272,7 +278,8 @@ bool Solid(uint instance, uint primitive, float2 barycentrics)
     const uint nextY = y + 1 == height ? 0 : y + 1;
     const float top = lerp(AlphaAt(info.y, width, x, y), AlphaAt(info.y, width, nextX, y), weight.x);
     const float bottom = lerp(AlphaAt(info.y, width, x, nextY), AlphaAt(info.y, width, nextX, nextY), weight.x);
-    return lerp(top, bottom, weight.y) > (info.w >> 16);
+    float value = lerp(top, bottom, weight.y);
+    return value > (info.w >> 16) ? value / 255.0 : 0;
 }
 
 // Alpha tests a ray makes before it takes the next candidate as solid: dense foliage stays bounded
@@ -290,6 +297,7 @@ struct HitSurface
     bool frontFace;
     uint instance;
     uint primitive;
+    float opacity;
     float2 barycentrics;
 };
 
@@ -305,14 +313,19 @@ float TraceNearest(RayDesc ray, bool readHit, bool readMaterial, out HitSurface 
     uint tests = 0;
     while (query.Proceed()) {
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            (++tests > AlphaTestsPerRay || Solid(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
-                query.CandidateTriangleBarycentrics())))
+            (++tests > AlphaTestsPerRay || MaskOpacity(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
+                query.CandidateTriangleBarycentrics()) > 0))
             query.CommitNonOpaqueTriangleHit();
     }
     surface = (HitSurface)0;
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return -1;
     if (readHit) {
         surface.instance = query.CommittedInstanceIndex();
+        surface.opacity = 1;
+        if ((effects & 512) && mask == 0xffu && query.CommittedInstanceID() != 0) {
+            surface.opacity = MaskOpacity(query.CommittedInstanceID(), query.CommittedPrimitiveIndex(),
+                query.CommittedTriangleBarycentrics());
+        }
         surface.frontFace = query.CommittedTriangleFrontFace();
         surface.primitive = query.CommittedPrimitiveIndex();
         const uint group = query.CommittedInstanceContributionToHitGroupIndex();
@@ -355,8 +368,8 @@ float TraceAny(RayDesc ray, uint mask = WorldRays)
     uint tests = 0;
     while (query.Proceed()) {
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            (++tests > AlphaTestsPerRay || Solid(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
-                query.CandidateTriangleBarycentrics())))
+            (++tests > AlphaTestsPerRay || MaskOpacity(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
+                query.CandidateTriangleBarycentrics()) > 0))
             query.CommitNonOpaqueTriangleHit();
     }
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : -1;
@@ -630,11 +643,14 @@ bool LampReaches(PointLight light, float3 world, float3 normal)
     return all(uv > 0.05) && all(uv < 0.95);
 }
 
+#include "rt_grid.hlsli"
+
 // A visible surface within the reach of a lamp the game left out this frame: Temporal counts the lamp's frames dark
 void CountLampReceivers(float3 world, float3 normal)
 {
+    const uint grid = GridAddress(world);
     [loop]
-    for (uint i = 0; i < lightCount; ++i) {
+    for (uint i = NextLight(grid, 0); i < lightCount; i = NextLight(grid, i + 1)) {
         const PointLight light = lights[i];
         if (light.slot == 0 || light.slot > LampStateSlots || (light.flags & (LightDrawn | LightFill)) != 0) continue;
         uint unused;
@@ -818,6 +834,8 @@ bool LampVisible(uint index, float3 world, float3 normal)
     return false;
 }
 
+#include "rt_reservoir.hlsli"
+
 // The lamps' light at a hit, as the game's passes sum it (linear): fill lamps as they are, the two brightest lamps with
 // a shadow ray each, and every other lamp in reach through one of them drawn in proportion to its light, that light
 // (image and shadow ray) over the chance it had: on average the sum of all of them. Two lamps alone left a room lit by
@@ -837,8 +855,9 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection,
     uint state = Hash(asuint(world.x) ^ Hash(asuint(world.y) ^ Hash(asuint(world.z) ^ (frame * 0x9e3779b9u))));
     float reservoirTotal = 0, chosenBound = 0, chosenAttenuated = 0;
     uint chosen = 0xffffffffu;
+    const uint grid = GridAddress(world);
     [loop]
-    for (uint i = 0; i < lightCount; ++i) {
+    for (uint i = NextLight(grid, 0); i < lightCount; i = NextLight(grid, i + 1)) {
         // A fill lamp as Sikkmod's PointFill pass lights it (sikk_lighting.fxh EvaluateFillLights, FEAR build): its
         // colour normalised to at most 1 (GetNormalizedLightColor), ((1 - x) / (1 + x))^2 with x the squared distance
         // over the radius (CalcDistanceAttenuation), wrapped diffuse ((cos / 2 + 1 / 2)^2, GetFillDiffuse, so it reaches
@@ -935,6 +954,8 @@ float3 LampRadiance(float3 world, float3 normal, float3 albedo, bool reflection,
             }
         }
     }
+    if ((effects & 8) && chosen != 0xffffffffu)
+        ReuseLamp(world, normal, best.xy, state, chosen, chosenBound, chosenAttenuated, reservoirTotal);
     if (chosen != 0xffffffffu && LampVisible(chosen, world, normal)) {
         const float3 color = ProjectedColor(lights[chosen], world) * (chosenAttenuated * reservoirTotal / chosenBound);
         result += color;
@@ -1018,8 +1039,9 @@ float3 FixtureGlow(float3 world, float3 normal)
 {
     const bool hasNormal = dot(normal, normal) > 0.5;
     float3 glow = 0;
+    const uint grid = GridAddress(world);
     [loop]
-    for (uint i = 0; i < lightCount; ++i) {
+    for (uint i = NextLight(grid, 0); i < lightCount; i = NextLight(grid, i + 1)) {
         if ((lights[i].flags & LightFill) || LampDark(lights[i])) continue;
         const float3 toLight = lights[i].position - world;
         const float dist = length(toLight);
@@ -1034,11 +1056,18 @@ float3 FixtureGlow(float3 world, float3 normal)
 }
 
 // spreadPerUnit: the reflected lobe or diffuse ray footprint per unit of hit distance
-float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit, out float hit)
+float3 HitRadiance(RayDesc ray, float3 eye, bool reflection, float spreadPerUnit, out float hit, out float3 displacement, out float opacity)
 {
+    opacity = 1;
+    displacement = 0;
     HitSurface surface;
     hit = TraceNearest(ray, true, true, surface, reflection ? 0xffu : WorldRays);
     if (hit < 0 || (skip & SkipHitLight)) return 0;
+    opacity = surface.opacity;
+    if (reflection && !surface.level && !surface.prop) {
+        [loop] for (uint m = 0; m < motionCount; ++m)
+            if (uint(instanceMotion[m].w) == surface.instance) displacement = instanceMotion[m].xyz;
+    }
     const float3 world = ray.Origin + ray.Direction * hit;
     const uint emissive = surface.material.z >> 16;
     const uint diffuse = surface.material.z & 0xffffu;
@@ -1315,9 +1344,8 @@ void ClearTrace(uint2 coord)
 float3 CompositeReflectionParticles(RayDesc ray, float maxT, float3 background)
 {
     if (particleCount == 0) return background;
-    float trans = 1;
-    float3 smokeLight = 0;
-    float3 addLight = 0;
+    float4 layers[4] = {(float4)0, (float4)0, (float4)0, (float4)0};
+    float3 emission[4] = {(float3)0, (float3)0, (float3)0, (float3)0};
     [loop]
     for (uint i = 0; i < particleCount; ++i) {
         const Particle p = particles[i];
@@ -1334,34 +1362,67 @@ float3 CompositeReflectionParticles(RayDesc ray, float maxT, float3 background)
         if (distSq >= r2) continue;
         const float soft = 1 - distSq / r2;
         const float profile = soft * soft * nearFade;
+        uint layer = min(3u, uint(sqrt(tClosest / max(maxT, 1)) * 4));
         if (p.alpha > 0) {
             // Smoke/dust vertex colours are near white while their sprite texture is dark wispy grey;
             // keep them in natural linear room range instead of ExpandLinear HDR blow-out.
             const float op = saturate(p.alpha * profile * 0.45);
-            smokeLight += (p.color * 0.16) * (op * trans);
-            trans *= 1 - op;
+            float optical = -log(max(1 - op, 0.001));
+            layers[layer] += float4(p.color * 0.16, 1) * optical;
         } else {
-            addLight += (p.color * 1.2) * (-p.alpha * profile * 0.60 * trans);
+            emission[layer] += (p.color * 1.2) * (-p.alpha * profile * 0.60);
         }
     }
-    return background * trans + smokeLight + addLight;
+    [unroll] for (int l = 3; l >= 0; --l) {
+        float opacity = 1 - exp(-layers[l].a);
+        background = lerp(background, layers[l].rgb / max(layers[l].a, 0.001), opacity) + emission[l] * (1 - 0.5 * opacity);
+    }
+    return background;
 }
 
+#include "rt_probes.hlsli"
+#include "rt_atmosphere.hlsli"
+
+// Classify 8x8 tiles before reconstructing normals. Matte tiles retain the sparse
+// observations used for radiance and for deciding whether a lamp was switched off.
+groupshared uint tileReflects;
+
 [numthreads(8, 8, 1)]
-void Trace(uint3 id : SV_DispatchThreadID)
+void Trace(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
-    if (any(id.xy >= traceSize)) return;
+    bool inside = all(id.xy < traceSize);
     const int2 pixel = PixelOf(id.xy);
+    const bool anchor = ReflectionAnchor(id.xy);
+    const uint2 cell = FullReflectionGrid() ? id.xy >> 1 : id.xy;
+    const bool observeRadiance = (wantReflection || wantBounce) && (colorInputs & 1u) && anchor &&
+        (((cell.x & 1) | ((cell.y & 1) << 1)) == (frame & 3));
+    const bool countLamps = wantLampLight != 0 && lightCount != 0 && anchor && ((cell.x + cell.y * 3 + frame) & 3) == 0;
+    bool matte = false;
+    if (wantReflection && reflectionNormalMode) {
+        if (lane == 0) tileReflects = 0;
+        GroupMemoryBarrierWithGroupSync();
+        bool candidate = false;
+        if (inside) {
+            float4 spec = reflectionSpecular[pixel];
+            float3 level = reflectionNormalMode == 2 ? DecodeSrgb(spec.rgb) : spec.rgb;
+            candidate = max(level.x, max(level.y, level.z)) >= 0.02 && MaterialRoughness(level, spec.a) < ReflectionFadeEnd;
+        }
+        if (candidate) InterlockedOr(tileReflects, 1u);
+        GroupMemoryBarrierWithGroupSync();
+        matte = tileReflects == 0;
+    }
+    if (!inside) return;
+    if (wantReflection) reflectionMotion[id.xy] = 0;
+    if (matte && !observeRadiance && !countLamps) {
+        ClearTrace(id.xy);
+        return;
+    }
     bool valid;
     const float3 position = WorldAt(pixel, valid);
     if (!valid || ReflectionSkipped(id.xy, pixel) || ReflectionCheckerSkipped(id.xy, pixel)) {
         ClearTrace(id.xy);
         return;
     }
-    // On the full grid the rarer work below (radiance observations, lamp receivers) runs at the anchors only, on the
-    // half-size grid of the anchors, as dense as at half size
-    const bool anchor = ReflectionAnchor(id.xy);
-    const uint2 cell = FullReflectionGrid() ? id.xy >> 1 : id.xy;
     // The normal from the nearer neighbour on each axis, so edges take the surface the pixel is on
     bool rightValid, leftValid, downValid, upValid;
     const float3 right = WorldAt(pixel + int2(1, 0), rightValid) - position;
@@ -1386,12 +1447,6 @@ void Trace(uint3 id : SV_DispatchThreadID)
     // lacks it (characters out of the scene, the weapon in hand).
     const float distance = length(position - eye);
     const float3 forward = (position - eye) / distance;
-    // A quarter of the anchors a frame (fills every anchor within 4 frames) so matte walls skip the view ray 75% of
-    // the time on the full-resolution reflection grid
-    const bool observeRadiance = (wantReflection || wantBounce) && (colorInputs & 1u) && anchor &&
-        (((cell.x & 1) | ((cell.y & 1) << 1)) == (frame & 3));
-    // A quarter of the texels a frame look for lamps the game left out although this surface is in their reach
-    const bool countLamps = wantLampLight != 0 && lightCount != 0 && anchor && ((cell.x + cell.y * 3 + frame) & 3) == 0;
     const float viewDepth = dot(worldToClip[3], float4(position, 1));
     // Whether the receiver reflects, before the view ray: on the reflections' full grid most texels are walls and floors
     // that do not, and a texel with nothing else to do (no occlusion or bounce in this call, no observation, no lamp
@@ -1399,7 +1454,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     float3 shading = 0, specColor = 0;
     float specGloss = 1;
     bool reflective = false;
-    if (wantReflection != 0) {
+    if (wantReflection != 0 && !matte) {
         shading = ReflectionNormal(pixel, normal);
         float4 spec = 1;
         [branch] if (reflectionNormalMode) spec = reflectionSpecular[pixel];
@@ -1476,7 +1531,27 @@ void Trace(uint3 id : SV_DispatchThreadID)
             // smeared the floor next to the sharp screen reflection, none left each half-size texel's hit snapping between
             // screen pixels with FSR's shift, a noise the history took long to settle
             if (cosine > 0 && dot(ray.Direction, normal) > 0 && !(skip & SkipReflectionRay)) {
-                reflection = HitRadiance(ray, eye, true, rough * rough * 0.07 * 0.3, hit);
+                float remaining = 1;
+                [loop] for (uint layer = 0; layer < 3; ++layer) {
+                    float3 displacement;
+                    float distanceHit, opacity;
+                    float3 sampleLight = HitRadiance(ray, eye, true, rough * rough * 0.07 * 0.3,
+                        distanceHit, displacement, opacity);
+                    if ((effects & 64) && distanceHit < 0) {
+                        sampleLight = CloudMiss(ray.Direction);
+                        if (RadiancePeak(sampleLight) > 0.0001) distanceHit = ray.TMax;
+                    }
+                    if (effects & 32) sampleLight += LampCores(ray, distanceHit);
+                    if (!layer) {
+                        hit = distanceHit;
+                        reflectionMotion[id.xy] = float4(reflect(displacement, shading), 0);
+                    }
+                    if (layer == 2 || distanceHit < 0 || distanceHit + 0.25 >= ray.TMax) opacity = 1;
+                    reflection += sampleLight * (opacity * remaining);
+                    remaining *= 1 - opacity;
+                    if (remaining < 0.02) break;
+                    ray.TMin = distanceHit + 0.25;
+                }
                 if (particleCount > 0) {
                     const float maxT = hit > 0 ? hit : ray.TMax;
                     reflection = CompositeReflectionParticles(ray, maxT, reflection);
@@ -1517,7 +1592,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
             ray.TMax = bounceReach;
             float distanceHit;
             // A quarter of the hemisphere's width a ray at the hit, narrower with more rays
-            bounce += HitRadiance(ray, eye, false, 0.5 * rsqrt(float(max(hemisphereRays, 1u))), distanceHit);
+            float unusedOpacity;
+            float3 unusedMotion;
+            bounce += HitRadiance(ray, eye, false, 0.5 * rsqrt(float(max(hemisphereRays, 1u))), distanceHit, unusedMotion, unusedOpacity);
             if (sharedRays && distanceHit >= 0 && distanceHit < reach) occluded += 1 - distanceHit / reach;
         }
         bounce /= max(hemisphereRays, 1u);
@@ -1527,6 +1604,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         }
     }
     raw[id.xy] = 1 - occluded / max(occlusionRays + (sharedRays ? hemisphereRays : 0u), 1u);
+    if ((effects & 4) && wantBounce && !view && historyValid) bounce = ProbeLight(position, normal, bounce);
     bounceRaw[id.xy] = float4(bounce, min(viewDepth, 65504));
 }
 
@@ -1557,7 +1635,7 @@ void FillCheckerTexel(uint2 texel, int2 pixel)
         const float4 value = reflectionRaw[tap];
         const float4 guide = reflectionGuide[tap];
         if (value.a <= 0 || abs(value.a - viewDepth) > tolerance || abs(guide.w - rough) > 0.12 || !all(isfinite(value))) continue;
-        if (total == 0) normal = guide.xy;
+        if (total == 0) { normal = guide.xy; reflectionMotion[texel] = reflectionMotion[tap]; }
         total += 1;
         if (guide.z > 0) {
             sum += value.rgb;
@@ -1606,6 +1684,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
         total += weight;
         if (weight > best) {
             best = weight;
+            reflectionMotion[id.xy] = reflectionMotion[tap];
             normal = guide.xy;
         }
         if (guide.z > 0) {
@@ -1804,7 +1883,8 @@ void ResolveReflection(uint2 coord, float3 position)
         // ray by the hit distance, not with the surface: follow that image into the last frame so that turning the
         // camera keeps the history instead of smearing or dropping it. Rougher lobes blur the image: the surface.
         const bool virtualImage = guide.z > 0 && guide.w < 0.2;
-        const float3 followed = virtualImage ? position + normalize(position - Eye()) * guide.z : position;
+        const float3 delta = reflectionMotion[coord].xyz;
+        const float3 followed = virtualImage ? position + normalize(position - Eye()) * guide.z + delta : position;
         float total = 0;
         if (reflectionHistoryValid) {
             const float4 previous = mul(previousWorldToClip, float4(followed, 1));
@@ -1831,7 +1911,7 @@ void ResolveReflection(uint2 coord, float3 position)
                     const bool currentHit = guide.z > 0, oldHit = old.w > 0;
                     if (guide.w < 0.2) {
                         if (currentHit && oldHit) {
-                            if (abs(guide.z - old.w) > max(6, min(guide.z, old.w) * 0.06)) continue;
+                            if (abs(guide.z - old.w) > max(6, min(guide.z, old.w) * 0.06) + length(delta)) continue;
                         } else if (currentHit != oldHit) continue;
                     }
                     const float4 oldColor = parity == 0 ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
@@ -1902,7 +1982,8 @@ void FilterReflection(uint2 coord)
     const float tolerance = max(3, 0.015 * depthC);
     float3 sum = centre.rgb;
     float weight = 1;
-    [branch] if (guide.w >= 0.25) {
+    const float change = length(centre.rgb - reflectionRaw[coord].rgb);
+    [branch] if (guide.w >= 0.25 && (pressure < 0.3 || change > 0.025 || centre.a < 0.9)) {
         [unroll] for (int y = -2; y <= 2; ++y) {
             [unroll] for (int x = -2; x <= 2; ++x) {
                 if (x == 0 && y == 0) continue;

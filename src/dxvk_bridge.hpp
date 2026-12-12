@@ -292,7 +292,8 @@ public:
         bool ok = true;
         for (unsigned i = 0; i < fsr_link::TextureCount && ok; ++i) {
             // The occlusion and the bounce at half the render size, the reflections at the render size (fsr_server.hpp)
-            const bool output = i == fsr_link::Output, shadows = i == fsr_link::LampShadows;
+            if (i == fsr_link::Generated && !shared.textureHandles[i]) continue;
+            const bool output = i == fsr_link::Output || i == fsr_link::Generated, shadows = i == fsr_link::LampShadows;
             const bool lighting = i >= fsr_link::Occlusion, half = lighting && !shadows && i != fsr_link::Reflection;
             ok = ImportImage(images_[i], reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.textureHandles[i])),
                 shadows ? rt_link::ShadowWidth : output ? outputWidth : half ? (width + 1) / 2 : width,
@@ -335,10 +336,12 @@ public:
     bool SubmitFrame(Surface* scene, Texture* packedDepth, Texture* objectMotion, Surface* target, uint64_t value,
         const std::array<Texture*, fsr_link::LightingTextures>& lighting = {}, Texture* reflectionNormals = nullptr,
         Texture* nativeColor = nullptr, Texture* reflectionSpecular = nullptr, Texture* reflectionSource = nullptr,
-        Texture* ambientColor = nullptr)
+        Texture* ambientColor = nullptr, Surface* generated = nullptr)
     {
-        GameImage color, depth, moving, destination, normals, native, specular, reflected, ambient;
+        GameImage intermediate, color, depth, moving, destination, normals, native, specular, reflected, ambient;
         std::array<GameImage, fsr_link::LightingTextures> lightingImages{};
+        if (generated && (!GetGameImage(generated, intermediate) || !Matches(intermediate, outputWidth_, outputHeight_)))
+            return Fail("generated-image");
         if (!GetGameImage(scene, color) || !GetGameImage(packedDepth, depth) || (target && !GetGameImage(target, destination)) ||
             (objectMotion && !GetGameImage(objectMotion, moving)) ||
             (reflectionNormals && !GetGameImage(reflectionNormals, normals)) ||
@@ -435,7 +438,7 @@ public:
         VkCommandBuffer output = slot.output;
         Begin(output);
         const VkImage shared = images_[fsr_link::Output].image;
-        VkImageMemoryBarrier take[2 + 2 * fsr_link::LightingTextures], give[2 + 2 * fsr_link::LightingTextures];
+        VkImageMemoryBarrier take[4 + 2 * fsr_link::LightingTextures], give[4 + 2 * fsr_link::LightingTextures];
         uint32_t barriers = 0;
         const auto addCopy = [&](VkImage shared, const GameImage& game) {
             take[barriers] = ImageBarrier(shared, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
@@ -448,12 +451,15 @@ public:
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         };
         if (target) addCopy(shared, destination);
+        if (generated) addCopy(images_[fsr_link::Generated].image, intermediate);
         for (unsigned i = 0; i < lighting.size(); ++i)
             if (lighting[i]) addCopy(images_[fsr_link::Occlusion + i].image, lightingImages[i]);
         vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
             0, nullptr, barriers, take);
         if (target) {
             const VkImageCopy outputCopy = FullCopy(outputWidth_, outputHeight_);
+            if (generated) vk_.vkCmdCopyImage(output, images_[fsr_link::Generated].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                intermediate.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &outputCopy);
             vk_.vkCmdCopyImage(output, shared, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination.image,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &outputCopy);
         }

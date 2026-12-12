@@ -187,6 +187,9 @@ bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
 // [RayTracing] FastReflections: on the reflections' full grid smooth receivers trace in a checkerboard, half of them a
 // frame, and with ScreenReflectionsBlur 0 those of roughness 0.75 and over (half faded out) one ray a 2x2 block
 bool rtFastReflections = true;
+unsigned rtQuality = 2, rtEffects = 3, rtBudget = 10;
+float rtSkySeconds = 0;
+wchar_t rtSettingsPath[MAX_PATH]{};
 std::uint32_t rtSkip = 0; // live rt-skip: trace parts left out for a cost measurement
 bool rtCharacters = true; // [RayTracing] Characters: characters and bodies in the traced scene
 std::vector<rt_link::Light> rtFrameLights;
@@ -438,6 +441,9 @@ struct RenderScale {
     IDirect3DTexture9* hud = nullptr;          // what is drawn after FSR, premultiplied over transparent black
     IDirect3DSurface9* hudSurface = nullptr;
     IDirect3DStateBlock9* state = nullptr;     // the game's state around the HUD composite
+    IDirect3DSurface9* generated = nullptr;
+    IDirect3DSurface9* savedFrame = nullptr;
+    bool intermediateReady = false;
     bool hudPhase = false;
     unsigned hudFailures = 0;
 };
@@ -526,7 +532,7 @@ bool ScaledParameters(IDirect3D9* d3d, UINT adapter, HWND focus, const D3DPRESEN
 
 void EndScale()
 {
-    for (auto** surface : {&scale.standIn, &scale.standInDepth, &scale.hudSurface}) {
+    for (auto** surface : {&scale.standIn, &scale.standInDepth, &scale.hudSurface, &scale.generated, &scale.savedFrame}) {
         if (*surface) IDirect3DSurface9_Release(*surface);
         *surface = nullptr;
     }
@@ -535,6 +541,7 @@ void EndScale()
     if (scale.state) IDirect3DStateBlock9_Release(scale.state);
     scale.state = nullptr;
     scale.active = false;
+    scale.intermediateReady = false;
     scale.hudPhase = false;
 }
 
@@ -3840,12 +3847,12 @@ void GatherRayTracedLight(IDirect3DDevice9* device, const shader_bytecode::Metad
     const auto existing = std::find_if(rtFrameLights.begin(), rtFrameLights.end(), [&](const auto& candidate) {
         return candidate.type == type && SameRayTracedLight(candidate, position, inverseRadius);
     });
-    if (existing != rtFrameLights.end() && (type == rt_link::Point || existing->texture || !rtLampLight)) {
+    if (existing != rtFrameLights.end() && (type == rt_link::Point || existing->texture || (!rtLampLight && !(rtEffects & 16)))) {
         for (unsigned i = 0; i < 3; ++i) existing->color[i] = std::max(existing->color[i], light.color[i]);
         return;
     }
 
-    if (rtLampLight && type != rt_link::Point) {
+    if ((rtLampLight || (rtEffects & 16)) && type != rt_link::Point) {
         const int projector = type == rt_link::Spot ? transform.spotProjection : transform.cubeProjection;
         const unsigned rows = type == rt_link::Spot ? 4 : 3;
         if (projector >= 0) try {
@@ -3885,7 +3892,7 @@ void GatherRayTracedLight(IDirect3DDevice9* device, const shader_bytecode::Metad
 ContactDraw::ContactDraw(IDirect3DDevice9* device)
 {
     auto* depth = live.packedDepth ? live.packedDepth : contactDepthFallback;
-    const bool wantsLamps = rtEnabled && LiveActive() && (rtLampShadows || rtLampLight || rtBounce || rtView == 4);
+    const bool wantsLamps = rtEnabled && LiveActive() && (rtLampShadows || rtLampLight || rtBounce || rtView == 4 || (rtEffects & 48));
     if ((!wantsLamps && ((!contactEnabled && !flashlightShadows) || !depth || live.sceneCopied)) || live.evaluated) return;
     IDirect3DPixelShader9* pixel = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return;
@@ -4163,6 +4170,7 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
                     if (volumetric_clouds::ProjectRays(clip, viewport, constants)) {
                         static const ULONGLONG start = GetTickCount64();
                         const float seconds = cloudFrameTime > start ? float(double(cloudFrameTime - start) * 0.001) : 0.0f;
+                        rtSkySeconds = seconds;
                         constants[3] = {4200.0f + seconds * 35.0f, cloudCoverage, cloudOpacity, 0.53f + seconds * 0.0015f};
                         DWORD srgbWrite = 0;
                         IDirect3DDevice9_GetRenderState(device, D3DRS_SRGBWRITEENABLE, &srgbWrite);
@@ -4199,6 +4207,7 @@ CloudDraw::CloudDraw(IDirect3DDevice9* device)
     if (!volumetric_clouds::ProjectRays(clip, viewport, constants)) return;
     static const ULONGLONG start = GetTickCount64();
     const float seconds = cloudFrameTime > start ? float(double(cloudFrameTime - start) * 0.001) : 0.0f;
+    rtSkySeconds = seconds;
     constants[3] = {4200.0f + seconds * 35.0f, cloudCoverage, cloudOpacity, 0.53f + seconds * 0.0015f};
     const bool cube = shader_bytecode::IsSkyboxMaterial(metadata);
     DWORD srgbWrite = 0;
@@ -4739,10 +4748,18 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     auto* reflectionSource = !diffuseOnly && (rtReflection || rtView == 5) && cas.reflectionHealthy ? cas.input : nullptr;
     auto* ambientSource = rtBounced || (!diffuseOnly && rtView == 4 && !diffuse.bounce)
         ? RtAmbientOnlyToApply(live.width, live.height) : nullptr;
+    bool generate = target && scaled && !rtView && (rtEffects & 256);
+    if (generate) {
+        D3DSURFACE_DESC desc{};
+        generate = SUCCEEDED(IDirect3DSurface9_GetDesc(target, &desc));
+        for (auto** buffer : {&scale.generated, &scale.savedFrame})
+            if (generate && !*buffer) generate = SUCCEEDED(IDirect3DDevice9_CreateRenderTarget(device, outputWidth,
+                outputHeight, desc.Format, D3DMULTISAMPLE_NONE, 0, FALSE, buffer, nullptr));
+    }
     live.bridge->Flush();
     const bool submitted = live.bridge->SubmitFrame(source, SceneDepth(), objectMotion, target, value,
         {rtOcclusion, rtBounced, rtReflection, rtShadows}, reflectionNormals, nativeColor, reflectionSpecular, reflectionSource,
-        ambientSource);
+        ambientSource, generate ? scale.generated : nullptr);
     if (!diffuseOnly) RtCopied(submitted && rtReflection, submitted && rtShadows);
     if (target && scaled) IDirect3DSurface9_Release(target);
     if (!submitted) {
@@ -4771,6 +4788,13 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     shared.reflectionReactive = reflectionReactive;
     shared.bounceEmissive = rtBounceEmissive;
     shared.ambientScale = rtAmbientScale;
+    shared.quality = rtQuality;
+    shared.effects = rtEffects & (generate ? ~0u : ~256u);
+    shared.budgetMs = rtBudget;
+    shared.sky[0] = 4200.0f + rtSkySeconds * 35.0f;
+    shared.sky[1] = cloudCoverage;
+    shared.sky[2] = skyCloudsDrawnThisFrame ? cloudOpacity : 0.0f;
+    shared.sky[3] = 0.53f + rtSkySeconds * 0.0015f;
     shared.rtView = (!diffuseOnly && rtEnabled ? rtView : 0) | (rtOcclusion ? fsr_link::RtOcclusionForGame : 0) |
         (rtBounced ? fsr_link::RtBounceForGame : 0) | (rtReflection ? fsr_link::RtReflectionForGame : 0) |
         (rtShadows ? fsr_link::RtLampShadowsForGame : 0) | (rtLampLight ? fsr_link::RtLampLight : 0) |
@@ -4801,12 +4825,12 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
         if (live.frequency.QuadPart) diffuse.cpuMs = double(end.QuadPart - start.QuadPart) * 1000.0 / double(live.frequency.QuadPart);
         return;
     }
-    if (live.bridge->WaitOnCpu()) {
+    if (generate || live.bridge->WaitOnCpu()) {
         if (!live.helper.Call(fsr_link::Command::Evaluate, 10000)) {
             LiveFail("evaluate", live.helper.failure, static_cast<long>(live.helper.error), live.helper.Message());
             return;
         }
-        if (!live.bridge->FinishOutput()) {
+        if (live.bridge->WaitOnCpu() && !live.bridge->FinishOutput()) {
             static unsigned reported = 0;
             if (reported++ < 5) Log("error stage=fsr-output reason=%s code=%d", live.bridge->failure, live.bridge->result);
             live.reset = true;
@@ -4817,6 +4841,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
         return;
     }
     live.reset = false;
+    scale.intermediateReady = generate && shared.generated;
     live.wroteOutput = true;
     ++live.evaluatedFrames;
 
@@ -5246,13 +5271,32 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
 
 void BufferCensusTick();
 
+#include "graphics_menu.inl"
+
 HRESULT WINAPI ObservePresent(IDirect3DDevice9* device, const RECT* source, const RECT* destination,
     HWND window, const RGNDATA* dirtyRegion)
 {
     BufferCensusTick();
     UnbindMotion(device);
     LiveBeforePresent(device);
+    if (scale.intermediateReady && scale.hudPhase && scale.device == device && !graphicsMenuOpen) {
+        IDirect3DSurface9* back = nullptr;
+        if (SUCCEEDED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back)) && back) {
+            if (SUCCEEDED(original.StretchRect(device, back, nullptr, scale.savedFrame, nullptr, D3DTEXF_NONE)) &&
+                SUCCEEDED(original.StretchRect(device, scale.generated, nullptr, back, nullptr, D3DTEXF_NONE))) {
+                if (DrawHud(device, back) && SUCCEEDED(original.Present(device, source, destination, window, dirtyRegion))) {
+                    IDirect3DSurface9_Release(back);
+                    back = nullptr;
+                    original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
+                }
+                if (back) original.StretchRect(device, scale.savedFrame, nullptr, back, nullptr, D3DTEXF_NONE);
+            }
+            if (back) IDirect3DSurface9_Release(back);
+        }
+    }
+    scale.intermediateReady = false;
     ScalePresent(device);
+    GraphicsMenu(device);
     FrameBoundary(device, true);
     return original.Present(device, source, destination, window, dirtyRegion);
 }
@@ -6702,12 +6746,14 @@ void RtWritePayload()
         const auto key = rt_scene::GeometryKey(instance);
         if (instance.skinned) {
             if (!rtCharacters) continue;
+            bool closePose = false;
             if (rtLink.lastEyeKnown) {
                 double distance = 0;
                 for (unsigned axis = 0; axis < 3; ++axis) {
                     const double offset = instance.objectToWorld[axis][3] - rtLink.lastEye[axis];
                     distance += offset * offset;
                 }
+                closePose = rtQuality >= 2 && distance < 450.0 * 450.0;
                 if (distance > double(SkinnedRadius) * SkinnedRadius) {
                     ++rtLink.skinFar;
                     continue;
@@ -6767,7 +6813,7 @@ void RtWritePayload()
             body.missed = 0;
             const std::uint64_t dynamicKey = body.dynamicKey;
             if (body.lastPose && ((body.still >= 2 && body.posedStill) ||
-                    (payload - body.lastPose < 6 && (payload + dynamicKey) % 3 != 0))) {
+                    (!closePose && payload - body.lastPose < 6 && (payload + dynamicKey) % 3 != 0))) {
                 placeBody(std::size_t(match));
                 ++rtLink.skinReused;
                 continue;
@@ -8086,6 +8132,10 @@ DWORD WINAPI Initialize(void* self)
         rtLampShadows = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampShadows", 0, path) != 0;
         rtLampLight = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampLight", 0, path) != 0;
         rtCharacters = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Characters", 1, path) != 0;
+        lstrcpynW(rtSettingsPath, path, MAX_PATH);
+        rtQuality = std::min(3u, unsigned(GetPrivateProfileIntW(L"RayTracing", L"Quality", 2, path)));
+        rtEffects = GetPrivateProfileIntW(L"RayTracing", L"Effects", 3, path);
+        rtBudget = std::clamp(unsigned(GetPrivateProfileIntW(L"RayTracing", L"BudgetMs", 10, path)), 2u, 40u);
         rtFastReflections = GetPrivateProfileIntW(L"RayTracing", L"FastReflections", 1, path) != 0;
         {
             wchar_t radius[32]{};

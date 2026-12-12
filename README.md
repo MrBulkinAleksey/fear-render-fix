@@ -18,6 +18,31 @@ Look for `status stage=hooks`, followed by `status stage=present` or `status sta
 
 Each BMP is top-down and stores unmodified BGRA bytes. Shader variants can omit depth constants. When a screen-sized draw exposes both named vertex transforms, the log includes the raw `mObjectToClip` and `mObjectToWorld` registers from that draw. The log records failed readbacks with their HRESULT and includes a `depth-sample match=none` record when no qualifying shader runs.
 
+## Graphics menu and experimental rendering
+
+Install the plugin and FSR helper from the same package. Protocol 21 adds an optional interpolated frame and new settings. Press **Ctrl+Shift+F4** in the game. Use Up and Down to select a row, Left and Right to adjust it, and Esc to close. Changes are saved under `[RayTracing]` in the plugin INI. The menu does not pause gameplay.
+
+The default Quality preset starts at the configured ray counts. Balanced halves them and Performance starts at one quarter, with a minimum of one ray per enabled effect. Ultra initially traces every smooth reflection pixel. Adaptive quality can reduce sampling and filtering as the combined DXR passes exceed `BudgetMs` (10 by default). This target excludes rasterization, FSR, presentation and CPU time. The helper logs the filtered pass times and current load.
+
+`Effects` is the sum of the enabled values. The default is 3. The other options are experimental and can be switched independently.
+
+| Value | Option | Scope |
+| ---: | --- | --- |
+| 1 | Light grid | Spatial lamp lists near the camera, with a full search outside the grid |
+| 2 | Adaptive quality | GPU timing feedback for AO, bounce, reflections and filtering |
+| 4 | Probe lighting | Blends the traced bounce with a moving grid of directional samples and depth moments |
+| 8 | ReSTIR DI | Reuses extra lamps in nearby cells from the previous frame. The two strongest candidates retain their own shadow rays |
+| 16 | Volumetric light | Quarter-size scattering for local lights, including projected spots. Requires DXR reflections or lamp shadows |
+| 32 | Reflected lamps | Small analytic cores at light positions, clipped by scene geometry |
+| 64 | Reflected clouds | Approximate clouds on upward ray misses when the sky pass ran. Uses its coverage, wind and opacity with simpler noise |
+| 128 | Dynamic FSR input | Repacks the FSR input at 87.5% or 75% per axis under DXR load. Game targets stay fixed. The extra pass can cost more than it saves |
+| 256 | Frame generation | AMD interpolation in the helper. Requires active FSR upscaling with separate HUD, a larger output than the game resolution and no debug view |
+| 512 | Layered alpha | Up to three accepted alpha-masked surfaces per reflection ray. Glass absent from the traced scene keeps the original game path |
+
+Frame generation requires `[FSR] Upscale = 1` at startup. The plugin presents the intermediate image before the real frame and draws the current HUD on both. It skips the extra present on history resets, while the panel is open or when generation fails. This path uses the game's Present calls without a separate pacing thread. Compare frame intervals as well as FPS.
+
+For visual comparisons, hold the camera still in a lamp-lit corridor, turn past a reflective floor, then walk between rooms. Look for changes in lamp brightness, old silhouettes and light bleeding through walls. Check a level transition and a resolution change with the same options. Motion correction follows skinned instance translation, so individual limbs can still leave trails.
+
 ## Build and package
 
 The **Build Windows package** GitHub Actions workflow runs `sh build.sh` on branch pushes, pull requests and manual runs. The Windows SDK runner compiles the DX9 lighting composite with fxc and passes its bytecode to the ASI build. For a cross-build, set `FEAR_INDIRECT_PSO` to that compiled `IndirectLight` ps_3_0 binary, or supply `fxc` on PATH. Download `FEAR.RenderDiagnostics.zip` from the run's **Artifacts** section.

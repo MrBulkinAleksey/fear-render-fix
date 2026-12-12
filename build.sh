@@ -84,7 +84,7 @@ echo "$stamp" > build/external/.stamp
 uv run --with ziglang==0.17.1 python -m ziglang c++ \
     -target x86-windows-gnu -std=c++20 -O2 -Wall -Wextra -Werror \
     -Wno-unused-command-line-argument -Ibuild -Ibuild/include $EXTERNAL_INCLUDES -shared src/diagnostics.cpp $objects \
-    -luser32 -lws2_32 -o build/FEAR.RenderDiagnostics.asi
+    -luser32 -lgdi32 -lws2_32 -o build/FEAR.RenderDiagnostics.asi
 
 python3 - <<'PY'
 import os
