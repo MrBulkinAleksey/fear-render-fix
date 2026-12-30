@@ -610,7 +610,6 @@ void ReleaseLiveDepth();
 void ReleasePropDepth();
 void ReleaseIndirect();
 void ReleaseGBuffer();
-void ReleaseEffectsDepth();
 
 HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params)
 {
@@ -620,7 +619,6 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
     ReleaseIndirect();
     ReleaseLiveDepth();
     ReleasePropDepth();
-    ReleaseEffectsDepth();
     contactShaders.Reset();
     lampShadowShaders.Reset();
     ReleaseRtOutputs();
