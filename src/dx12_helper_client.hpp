@@ -40,10 +40,12 @@ public:
         static std::uint32_t instanceCounter = 0;
         const std::uint32_t id = ++instanceCounter;
 
+        wchar_t baseName[96]{};
+        std::swprintf(baseName, 96, L"Local\\DX12RenderHelper_%lu_%u", pid, id);
         wchar_t mapName[128]{}, reqName[128]{}, resName[128]{};
-        std::swprintf(mapName, 128, L"Local\\DX12RenderHelper_Map_%lu_%u", pid, id);
-        std::swprintf(reqName, 128, L"Local\\DX12RenderHelper_Req_%lu_%u", pid, id);
-        std::swprintf(resName, 128, L"Local\\DX12RenderHelper_Res_%lu_%u", pid, id);
+        std::swprintf(mapName, 128, L"%s%s", baseName, Protocol::MappingSuffix);
+        std::swprintf(reqName, 128, L"%s%s", baseName, Protocol::RequestSuffix);
+        std::swprintf(resName, 128, L"%s%s", baseName, Protocol::ResponseSuffix);
 
         mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Protocol::Shared), mapName);
         if (!mapping_) return Fail("create-mapping");
@@ -57,13 +59,14 @@ public:
         if (gameDir) lstrcpynW(shared->GameDirectory, gameDir, Protocol::PathLength);
         if (pluginsDir) lstrcpynW(shared->PluginsDirectory, pluginsDir, Protocol::PathLength);
         if (logPath) lstrcpynW(shared->LogPath, logPath, Protocol::PathLength);
+        serial_ = 0;
 
         request_ = CreateEventW(nullptr, FALSE, FALSE, reqName);
         response_ = CreateEventW(nullptr, FALSE, FALSE, resName);
         if (!request_ || !response_) return Fail("create-events");
 
         wchar_t cmdLine[1024]{};
-        std::swprintf(cmdLine, 1024, L"\"%s\" \"%s\" \"%s\" \"%s\"", executable, mapName, reqName, resName);
+        std::swprintf(cmdLine, 1024, L"\"%s\" %s %s", executable, Protocol::ArgumentName, baseName);
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
@@ -74,33 +77,61 @@ public:
         CloseHandle(pi.hThread);
         process_ = pi.hProcess;
 
-        const HANDLE waits[2] = { response_, process_ };
-        const DWORD w = WaitForMultipleObjects(2, waits, FALSE, timeoutMs);
-        if (w != WAIT_OBJECT_0) {
-            Stop();
-            return Fail(w == WAIT_OBJECT_0 + 1 ? "helper-exited-early" : "helper-start-timeout");
+        // Helper answers the implicit startup request with ResponseSerial == 0 and ResponseStatus == Ok/Failed.
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        for (;;) {
+            const auto st = shared->ResponseStatus;
+            if (st == Protocol::Status::Ok) return true;
+            if (st == Protocol::Status::Failed) { Stop(); return Fail("helper-start-failed"); }
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) { Stop(); return Fail("helper-start-timeout"); }
+            const HANDLE waits[2] = { response_, process_ };
+            const DWORD w = WaitForMultipleObjects(2, waits, FALSE, static_cast<DWORD>(deadline - now));
+            if (w == WAIT_OBJECT_0 + 1) { Stop(); return Fail("helper-exited-early"); }
+            if (w == WAIT_FAILED) { Stop(); return Fail("wait-start"); }
         }
-        return true;
+    }
+
+    bool Post(Protocol::Command cmd)
+    {
+        if (!shared || !process_) return Fail("not-started");
+        shared->PublishRequest(cmd, ++serial_);
+        return SetEvent(request_) != 0 || Fail("set-request");
+    }
+
+    bool Collect(DWORD timeoutMs = 10000)
+    {
+        if (!shared || !process_) return Fail("not-started");
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        for (;;) {
+            const auto st = shared->ResponseFor(serial_);
+            if (st == Protocol::Status::Ok) return true;
+            if (st == Protocol::Status::Failed) return Fail("helper-failed");
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) return Fail("helper-timeout");
+            const HANDLE waits[2] = { response_, process_ };
+            const DWORD w = WaitForMultipleObjects(2, waits, FALSE, static_cast<DWORD>(deadline - now));
+            if (w == WAIT_OBJECT_0 + 1) return Fail("helper-exited");
+            if (w == WAIT_FAILED) return Fail("wait-helper");
+        }
     }
 
     bool Call(Protocol::Command cmd, DWORD timeoutMs = 10000)
     {
-        if (!shared || !process_) return Fail("not-started");
-        shared->Cmd = cmd;
-        MemoryBarrier();
-        if (!SetEvent(request_)) return Fail("set-request");
-        const HANDLE waits[2] = { response_, process_ };
-        const DWORD w = WaitForMultipleObjects(2, waits, FALSE, timeoutMs);
-        if (w != WAIT_OBJECT_0) return Fail(w == WAIT_OBJECT_0 + 1 ? "helper-exited" : "helper-timeout");
-        MemoryBarrier();
-        return shared->Status == Protocol::Status::Ok || Fail("helper-failed");
+        return Post(cmd) && Collect(timeoutMs);
+    }
+
+    HANDLE ProcessHandle() const { return process_; }
+
+    const char* Message() const
+    {
+        return shared ? shared->Message : "";
     }
 
     void Stop()
     {
         if (process_ && shared) {
-            shared->Cmd = Protocol::Command::Shutdown;
-            MemoryBarrier();
+            shared->PublishRequest(Protocol::Command::Shutdown, ++serial_);
             SetEvent(request_);
             if (WaitForSingleObject(process_, 2000) != WAIT_OBJECT_0) TerminateProcess(process_, 1);
         } else if (process_) {
@@ -111,6 +142,7 @@ public:
         if (response_) { CloseHandle(response_); response_ = nullptr; }
         if (shared) { UnmapViewOfFile(shared); shared = nullptr; }
         if (mapping_) { CloseHandle(mapping_); mapping_ = nullptr; }
+        serial_ = 0;
     }
 
 private:
@@ -118,6 +150,7 @@ private:
     HANDLE request_ = nullptr;
     HANDLE response_ = nullptr;
     HANDLE process_ = nullptr;
+    std::uint32_t serial_ = 0;
 
     bool Fail(const char* step)
     {
