@@ -5,10 +5,10 @@ The plugin captures Direct3D 9 resources from the original Steam campaign on Win
 ## Install and capture
 
 1. Install EchoPatch and put the x86 DXVK `d3d9.dll` beside `FEAR.exe`.
-2. Close F.E.A.R. and extract the release ZIP beside `FEAR.exe`. The plugin goes into `plugins/FEAR.RenderDiagnostics.asi`.
-3. Start the campaign and press `Ctrl+Shift+F8` during gameplay. You can also switch to the desktop, run `Capture-Next-Frame.cmd` from the game directory and return to the game. The script queues one capture. The plugin takes it once F.E.A.R. is in the foreground.
-4. Retrieve `plugins/FEAR.RenderDiagnostics.log` and the BMP files named on the `snapshot` lines after the capture completes. A one-frame GPU readback can pause the game briefly.
-5. The log starts fresh on each launch. Retain a separate copy when comparing two runs. To uninstall, remove `plugins/FEAR.RenderDiagnostics.asi` and `Capture-Next-Frame.cmd` after exiting the game.
+2. Close F.E.A.R. and extract the release ZIP beside `FEAR.exe`. The plugin goes into `plugins/FEAR.RenderFix.asi`.
+3. Start the campaign and press `Ctrl+Shift+F8` during gameplay to queue a diagnostic capture.
+4. Retrieve `plugins/FEAR.RenderFix.log` and the BMP files named on the `snapshot` lines after the capture completes. A one-frame GPU readback can pause the game briefly.
+5. The log starts fresh on each launch. Retain a separate copy when comparing two runs. To uninstall, remove `plugins/FEAR.RenderFix.asi` after exiting the game.
 
 Look for `status stage=hooks`, followed by `status stage=present` or `status stage=endscene-fallback`. `status stage=capture-start` identifies the trigger, and `capture-end` indicates a completed capture. Samples of render-target textures use the level-zero surface identity so they can be compared with render-target bindings in the same capture.
 

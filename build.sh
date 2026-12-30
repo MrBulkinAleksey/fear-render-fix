@@ -73,7 +73,6 @@ from zipfile import ZIP_DEFLATED, ZipFile
 with ZipFile("dist/FEAR.RenderFix.zip", "w", ZIP_DEFLATED) as package:
     package.write("build/FEAR.RenderFix.asi", "plugins/FEAR.RenderFix.asi")
     package.write("FEAR.RenderFix.ini", "plugins/FEAR.RenderFix.ini")
-    package.writestr("Capture-Next-Frame.cmd", Path("Capture-Next-Frame.cmd").read_text().replace("\n", "\r\n"))
     package.write("README.md", "README.md")
     package.write("LICENSE-CAS.txt", "LICENSE-CAS.txt")
     fsr_dir = os.environ.get("FEAR_FSR_REPLAY_DIR")
