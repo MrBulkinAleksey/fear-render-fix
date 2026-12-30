@@ -49,6 +49,7 @@ namespace {
 constexpr wchar_t LogName[] = L"FEAR.RenderFix.log";
 constexpr wchar_t CaptureRequestName[] = L"FEAR.RenderFix.request";
 constexpr wchar_t FsrReplayExecutable[] = L"fsr\\FEAR.FsrReplay.exe";
+constexpr wchar_t UniversalHelperExecutable[] = L"fsr\\dx12-render-helper.exe";
 constexpr unsigned MaxEvents = 512;
 
 enum class EventKind { BackBuffer, RenderTarget, DepthStencil, Texture, CopySource, CopyDestination };
@@ -2499,6 +2500,14 @@ struct LiveFsr {
     IDirect3DDevice9* device = nullptr;
     dxvk_bridge::Bridge* bridge = nullptr;
     fsr_client::Helper helper;
+    dx12_helper::Client universalHelper;
+    bool universal = false;        // ini [Helper] Universal = 1
+    unsigned universalBackend = 0; // 0 auto, 1 DLSS, 2 FSR, 3 Native
+    UpscalerProtocol::NeuralRenderingParams nr{};
+    bool nrEnabled = false;
+    fsr_live::Camera previousCamera{};
+    bool hasPreviousCamera = false;
+    std::uint64_t frameId = 0;
     bool helperStarted = false;
     std::uint64_t value = 0;       // last fence value submitted
     bool reset = true;
@@ -4439,6 +4448,7 @@ void DescribeDraw(IDirect3DDevice9* device, std::uint64_t shader, std::array<std
     }
 }
 
+#include "sikkmod_pass.inl"
 #include "live_helper.inl"
 
 bool PollCaptureRequest()
@@ -5696,6 +5706,29 @@ DWORD WINAPI Initialize(void* self)
         scale.requestedHeight = GetPrivateProfileIntW(L"FSR", L"OutputHeight", 0, path);
         Log("status stage=fsr-settings enabled=%d sharpness=%.2f upscale=%d output=%ux%u", live.enabled, live.sharpness,
             scale.wanted, scale.requestedWidth, scale.requestedHeight);
+        {
+            live.universal = GetPrivateProfileIntW(L"Helper", L"Universal", 0, path) != 0;
+            live.universalBackend = std::min(3u, unsigned(GetPrivateProfileIntW(L"Helper", L"Backend", 0, path)));
+            auto readNrFloat = [&](const wchar_t* key, const wchar_t* def, float lo, float hi, float fallback) {
+                wchar_t buf[32]{};
+                GetPrivateProfileStringW(L"NeuralRendering", key, def, buf, 32, path);
+                const float v = std::wcstof(buf, nullptr);
+                return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback;
+            };
+            live.nrEnabled = GetPrivateProfileIntW(L"NeuralRendering", L"Enabled", 0, path) != 0;
+            live.nr.Intensity = readNrFloat(L"Intensity", L"0.85", 0.0f, 1.0f, 0.85f);
+            live.nr.Style = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"NeuralRendering", L"Style", 0, path)), 0, 2);
+            live.nr.LocalStructure = readNrFloat(L"LocalStructure", L"1.15", 0.0f, 2.0f, 1.15f);
+            live.nr.LocalTone = readNrFloat(L"LocalTone", L"1.1", 0.0f, 2.0f, 1.1f);
+            live.nr.SkinStructure = readNrFloat(L"SkinStructure", L"0.45", -1.0f, 2.0f, 0.45f);
+            live.nr.UseAutoMask = GetPrivateProfileIntW(L"NeuralRendering", L"AutoMask", 1, path) != 0 ? 1u : 0u;
+            live.nr.Passes = static_cast<std::uint32_t>(std::clamp(static_cast<int>(GetPrivateProfileIntW(L"NeuralRendering", L"Passes", 1, path)), 1, 4));
+            live.nr.Scale = readNrFloat(L"Scale", L"1.0", 0.5f, 1.0f, 1.0f);
+            live.nr.HaloGuard = readNrFloat(L"HaloGuard", L"0.0", 0.0f, 1.0f, 0.0f);
+            live.nr.Interleave = GetPrivateProfileIntW(L"NeuralRendering", L"Interleave", 1, path) != 0 ? 1u : 0u;
+            Log("status stage=helper-settings universal=%d backend=%u nr=%d nr_passes=%u nr_interleave=%u",
+                live.universal ? 1 : 0, live.universalBackend, live.nrEnabled ? 1 : 0, live.nr.Passes, live.nr.Interleave);
+        }
         const auto level = static_cast<int>(GetPrivateProfileIntW(L"TextureQuality", L"Anisotropy", 8, path));
         if (level >= 2) anisotropy = anisotropyOn = static_cast<DWORD>(std::min(level, 16));
         Log("status stage=material-anisotropy level=%lu toggle=Ctrl+Shift+F11", static_cast<unsigned long>(anisotropy));

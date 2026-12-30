@@ -15,6 +15,7 @@
 
 #include "fsr_link.hpp"
 #include "rt_link.hpp"
+#include "dx12_helper_client.hpp"
 
 namespace dxvk_bridge {
 
@@ -552,6 +553,168 @@ public:
         vk_.vkSignalSemaphore(device_, &signal);
     }
 
+    bool PrepareUniversalGameFence(UpscalerProtocol::Shared& shared, HANDLE helperProcess)
+    {
+        DestroySemaphores();
+        shared.InputFenceHandle = 0;
+        shared.OutputFenceHandle = 0;
+        if (!wine_ || !helperProcess || !vk_.vkGetSemaphoreWin32HandleKHR) return false;
+        if (!ExportSemaphore(inputSemaphore_, helperProcess, shared.InputFenceHandle) ||
+            !ExportSemaphore(outputSemaphore_, helperProcess, shared.OutputFenceHandle)) {
+            DestroySemaphores();
+            shared.InputFenceHandle = 0;
+            shared.OutputFenceHandle = 0;
+            return false;
+        }
+        return true;
+    }
+
+    bool ImportUniversal(UpscalerProtocol::Shared& shared, uint32_t width, uint32_t height,
+        uint32_t outputWidth, uint32_t outputHeight)
+    {
+        ReleaseImages();
+        gameFence_ = wine_ && (shared.Flags & UpscalerProtocol::ConfigureFlags::GameFence) != 0;
+        if (!gameFence_) DestroySemaphores();
+
+        using T = UpscalerProtocol::Texture;
+        auto h = [&](T t) { return reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.TextureHandles[static_cast<size_t>(t)])); };
+        bool ok =
+            ImportImage(uColor_, h(T::Color), width, height, VK_FORMAT_R16G16B16A16_SFLOAT) &&
+            ImportImage(uDepth_, h(T::Depth), width, height, VK_FORMAT_R32_SFLOAT) &&
+            ImportImage(uMotion_, h(T::Motion), width, height, VK_FORMAT_R16G16_SFLOAT) &&
+            ImportImage(uOutput_, h(T::Output), outputWidth, outputHeight, VK_FORMAT_R16G16B16A16_SFLOAT);
+        if (!wine_) {
+            ok = ok &&
+                ImportFence(inputSemaphore_, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.InputFenceHandle))) &&
+                ImportFence(outputSemaphore_, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.OutputFenceHandle)));
+        }
+        for (auto& handle : shared.TextureHandles) {
+            if (handle) CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)));
+            handle = 0;
+        }
+        for (auto* handle : {&shared.InputFenceHandle, &shared.OutputFenceHandle}) {
+            if (*handle) CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(*handle)));
+            *handle = 0;
+        }
+        if (!ok) {
+            ReleaseImports();
+            return false;
+        }
+        width_ = width;
+        height_ = height;
+        outputWidth_ = outputWidth;
+        outputHeight_ = outputHeight;
+        return true;
+    }
+
+    template <typename Texture>
+    bool SubmitUniversalFrame(Texture* colorTex, Texture* depthTex, Texture* motionTex, Texture* outputTex, uint64_t value)
+    {
+        GameImage color, depth, motion, dst;
+        if (!GetGameImage(colorTex, color) || !GetGameImage(depthTex, depth) ||
+            !GetGameImage(motionTex, motion) || !GetGameImage(outputTex, dst))
+            return Fail("universal-image-lookup");
+
+        auto& slot = NextSlot();
+        VkCommandBuffer inputs = slot.inputs;
+        Begin(inputs);
+        VkImageMemoryBarrier before[6], after[6];
+        unsigned count = 0;
+        const auto shareIn = [&](const GameImage& src, SharedImage& sharedImg) {
+            before[count] = ImageBarrier(src.image, src.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            after[count++] = ImageBarrier(src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src.layout,
+                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+            before[count] = ImageBarrier(sharedImg.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0, VK_ACCESS_TRANSFER_WRITE_BIT);
+            after[count++] = ImageBarrier(sharedImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, 0, queueFamily_, VK_QUEUE_FAMILY_EXTERNAL);
+        };
+        shareIn(color, uColor_);
+        shareIn(depth, uDepth_);
+        shareIn(motion, uMotion_);
+        vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+            0, nullptr, count, before);
+        const VkImageCopy inCopy = FullCopy(width_, height_);
+        vk_.vkCmdCopyImage(inputs, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, uColor_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inCopy);
+        vk_.vkCmdCopyImage(inputs, depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, uDepth_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inCopy);
+        vk_.vkCmdCopyImage(inputs, motion.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, uMotion_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inCopy);
+        vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+            0, nullptr, count, after);
+        if (!Check(vk_.vkEndCommandBuffer(inputs), "end-universal-inputs")) return false;
+
+        VkCommandBuffer output = slot.output;
+        Begin(output);
+        VkImageMemoryBarrier outBefore[2] = {
+            ImageBarrier(uOutput_.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                0, VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_EXTERNAL, queueFamily_),
+            ImageBarrier(dst.image, dst.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT),
+        };
+        VkImageMemoryBarrier outAfter[2] = {
+            ImageBarrier(uOutput_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_ACCESS_TRANSFER_READ_BIT, 0, queueFamily_, VK_QUEUE_FAMILY_EXTERNAL),
+            ImageBarrier(dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dst.layout,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT),
+        };
+        vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+            0, nullptr, 2, outBefore);
+        const VkImageCopy outCopy = FullCopy(outputWidth_, outputHeight_);
+        vk_.vkCmdCopyImage(output, uOutput_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &outCopy);
+        vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+            0, nullptr, 2, outAfter);
+        if (!Check(vk_.vkEndCommandBuffer(output), "end-universal-output")) return false;
+
+        if (WaitOnCpu()) {
+            VkSubmitInfo submit{};
+            submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &inputs;
+            interop_->LockSubmissionQueue();
+            const VkResult submitted = vk_.vkQueueSubmit(queue_, 1, &submit, slot.fence);
+            interop_->ReleaseSubmissionQueue();
+            if (!Check(submitted, "queue-submit-universal-inputs")) return false;
+            vk_.vkWaitForFences(device_, 1, &slot.fence, VK_TRUE, 2000000000ull);
+            vk_.vkResetFences(device_, 1, &slot.fence);
+            pendingOutputSlot_ = slot_;
+            hasPendingOutput_ = true;
+            return true;
+        }
+
+        VkTimelineSemaphoreSubmitInfo signalInfo{};
+        signalInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+        signalInfo.signalSemaphoreValueCount = 1;
+        signalInfo.pSignalSemaphoreValues = &value;
+        VkTimelineSemaphoreSubmitInfo waitInfo{};
+        waitInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+        waitInfo.waitSemaphoreValueCount = 1;
+        waitInfo.pWaitSemaphoreValues = &value;
+        const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+
+        VkSubmitInfo submits[2]{};
+        submits[0].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submits[0].pNext = &signalInfo;
+        submits[0].commandBufferCount = 1;
+        submits[0].pCommandBuffers = &inputs;
+        submits[0].signalSemaphoreCount = 1;
+        submits[0].pSignalSemaphores = &inputSemaphore_;
+
+        submits[1].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submits[1].pNext = &waitInfo;
+        submits[1].waitSemaphoreCount = 1;
+        submits[1].pWaitSemaphores = &outputSemaphore_;
+        submits[1].pWaitDstStageMask = &waitStage;
+        submits[1].commandBufferCount = 1;
+        submits[1].pCommandBuffers = &output;
+
+        interop_->LockSubmissionQueue();
+        const VkResult submitted = vk_.vkQueueSubmit(queue_, 2, submits, slot.fence);
+        interop_->ReleaseSubmissionQueue();
+        if (!Check(submitted, "queue-submit-universal")) return false;
+        slot.submitted = true;
+        return true;
+    }
+
     void ReleaseImports()
     {
         ReleaseImages();
@@ -585,6 +748,7 @@ private:
     std::array<Slot, 4> slots_{};
     unsigned slot_ = 0;
     std::array<SharedImage, fsr_link::TextureCount> images_{};
+    SharedImage uColor_{}, uDepth_{}, uMotion_{}, uOutput_{};
     VkSemaphore inputSemaphore_ = VK_NULL_HANDLE;
     VkSemaphore outputSemaphore_ = VK_NULL_HANDLE;
     uint32_t width_ = 0, height_ = 0, outputWidth_ = 0, outputHeight_ = 0;
@@ -605,6 +769,11 @@ private:
             if (image.image) vk_.vkDestroyImage(device_, image.image, nullptr);
             if (image.memory) vk_.vkFreeMemory(device_, image.memory, nullptr);
             image = {};
+        }
+        for (auto* image : {&uColor_, &uDepth_, &uMotion_, &uOutput_}) {
+            if (image->image) vk_.vkDestroyImage(device_, image->image, nullptr);
+            if (image->memory) vk_.vkFreeMemory(device_, image->memory, nullptr);
+            *image = {};
         }
     }
 

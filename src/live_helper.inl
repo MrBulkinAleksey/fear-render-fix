@@ -7,6 +7,7 @@ void LiveFail(const char* stage, const char* reason, long code, const char* mess
     // A copy of the output may wait for a fence value the helper will not signal any more
     if (live.bridge && live.value) live.bridge->SignalFromCpu(live.value);
     live.helper.Stop();
+    live.universalHelper.Stop();
 }
 
 bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
@@ -22,6 +23,71 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         }
         Log("status stage=fsr-dxvk luid=%08lX:%08lX", static_cast<unsigned long>(live.bridge->luid.HighPart),
             static_cast<unsigned long>(live.bridge->luid.LowPart));
+    }
+    if (live.universal) {
+        if (!live.helperStarted) {
+            wchar_t executable[MAX_PATH]{}, pluginsDir[MAX_PATH]{}, logPath[MAX_PATH]{};
+            if (!SiblingPath(pluginModule, UniversalHelperExecutable, executable) ||
+                GetFileAttributesW(executable) == INVALID_FILE_ATTRIBUTES) {
+                LiveFail("helper", "universal-helper-missing", 0);
+                return false;
+            }
+            SiblingPath(pluginModule, L"fsr", pluginsDir);
+            SiblingPath(pluginModule, L"FEAR.RenderFix.Helper.log", logPath);
+            Log("status stage=universal-helper-start");
+            if (!live.universalHelper.Start(executable, pluginsDir, pluginsDir, logPath, live.bridge->luid, 20000)) {
+                LiveFail("helper", live.universalHelper.failure, static_cast<long>(live.universalHelper.error),
+                    live.universalHelper.Message());
+                return false;
+            }
+            live.helperStarted = true;
+            Log("status stage=universal-helper-ready dlss=%u fsr=%u dxr=%u fg=%u msg=\"%s\"",
+                live.universalHelper.shared->DLSSAvailable, live.universalHelper.shared->FSRAvailable,
+                live.universalHelper.shared->DXRAvailable, live.universalHelper.shared->FrameGenerationAvailable,
+                live.universalHelper.Message());
+        }
+        if (live.bridge->Width() != live.width || live.bridge->Height() != live.height ||
+            live.bridge->OutputWidth() != outputWidth || live.bridge->OutputHeight() != outputHeight) {
+            auto& shared = *live.universalHelper.shared;
+            namespace P = UpscalerProtocol;
+            P::Backend backend = P::Backend::FSR;
+            if (live.universalBackend == 1 && shared.DLSSAvailable) backend = P::Backend::DLSS;
+            else if (live.universalBackend == 2 && shared.FSRAvailable) backend = P::Backend::FSR;
+            else if (live.universalBackend == 3) backend = P::Backend::Native;
+            else backend = shared.DLSSAvailable ? P::Backend::DLSS : P::Backend::FSR;
+
+            shared.ConfigureBackend = backend;
+            shared.Width = live.width;
+            shared.Height = live.height;
+            shared.OutputWidth = outputWidth;
+            shared.OutputHeight = outputHeight;
+            shared.MaxWidth = live.width;
+            shared.MaxHeight = live.height;
+            shared.Flags = P::ConfigureFlags::HighDynamicRange |
+                P::ConfigureFlags::OptionalReactive |
+                (live.nrEnabled ? P::ConfigureFlags::NeuralRendering : 0u);
+            if (live.bridge->IsWine()) {
+                shared.Flags |= P::ConfigureFlags::Wine;
+                if (live.bridge->PrepareUniversalGameFence(shared, live.universalHelper.ProcessHandle()))
+                    shared.Flags |= P::ConfigureFlags::GameFence;
+            }
+            shared.NeuralRendering = live.nr;
+            if (!live.universalHelper.Call(P::Command::Configure, 15000)) {
+                LiveFail("configure", live.universalHelper.failure, static_cast<long>(live.universalHelper.error),
+                    live.universalHelper.Message());
+                return false;
+            }
+            if (!live.bridge->ImportUniversal(shared, live.width, live.height, outputWidth, outputHeight)) {
+                LiveFail("import", live.bridge->failure, live.bridge->result);
+                return false;
+            }
+            live.reset = true;
+            live.hasPreviousCamera = false;
+            Log("status stage=universal-configured backend=%u width=%u height=%u output=%ux%u nr=%d wine=%d cpu_sync=%d",
+                static_cast<unsigned>(backend), live.width, live.height, outputWidth, outputHeight,
+                live.nrEnabled ? 1 : 0, live.bridge->IsWine(), live.bridge->WaitOnCpu());
+        }
+        return true;
     }
     if (!live.helperStarted) {
         wchar_t executable[MAX_PATH];
@@ -280,6 +346,80 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     const UINT outputWidth = scaled ? scale.outputWidth : live.width;
     const UINT outputHeight = scaled ? scale.outputHeight : live.height;
     if (!LiveReady(device, outputWidth, outputHeight)) return;
+
+    if (live.universal) {
+        if (diffuseOnly) return;
+        fsr_live::Camera camera{};
+        try {
+            camera = fsr_live::RecoverCamera(live.camera);
+        } catch (const std::exception&) {
+            return;
+        }
+        const double clipScale = double(live.clipDepthScale) / (256.0 * 65536.0);
+        if (!std::isfinite(clipScale) || clipScale <= 0) return;
+
+        const bool reset = live.reset || !live.hasPreviousCamera || !fsr_live::SameProjection(camera, live.previousCamera);
+        const fsr_live::Matrix reproject = reset ? fsr_live::Matrix{} :
+            fsr_live::Multiply(live.previousCamera.viewProjection, fsr_live::Inverse(camera.viewProjection));
+        IDirect3DTexture9* objectMotion = motion.written && motion.texture && motion.width == live.width && motion.height == live.height
+            ? motion.texture : nullptr;
+
+        if (!sikkmodPass.Decode(device, source, live.packedDepth, objectMotion, reproject,
+                static_cast<float>(camera.zFromW), static_cast<float>(camera.zIntercept), static_cast<float>(clipScale),
+                !reset, live.width, live.height, outputWidth, outputHeight))
+            return;
+
+        live.bridge->Flush();
+        const std::uint64_t value = live.value + 1;
+        if (!live.bridge->SubmitUniversalFrame(sikkmodPass.colorF16, sikkmodPass.depthR32, sikkmodPass.motionRG16,
+                sikkmodPass.outputF16, value)) {
+            LiveFail("universal-submit", live.bridge->failure, live.bridge->result);
+            return;
+        }
+        live.value = value;
+
+        auto& shared = *live.universalHelper.shared;
+        const double sinceLast = live.lastEvaluate.QuadPart && live.frequency.QuadPart
+            ? double(start.QuadPart - live.lastEvaluate.QuadPart) * 1000.0 / double(live.frequency.QuadPart) : 0.0;
+        live.lastEvaluate = start;
+        shared.WaitValue = value;
+        shared.SignalValue = value;
+        shared.RenderWidth = live.width;
+        shared.RenderHeight = live.height;
+        shared.JitterX = live.jitterPixels[0];
+        shared.JitterY = live.jitterPixels[1];
+        shared.MotionScaleX = static_cast<float>(live.width);
+        shared.MotionScaleY = static_cast<float>(live.height);
+        shared.CameraNear = static_cast<float>(camera.nearPlane);
+        shared.CameraFar = static_cast<float>(camera.farPlane > 0 ? camera.farPlane : 10000.0);
+        shared.CameraFovY = static_cast<float>(camera.verticalFov);
+        shared.FrameTimeMs = (sinceLast > 0 && sinceLast <= 250) ? static_cast<float>(sinceLast) : (1000.0f / 60.0f);
+        shared.Sharpness = live.sharpness;
+        shared.Reset = reset ? 1u : 0u;
+        shared.FrameId = ++live.frameId;
+        shared.HasReactive = 0;
+        shared.HudLess = 0;
+        shared.NeuralRendering = live.nr;
+        if (!live.universalHelper.Call(UpscalerProtocol::Command::Evaluate, 10000)) {
+            LiveFail("universal-evaluate", live.universalHelper.failure, static_cast<long>(live.universalHelper.error),
+                live.universalHelper.Message());
+            return;
+        }
+        if (live.bridge->WaitOnCpu() && !live.bridge->FinishOutput()) {
+            live.reset = true;
+            return;
+        }
+        IDirect3DSurface9* target = source;
+        if (scaled && (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target)) || !target)) return;
+        sikkmodPass.Encode(device, target, outputWidth, outputHeight);
+        if (scaled) IDirect3DSurface9_Release(target);
+        live.previousCamera = camera;
+        live.hasPreviousCamera = true;
+        live.reset = false;
+        live.wroteOutput = true;
+        ++live.evaluatedFrames;
+        return;
+    }
     // The helper took the request before; it answers once its GPU work for it is queued
     if (!live.helper.Collect(2000)) {
         LiveFail("evaluate", live.helper.failure, static_cast<long>(live.helper.error), live.helper.Message());
