@@ -14,8 +14,48 @@ void LiveFail(const char* stage, const char* reason, long code, const char* mess
     live.universalHelper.Stop();
 }
 
+bool helperConfiguredNr = false;
+bool helperAttemptedNr = false;
+
+void ApplyLiveNrRequests()
+{
+    const int nrReq = live_server::nrRequest.exchange(-1, std::memory_order_relaxed);
+    if (nrReq >= 0) {
+        live.nrEnabled = nrReq != 0;
+        live.nr.Enabled = live.nrEnabled ? 1u : 0u;
+        if (live.nrEnabled && !helperConfiguredNr) helperAttemptedNr = false;
+        Log("status stage=nr-live enabled=%d", live.nrEnabled ? 1 : 0);
+    }
+    const int passes = live_server::nrPassesRequest.exchange(-1, std::memory_order_relaxed);
+    if (passes >= 1 && passes <= 4) {
+        live.nr.Passes = static_cast<std::uint32_t>(passes);
+        Log("status stage=nr-live passes=%d", passes);
+    }
+    const int style = live_server::nrStyleRequest.exchange(-1, std::memory_order_relaxed);
+    if (style >= 0 && style <= 2) {
+        live.nr.Style = style;
+        Log("status stage=nr-live style=%d", style);
+    }
+    const int intensity = live_server::nrIntensityMilli.exchange(-1, std::memory_order_relaxed);
+    if (intensity >= 0) {
+        live.nr.Intensity = float(intensity) / 1000.0f;
+        Log("status stage=nr-live intensity=%.3f", live.nr.Intensity);
+    }
+    const int interleave = live_server::nrInterleaveRequest.exchange(-1, std::memory_order_relaxed);
+    if (interleave >= 0) {
+        live.nr.Interleave = interleave ? 1u : 0u;
+        Log("status stage=nr-live interleave=%d", interleave ? 1 : 0);
+    }
+    const int halo = live_server::nrHaloMilli.exchange(-1, std::memory_order_relaxed);
+    if (halo >= 0) {
+        live.nr.HaloGuard = float(halo) / 1000.0f;
+        Log("status stage=nr-live halo=%.3f", live.nr.HaloGuard);
+    }
+}
+
 bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
 {
+    ApplyLiveNrRequests();
     if (live.device != device) {
         // A new device: the bridge of the old one is abandoned, its Vulkan device may be gone
         live.bridge = new (std::nothrow) dxvk_bridge::Bridge;
@@ -49,8 +89,10 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
             live.universalHelper.shared->DXRAvailable, live.universalHelper.shared->FrameGenerationAvailable,
             live.universalHelper.Message());
     }
+    const bool needNrReconfigure = live.nrEnabled && !helperConfiguredNr && !helperAttemptedNr;
     if (live.bridge->Width() != live.width || live.bridge->Height() != live.height ||
-        live.bridge->OutputWidth() != outputWidth || live.bridge->OutputHeight() != outputHeight) {
+        live.bridge->OutputWidth() != outputWidth || live.bridge->OutputHeight() != outputHeight ||
+        needNrReconfigure) {
         auto& shared = *live.universalHelper.shared;
         namespace P = UpscalerProtocol;
         P::Backend backend = P::Backend::FSR;
@@ -93,9 +135,11 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         }
         live.reset = true;
         live.hasPreviousCamera = false;
-        Log("status stage=universal-configured backend=%u width=%u height=%u output=%ux%u nr=%d dxr=%d rt_imported=%d wine=%d cpu_sync=%d",
+        helperConfiguredNr = (shared.Flags & P::ConfigureFlags::NeuralRendering) != 0;
+        if (live.nrEnabled) helperAttemptedNr = true;
+        Log("status stage=universal-configured backend=%u width=%u height=%u output=%ux%u nr=%d nr_active=%d dxr=%d rt_imported=%d wine=%d cpu_sync=%d",
             static_cast<unsigned>(backend), live.width, live.height, outputWidth, outputHeight,
-            live.nrEnabled ? 1 : 0, wantDxr ? 1 : 0, live.bridge->HasUniversalRt() ? 1 : 0,
+            live.nrEnabled ? 1 : 0, helperConfiguredNr ? 1 : 0, wantDxr ? 1 : 0, live.bridge->HasUniversalRt() ? 1 : 0,
             live.bridge->IsWine(), live.bridge->WaitOnCpu());
     }
     return true;

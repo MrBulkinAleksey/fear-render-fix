@@ -1964,7 +1964,31 @@ bool UniversalRtRequested()
 
 IDirect3DTexture9* RtReflectionTargetForFrame(IDirect3DDevice9* device, bool wanted, UINT width, UINT height)
 {
-    return RtCopyForFrame(rtReflectionCopy, device, wanted, width, height, D3DFMT_A16B16G16R16F);
+    auto& copy = rtReflectionCopy;
+    const bool ready = wanted && !copy.failed && rtUniversal.packet &&
+        rtUniversal.packet->Result == RenderScene::Status::Ready && rtUniversal.packet->BuiltInstances > 0;
+    if (!ready) {
+        copy.copies = 0;
+        return nullptr;
+    }
+    if (copy.device != device || copy.width != width || copy.height != height || copy.format != D3DFMT_A16B16G16R16F)
+        ReleaseRtCopy(copy);
+    if (!copy.texture) {
+        const HRESULT created = IDirect3DDevice9_CreateTexture(device, width, height, 1, D3DUSAGE_RENDERTARGET,
+            D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &copy.texture, nullptr);
+        if (FAILED(created)) {
+            Log("error stage=rt-copy-texture name=%s hresult=0x%08X", copy.name, unsigned(created));
+            copy.texture = nullptr;
+            copy.failed = true;
+            return nullptr;
+        }
+        copy.device = device;
+        copy.width = width;
+        copy.height = height;
+        copy.format = D3DFMT_A16B16G16R16F;
+        Log("status stage=rt-copy name=%s size=%ux%u", copy.name, width, height);
+    }
+    return copy.texture;
 }
 
 void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool hasDiffuseGuide, bool hasReflectionTarget)
@@ -2138,10 +2162,11 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     frame.SunDirection[2] = 0.953939f;
     frame.SunIntensity = 0.0f;
     frame.SunColor[0] = frame.SunColor[1] = frame.SunColor[2] = 1.0f;
+    const float ambientLevel = float(live_server::dxrAmbientMilli.load(std::memory_order_relaxed)) / 1000.0f;
     frame.AmbientScale = 1.0f;
-    frame.AmbientColor[0] = 0.04f;
-    frame.AmbientColor[1] = 0.04f;
-    frame.AmbientColor[2] = 0.04f;
+    frame.AmbientColor[0] = ambientLevel;
+    frame.AmbientColor[1] = ambientLevel;
+    frame.AmbientColor[2] = ambientLevel;
     frame.SkyZenithColor[0] = 0.02f;
     frame.SkyZenithColor[1] = 0.03f;
     frame.SkyZenithColor[2] = 0.05f;
@@ -2149,7 +2174,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     frame.SkyHorizonColor[1] = 0.05f;
     frame.SkyHorizonColor[2] = 0.07f;
     frame.MaxRayDistance = 80.0f;
-    frame.FullRoughness = 0.35f;
+    frame.FullRoughness = float(live_server::dxrFullRoughnessMilli.load(std::memory_order_relaxed)) / 1000.0f;
     frame.GlossCutoff = 0.05f;
     frame.Wetness = 0.0f;
     frame.NearClip = std::max(0.01f, static_cast<float>(camera.nearPlane * 0.01));
@@ -2165,9 +2190,14 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     if (historyValid) rtFlags |= F::HistoryValid;
     if (hasDiffuseGuide) rtFlags |= F::HasDiffuse;
     if (rtReflections && hasReflectionTarget) rtFlags |= F::Reflections;
-    if (rtBounce) rtFlags |= F::DiffuseGI | F::NrdDiffuse;
+    if (rtBounce) {
+        rtFlags |= F::DiffuseGI;
+        if (live_server::dxrNrdEnabled.load(std::memory_order_relaxed)) rtFlags |= F::NrdDiffuse;
+    }
     if (rtAmbientOcclusion) rtFlags |= F::AmbientOcclusion;
     if (rtLampShadows) rtFlags |= F::LocalShadows;
+    if (live_server::dxrReservoirsEnabled.load(std::memory_order_relaxed)) rtFlags |= F::Reservoirs;
+    if (live_server::dxrProbesEnabled.load(std::memory_order_relaxed)) rtFlags |= F::Probes;
     frame.Flags = rtFlags;
 
     // Convert F.E.A.R. level lights to RenderScene::Light (Z-up, meters)

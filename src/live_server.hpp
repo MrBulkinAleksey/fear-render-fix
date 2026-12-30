@@ -165,11 +165,24 @@ constexpr LightPosition UnpackLightPosition(std::uint64_t packed)
 
 inline std::atomic<std::uint64_t> contactLightRequest = 0;
 inline std::atomic<std::uint64_t> contactLightPosition = AllContactLights;
+// Live Neural Rendering & universal DXR toggles
+inline std::atomic<int> nrRequest = -1;
+inline std::atomic<int> nrPassesRequest = -1;
+inline std::atomic<int> nrStyleRequest = -1;
+inline std::atomic<int> nrIntensityMilli = -1;
+inline std::atomic<int> nrInterleaveRequest = -1;
+inline std::atomic<int> nrHaloMilli = -1;
+inline std::atomic<int> dxrNrdEnabled = 1;
+inline std::atomic<int> dxrReservoirsEnabled = 1;
+inline std::atomic<int> dxrProbesEnabled = 0;
+inline std::atomic<int> dxrFullRoughnessMilli = 350;
+inline std::atomic<int> dxrAmbientMilli = 40;
 inline HMODULE pluginModule = nullptr;
 inline const unsigned char* imageBase = nullptr;
 inline unsigned imageSize = 0;
 inline wchar_t renderLog[MAX_PATH]{};
 inline wchar_t dxvkLog[MAX_PATH]{};
+inline wchar_t helperLog[MAX_PATH]{};
 
 inline bool SiblingPath(HMODULE module, const wchar_t* name, wchar_t (&path)[MAX_PATH])
 {
@@ -731,10 +744,83 @@ inline void Serve(SOCKET client)
                 skinWidthRequest.store(int(width * 1000 + 0.5), std::memory_order_relaxed);
                 SendStatus(client, true);
             }
+        } else if (command == "nr on" || command == "nr off") {
+            nrRequest.store(command == "nr on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command.starts_with("nr-passes ")) {
+            unsigned passes = 0;
+            if (!ParseUnsigned(command.substr(10), passes) || passes < 1 || passes > 4) {
+                Error(client, "expected 1-4");
+            } else {
+                nrPassesRequest.store(int(passes), std::memory_order_relaxed);
+                SendStatus(client, true);
+            }
+        } else if (command.starts_with("nr-style ")) {
+            unsigned style = 0;
+            if (!ParseUnsigned(command.substr(9), style) || style > 2) {
+                Error(client, "expected 0-2");
+            } else {
+                nrStyleRequest.store(int(style), std::memory_order_relaxed);
+                SendStatus(client, true);
+            }
+        } else if (command.starts_with("nr-intensity ")) {
+            const std::string text(command.substr(13));
+            char* end = nullptr;
+            const double val = std::strtod(text.c_str(), &end);
+            if (end == text.c_str() || *end || !(val >= 0.0) || val > 2.0) {
+                Error(client, "expected 0-2");
+            } else {
+                nrIntensityMilli.store(int(val * 1000.0 + 0.5), std::memory_order_relaxed);
+                SendStatus(client, true);
+            }
+        } else if (command == "nr-interleave on" || command == "nr-interleave off") {
+            nrInterleaveRequest.store(command == "nr-interleave on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command.starts_with("nr-halo ")) {
+            const std::string text(command.substr(8));
+            char* end = nullptr;
+            const double val = std::strtod(text.c_str(), &end);
+            if (end == text.c_str() || *end || !(val >= 0.0) || val > 1.0) {
+                Error(client, "expected 0-1");
+            } else {
+                nrHaloMilli.store(int(val * 1000.0 + 0.5), std::memory_order_relaxed);
+                SendStatus(client, true);
+            }
+        } else if (command == "dxr-nrd on" || command == "dxr-nrd off") {
+            dxrNrdEnabled.store(command == "dxr-nrd on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command == "dxr-reservoirs on" || command == "dxr-reservoirs off") {
+            dxrReservoirsEnabled.store(command == "dxr-reservoirs on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command == "dxr-probes on" || command == "dxr-probes off") {
+            dxrProbesEnabled.store(command == "dxr-probes on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command.starts_with("dxr-roughness ")) {
+            const std::string text(command.substr(14));
+            char* end = nullptr;
+            const double val = std::strtod(text.c_str(), &end);
+            if (end == text.c_str() || *end || !(val >= 0.05) || val > 1.0) {
+                Error(client, "expected 0.05-1.0");
+            } else {
+                dxrFullRoughnessMilli.store(int(val * 1000.0 + 0.5), std::memory_order_relaxed);
+                SendStatus(client, true);
+            }
+        } else if (command.starts_with("dxr-ambient ")) {
+            const std::string text(command.substr(12));
+            char* end = nullptr;
+            const double val = std::strtod(text.c_str(), &end);
+            if (end == text.c_str() || *end || !(val >= 0.0) || val > 1.0) {
+                Error(client, "expected 0-1");
+            } else {
+                dxrAmbientMilli.store(int(val * 1000.0 + 0.5), std::memory_order_relaxed);
+                SendStatus(client, true);
+            }
         } else if (command == "log render") {
             SendFile(client, renderLog, MaxLogBytes, true);
         } else if (command == "log dxvk") {
             SendFile(client, dxvkLog, MaxLogBytes, true);
+        } else if (command == "log helper") {
+            SendFile(client, helperLog, MaxLogBytes, true);
         } else if (command.starts_with("snapshot ")) {
             ReadSnapshot(client, command.substr(9));
         } else if (command.starts_with("memory ")) {
@@ -765,7 +851,8 @@ inline bool Start(HMODULE module, unsigned port)
 {
     pluginModule = module;
     if (!SiblingPath(module, L"FEAR.RenderFix.log", renderLog) ||
-        !SiblingPath(nullptr, L"FEAR_d3d9.log", dxvkLog)) return false;
+        !SiblingPath(nullptr, L"FEAR_d3d9.log", dxvkLog) ||
+        !SiblingPath(module, L"FEAR.RenderFix.Helper.log", helperLog)) return false;
 
     imageBase = reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr));
     if (imageBase) {
