@@ -70,15 +70,30 @@ def main() -> None:
     executable = output / "FEAR.FsrReplay.exe"
     subprocess.run([
         "cl", "/nologo", "/std:c++20", "/EHsc", "/O2", "/W4", "/utf-8", "/MT",
-        f"/I{sdk / 'api/include'}", f"/I{sdk / 'upscalers/include'}", f"/I{sdk / 'framegeneration/include'}", f"/I{output}", f"/Fe:{executable}",
+        f"/I{sdk / 'api/include'}", f"/I{sdk / 'upscalers/include'}", f"/I{sdk / 'framegeneration/include'}",
+        f"/I{output}", f"/Fe:{executable}",
         str(repo / "src/fsr_replay.cpp"), "/link", "d3d12.lib", "dxgi.lib",
     ], cwd=output, check=True)
+
+    # Also build the standalone universal dx12-render-helper.exe (DLSS + FSR + FG + DXR + NRD + DLSSNR)
+    dx12_helper = repo / "external" / "dx12-render-helper"
+    helper_build = repo / "build" / "dx12-render-helper"
+    helper_bin = repo / "build" / "dx12-render-helper-bin"
+    subprocess.run([
+        "python", str(dx12_helper / "build_standalone.py"),
+        "--build-dir", str(helper_build),
+        "--bin-dir", str(helper_bin),
+        "--exe-name", "dx12-render-helper.exe",
+    ], check=True)
 
     archive = repo / "dist" / "FEAR.FsrReplay.zip"
     archive.parent.mkdir(exist_ok=True)
     with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=3) as package:
         for file in (executable, *dlls):
             package.write(file, file.name)
+        for extra in (helper_bin / "dx12-render-helper.exe", *helper_bin.glob("FusionFix.NRD.*")):
+            if extra.exists():
+                package.write(extra, extra.name)
         package.write(notice, "AMD-FSR-SDK-LICENSE.md")
         package.write(repo / "README.md", "README.md")
     with ZipFile(archive) as package, TemporaryDirectory(prefix="fear-fsr-replay-") as smoke_test:
