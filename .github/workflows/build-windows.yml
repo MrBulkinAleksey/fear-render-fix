@@ -37,9 +37,8 @@ jobs:
         with:
           path: |
             ~/.cache/zig
-            build/external
             build/include
-          key: build-${{ runner.os }}-zig-0.17.1-${{ hashFiles('build.sh', 'external/**', 'src/stb_image.cpp') }}
+          key: build-${{ runner.os }}-zig-0.17.1-${{ hashFiles('build.sh') }}
           restore-keys: build-${{ runner.os }}-zig-0.17.1-
 
       - name: Build and check the package

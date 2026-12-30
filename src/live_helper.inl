@@ -102,10 +102,8 @@ void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const R
 IDirect3DTexture9* CopyNativeColor(IDirect3DDevice9* device, IDirect3DSurface9* source);
 void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* nativeColor,
     FrameDiffuse& diffuse, bool diffuseOnly);
-void ApplyEffects(IDirect3DDevice9* device, IDirect3DSurface9* source);
-void ApplyEffectsAfterUpscale(IDirect3DDevice9* device, IDirect3DSurface9* source);
 
-// The scene is finished. FSR writes its output or CAS sharpens the original scene in place before the HUD.
+// The scene is finished. The helper writes its output or CAS sharpens the original scene in place before the HUD.
 void LiveSceneEnd(IDirect3DDevice9* device)
 {
     live.sceneCopied = false;
@@ -113,22 +111,14 @@ void LiveSceneEnd(IDirect3DDevice9* device)
     const bool liveActive = LiveActive();
     auto* nativeColor = liveActive && live.packedDepth && live.cameraSeen &&
         (rtBounce || rtReflections || rtView == 4 || rtView == 5) ? CopyNativeColor(device, source) : nullptr;
-    // While the effects run they take the place of our indirect light and ambient occlusion
-    const bool takeOver = EffectsTakeOver();
-    const bool bounce = indirectLightEnabled, occlusion = occlusionEnabled;
-    if (takeOver) indirectLightEnabled = occlusionEnabled = false;
     cas.reflectionHealthy = false;
     FrameDiffuse diffuse;
     if (liveActive && rtView != 3 && ((indirectLightEnabled && rtBounce) || (occlusionEnabled && rtAmbientOcclusion)))
         LiveEvaluate(device, source, nativeColor, diffuse, true);
     ApplySceneLighting(device, source, diffuse);
-    indirectLightEnabled = bounce;
-    occlusionEnabled = occlusion;
-    ApplyEffects(device, source);
     if (LiveActive()) LiveEvaluate(device, source, nativeColor, diffuse, false);
     else live.evaluated = true;
     if (!LiveWroteOutput() && casStrength > 0.0f) ApplySceneFilter(device, source);
-    ApplyEffectsAfterUpscale(device, source);
     ScaleAfterCopy(device, source);
 }
 

@@ -41,7 +41,7 @@ void QueueRtMaterial(const rt_scene::Instance& instance, std::uint64_t key, cons
     if (emissiveChanged && !pose) CacheRtEmitters(instance, key, store, material.emissive);
 }
 
-HANDLE RtSceneMapping()
+[[maybe_unused]] HANDLE RtSceneMapping()
 {
     if (!buffer_census::copyBuffers || rtLink.failed) return nullptr;
     if (!rtLink.mapping) {
@@ -465,7 +465,7 @@ void ReleasePropDepth()
 }
 
 // Before RtWritePayload: read the oldest copy if the GPU has finished it, then copy this frame's depth into its slot
-void PropDepthStep(IDirect3DDevice9* device)
+[[maybe_unused]] void PropDepthStep(IDirect3DDevice9* device)
 {
     auto& d = propDepth;
     d.ready = false;
@@ -561,7 +561,7 @@ bool SightedInDepth(const std::array<float, 3>& at, bool& known)
 }
 
 // Send new geometry and the last frame's instances while the helper is between requests.
-void RtWritePayload()
+[[maybe_unused]] void RtWritePayload()
 {
     if (!rtLink.view) return;
     auto& header = *reinterpret_cast<rt_link::Header*>(rtLink.view);
@@ -1218,24 +1218,24 @@ IDirect3DTexture9* CopyNativeColor(IDirect3DDevice9* device, IDirect3DSurface9* 
     return nullptr;
 }
 
-IDirect3DTexture9* RtOcclusionForFrame(IDirect3DDevice9* device)
+[[maybe_unused]] IDirect3DTexture9* RtOcclusionForFrame(IDirect3DDevice9* device)
 {
     return RtCopyForFrame(rtOcclusion, device, rtAmbientOcclusion && rtView != 3, (live.width + 1) / 2, (live.height + 1) / 2);
 }
 
-IDirect3DTexture9* RtBounceForFrame(IDirect3DDevice9* device)
+[[maybe_unused]] IDirect3DTexture9* RtBounceForFrame(IDirect3DDevice9* device)
 {
     return RtCopyForFrame(rtBounceCopy, device, rtBounce && rtView != 3, (live.width + 1) / 2, (live.height + 1) / 2);
 }
 
-IDirect3DTexture9* RtReflectionForFrame(IDirect3DDevice9* device)
+[[maybe_unused]] IDirect3DTexture9* RtReflectionForFrame(IDirect3DDevice9* device)
 {
     // At the render size: the helper traces the reflections there (rt_server.hpp Trace)
     return RtCopyForFrame(rtReflectionCopy, device, rtReflections && rtView != 3 && gbufferTargets.specularWritten,
         live.width, live.height);
 }
 
-IDirect3DTexture9* RtShadowsForFrame(IDirect3DDevice9* device)
+[[maybe_unused]] IDirect3DTexture9* RtShadowsForFrame(IDirect3DDevice9* device)
 {
     const bool ready = rtLink.view && reinterpret_cast<const rt_link::Header*>(rtLink.view)->shadowLightCount > 0;
     return RtCopyForFrame(rtShadowCopy, device, rtLampShadows && ready, rt_link::ShadowWidth, rt_link::ShadowHeight);
