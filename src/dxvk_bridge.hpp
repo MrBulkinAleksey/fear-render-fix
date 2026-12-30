@@ -258,6 +258,7 @@ public:
     bool HasUniversalRt() const { return uRtNormal_.image != VK_NULL_HANDLE && uRtSpecular_.image != VK_NULL_HANDLE; }
     bool HasUniversalRtDiffuse() const { return uRtDiffuse_.image != VK_NULL_HANDLE; }
     bool HasUniversalRtReflection() const { return uRtReflection_.image != VK_NULL_HANDLE; }
+    bool HasUniversalFg() const { return uPresent_.image != VK_NULL_HANDLE && uGenerated_.image != VK_NULL_HANDLE; }
     bool IsWine() const { return wine_; }
     bool WaitOnCpu() const { return wine_ && !gameFence_; }
     uint32_t Width() const { return width_; }
@@ -336,6 +337,17 @@ public:
                     DestroyImage(uRtDiffuse_);
                 if (h(T::RtReflection) && !ImportImage(uRtReflection_, h(T::RtReflection), width, height, VK_FORMAT_R16G16B16A16_SFLOAT))
                     DestroyImage(uRtReflection_);
+            }
+        }
+        if (ok && h(T::Present) && h(T::Generated)) {
+            const VkFormat fgFmt = (shared.Flags & UpscalerProtocol::ConfigureFlags::EightBitFrames)
+                ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R16G16B16A16_SFLOAT;
+            if (!ImportImage(uPresent_, h(T::Present), outputWidth, outputHeight, fgFmt) ||
+                !ImportImage(uGenerated_, h(T::Generated), outputWidth, outputHeight, fgFmt)) {
+                DestroyImage(uPresent_);
+                DestroyImage(uGenerated_);
+            } else if (h(T::HudLess) && !ImportImage(uHudLess_, h(T::HudLess), outputWidth, outputHeight, fgFmt)) {
+                DestroyImage(uHudLess_);
             }
         }
         if (!wine_) {
@@ -491,6 +503,113 @@ public:
         return true;
     }
 
+    template <typename Surface>
+    bool SubmitUniversalGenerate(Surface* presentSurf, Surface* hudLessSurf, Surface* generatedSurf, uint64_t value)
+    {
+        if (!HasUniversalFg()) return false;
+        GameImage present{}, hudLess{}, generated{};
+        if (!GetGameImage(presentSurf, present) || !GetGameImage(generatedSurf, generated))
+            return Fail("fg-image-lookup");
+        const bool copyHudLess = hudLessSurf && uHudLess_.image && GetGameImage(hudLessSurf, hudLess);
+
+        auto& slot = NextSlot();
+        VkCommandBuffer inputs = slot.inputs;
+        Begin(inputs);
+        VkImageMemoryBarrier before[4], after[4];
+        unsigned count = 0;
+        const auto shareIn = [&](const GameImage& src, SharedImage& sharedImg) {
+            before[count] = ImageBarrier(src.image, src.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            after[count++] = ImageBarrier(src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src.layout,
+                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+            before[count] = ImageBarrier(sharedImg.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0, VK_ACCESS_TRANSFER_WRITE_BIT);
+            after[count++] = ImageBarrier(sharedImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, 0, queueFamily_, VK_QUEUE_FAMILY_EXTERNAL);
+        };
+        shareIn(present, uPresent_);
+        if (copyHudLess) shareIn(hudLess, uHudLess_);
+        vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+            0, nullptr, count, before);
+        const VkImageCopy copy = FullCopy(outputWidth_, outputHeight_);
+        vk_.vkCmdCopyImage(inputs, present.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, uPresent_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        if (copyHudLess)
+            vk_.vkCmdCopyImage(inputs, hudLess.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, uHudLess_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+            0, nullptr, count, after);
+        if (!Check(vk_.vkEndCommandBuffer(inputs), "end-fg-inputs")) return false;
+
+        VkCommandBuffer output = slot.output;
+        Begin(output);
+        VkImageMemoryBarrier outBefore[2] = {
+            ImageBarrier(uGenerated_.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                0, VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_EXTERNAL, queueFamily_),
+            ImageBarrier(generated.image, generated.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT),
+        };
+        VkImageMemoryBarrier outAfter[2] = {
+            ImageBarrier(uGenerated_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_ACCESS_TRANSFER_READ_BIT, 0, queueFamily_, VK_QUEUE_FAMILY_EXTERNAL),
+            ImageBarrier(generated.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, generated.layout,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT),
+        };
+        vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+            0, nullptr, 2, outBefore);
+        vk_.vkCmdCopyImage(output, uGenerated_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, generated.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+            0, nullptr, 2, outAfter);
+        if (!Check(vk_.vkEndCommandBuffer(output), "end-fg-output")) return false;
+
+        if (WaitOnCpu()) {
+            VkSubmitInfo submit{};
+            submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &inputs;
+            interop_->LockSubmissionQueue();
+            const VkResult submitted = vk_.vkQueueSubmit(queue_, 1, &submit, slot.fence);
+            interop_->ReleaseSubmissionQueue();
+            if (!Check(submitted, "queue-submit-fg-inputs")) return false;
+            vk_.vkWaitForFences(device_, 1, &slot.fence, VK_TRUE, 2000000000ull);
+            vk_.vkResetFences(device_, 1, &slot.fence);
+            pendingOutputSlot_ = slot_;
+            hasPendingOutput_ = true;
+            return true;
+        }
+
+        VkTimelineSemaphoreSubmitInfo signalInfo{};
+        signalInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+        signalInfo.signalSemaphoreValueCount = 1;
+        signalInfo.pSignalSemaphoreValues = &value;
+        VkTimelineSemaphoreSubmitInfo waitInfo{};
+        waitInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+        waitInfo.waitSemaphoreValueCount = 1;
+        waitInfo.pWaitSemaphoreValues = &value;
+        const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+
+        VkSubmitInfo submits[2]{};
+        submits[0].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submits[0].pNext = &signalInfo;
+        submits[0].commandBufferCount = 1;
+        submits[0].pCommandBuffers = &inputs;
+        submits[0].signalSemaphoreCount = 1;
+        submits[0].pSignalSemaphores = &inputSemaphore_;
+
+        submits[1].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submits[1].pNext = &waitInfo;
+        submits[1].waitSemaphoreCount = 1;
+        submits[1].pWaitSemaphores = &outputSemaphore_;
+        submits[1].pWaitDstStageMask = &waitStage;
+        submits[1].commandBufferCount = 1;
+        submits[1].pCommandBuffers = &output;
+
+        interop_->LockSubmissionQueue();
+        const VkResult submitted = vk_.vkQueueSubmit(queue_, 2, submits, slot.fence);
+        interop_->ReleaseSubmissionQueue();
+        if (!Check(submitted, "queue-submit-fg")) return false;
+        slot.submitted = true;
+        return true;
+    }
+
     void ReleaseImports()
     {
         ReleaseImages();
@@ -525,6 +644,7 @@ private:
     unsigned slot_ = 0;
     SharedImage uColor_{}, uDepth_{}, uMotion_{}, uOutput_{};
     SharedImage uRtNormal_{}, uRtSpecular_{}, uRtDiffuse_{}, uRtReflection_{};
+    SharedImage uPresent_{}, uGenerated_{}, uHudLess_{};
     VkSemaphore inputSemaphore_ = VK_NULL_HANDLE;
     VkSemaphore outputSemaphore_ = VK_NULL_HANDLE;
     uint32_t width_ = 0, height_ = 0, outputWidth_ = 0, outputHeight_ = 0;
@@ -548,7 +668,8 @@ private:
             vk_.vkResetFences(device_, 1, &slot.fence);
             slot.submitted = false;
         }
-        for (auto* image : {&uColor_, &uDepth_, &uMotion_, &uOutput_, &uRtNormal_, &uRtSpecular_, &uRtDiffuse_, &uRtReflection_})
+        for (auto* image : {&uColor_, &uDepth_, &uMotion_, &uOutput_, &uRtNormal_, &uRtSpecular_, &uRtDiffuse_, &uRtReflection_,
+                            &uPresent_, &uGenerated_, &uHudLess_})
             DestroyImage(*image);
     }
 

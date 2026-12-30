@@ -23,6 +23,9 @@ struct FearInputPass {
     IDirect3DSurface9* rtNormalBGRASurface = nullptr;
     IDirect3DTexture9* rtSpecularBGRA = nullptr;
     IDirect3DSurface9* rtSpecularBGRASurface = nullptr;
+    IDirect3DSurface9* fgHudLessSurface = nullptr;
+    IDirect3DSurface9* fgGeneratedSurface = nullptr;
+    IDirect3DSurface9* fgSavedSurface = nullptr;
     IDirect3DPixelShader9* decodeShader = nullptr;
     IDirect3DPixelShader9* encodeShader = nullptr;
     IDirect3DPixelShader9* rtGbufferShader = nullptr;
@@ -38,6 +41,7 @@ struct FearInputPass {
         drop(outputF16Surface); drop(outputF16);
         drop(rtNormalBGRASurface); drop(rtNormalBGRA);
         drop(rtSpecularBGRASurface); drop(rtSpecularBGRA);
+        drop(fgHudLessSurface); drop(fgGeneratedSurface); drop(fgSavedSurface);
         drop(decodeShader); drop(encodeShader); drop(rtGbufferShader);
         drop(state);
         device = nullptr;
@@ -73,6 +77,21 @@ struct FearInputPass {
         device = dev;
         width = w; height = h;
         outWidth = ow; outHeight = oh;
+        return true;
+    }
+
+    bool EnsureFgSurfaces(IDirect3DDevice9* dev, UINT ow, UINT oh)
+    {
+        if (fgHudLessSurface && fgGeneratedSurface && fgSavedSurface && device == dev && outWidth == ow && outHeight == oh)
+            return true;
+        auto drop = [](auto*& p) { if (p) { p->lpVtbl->Release(p); p = nullptr; } };
+        drop(fgHudLessSurface); drop(fgGeneratedSurface); drop(fgSavedSurface);
+        if (FAILED(IDirect3DDevice9_CreateRenderTarget(dev, ow, oh, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &fgHudLessSurface, nullptr)) ||
+            FAILED(IDirect3DDevice9_CreateRenderTarget(dev, ow, oh, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &fgGeneratedSurface, nullptr)) ||
+            FAILED(IDirect3DDevice9_CreateRenderTarget(dev, ow, oh, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &fgSavedSurface, nullptr))) {
+            drop(fgHudLessSurface); drop(fgGeneratedSurface); drop(fgSavedSurface);
+            return false;
+        }
         return true;
     }
 

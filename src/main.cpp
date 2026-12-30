@@ -2385,6 +2385,7 @@ struct LiveFsr {
     unsigned universalBackend = 0; // 0 auto, 1 DLSS, 2 FSR, 3 Native
     UpscalerProtocol::NeuralRenderingParams nr{};
     bool nrEnabled = false;
+    bool fgEnabled = false;
     fsr_live::Camera previousCamera{};
     bool hasPreviousCamera = false;
     std::uint64_t frameId = 0;
@@ -4285,6 +4286,7 @@ HRESULT WINAPI ObservePresent(IDirect3DDevice9* device, const RECT* source, cons
     BufferCensusTick();
     UnbindMotion(device);
     LiveBeforePresent(device);
+    if (!graphicsMenuOpen) LiveGenerateFrame(device, source, destination, window, dirtyRegion);
     if (scale.intermediateReady && scale.hudPhase && scale.device == device && !graphicsMenuOpen) {
         IDirect3DSurface9* back = nullptr;
         if (SUCCEEDED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back)) && back) {
@@ -5187,6 +5189,7 @@ DWORD WINAPI Initialize(void* self)
             scale.wanted, scale.requestedWidth, scale.requestedHeight);
         {
             live.universalBackend = std::min(3u, unsigned(GetPrivateProfileIntW(L"Helper", L"Backend", 0, path)));
+            live.fgEnabled = GetPrivateProfileIntW(L"Helper", L"FrameGeneration", 0, path) != 0;
             auto readNrFloat = [&](const wchar_t* key, const wchar_t* def, float lo, float hi, float fallback) {
                 wchar_t buf[32]{};
                 GetPrivateProfileStringW(L"NeuralRendering", key, def, buf, 32, path);
@@ -5204,8 +5207,8 @@ DWORD WINAPI Initialize(void* self)
             live.nr.Scale = readNrFloat(L"Scale", L"1.0", 0.5f, 1.0f, 1.0f);
             live.nr.HaloGuard = readNrFloat(L"HaloGuard", L"0.0", 0.0f, 1.0f, 0.0f);
             live.nr.Interleave = GetPrivateProfileIntW(L"NeuralRendering", L"Interleave", 1, path) != 0 ? 1u : 0u;
-            Log("status stage=helper-settings backend=%u nr=%d nr_passes=%u nr_interleave=%u",
-                live.universalBackend, live.nrEnabled ? 1 : 0, live.nr.Passes, live.nr.Interleave);
+            Log("status stage=helper-settings backend=%u fg=%d nr=%d nr_passes=%u nr_interleave=%u",
+                live.universalBackend, live.fgEnabled ? 1 : 0, live.nrEnabled ? 1 : 0, live.nr.Passes, live.nr.Interleave);
         }
         const auto level = static_cast<int>(GetPrivateProfileIntW(L"TextureQuality", L"Anisotropy", 8, path));
         if (level >= 2) anisotropy = anisotropyOn = static_cast<DWORD>(std::min(level, 16));

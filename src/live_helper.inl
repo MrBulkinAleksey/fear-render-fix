@@ -16,6 +16,9 @@ void LiveFail(const char* stage, const char* reason, long code, const char* mess
 
 bool helperConfiguredNr = false;
 bool helperAttemptedNr = false;
+bool helperConfiguredFg = false;
+bool helperAttemptedFg = false;
+bool liveHudLessSaved = false;
 
 void ApplyLiveNrRequests()
 {
@@ -25,6 +28,12 @@ void ApplyLiveNrRequests()
         live.nr.Enabled = live.nrEnabled ? 1u : 0u;
         if (live.nrEnabled && !helperConfiguredNr) helperAttemptedNr = false;
         Log("status stage=nr-live enabled=%d", live.nrEnabled ? 1 : 0);
+    }
+    const int fgReq = live_server::fgRequest.exchange(-1, std::memory_order_relaxed);
+    if (fgReq >= 0) {
+        live.fgEnabled = fgReq != 0;
+        if (live.fgEnabled != helperConfiguredFg) helperAttemptedFg = false;
+        Log("status stage=fg-live enabled=%d", live.fgEnabled ? 1 : 0);
     }
     const int passes = live_server::nrPassesRequest.exchange(-1, std::memory_order_relaxed);
     if (passes >= 1 && passes <= 4) {
@@ -90,9 +99,10 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
             live.universalHelper.Message());
     }
     const bool needNrReconfigure = live.nrEnabled && !helperConfiguredNr && !helperAttemptedNr;
+    const bool needFgReconfigure = (live.fgEnabled != helperConfiguredFg) && !helperAttemptedFg;
     if (live.bridge->Width() != live.width || live.bridge->Height() != live.height ||
         live.bridge->OutputWidth() != outputWidth || live.bridge->OutputHeight() != outputHeight ||
-        needNrReconfigure) {
+        needNrReconfigure || needFgReconfigure) {
         auto& shared = *live.universalHelper.shared;
         namespace P = UpscalerProtocol;
         P::Backend backend = P::Backend::FSR;
@@ -102,6 +112,7 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         else backend = shared.DLSSAvailable ? P::Backend::DLSS : P::Backend::FSR;
 
         const bool wantDxr = shared.DXRAvailable != 0 && UniversalRtRequested() && EnsureUniversalRtScene();
+        const bool wantFg = live.fgEnabled && shared.FrameGenerationAvailable != 0;
         shared.ConfigureBackend = backend;
         shared.Width = live.width;
         shared.Height = live.height;
@@ -111,7 +122,8 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         shared.MaxHeight = live.height;
         shared.Flags = P::ConfigureFlags::HighDynamicRange |
             P::ConfigureFlags::OptionalReactive |
-            (live.nrEnabled ? P::ConfigureFlags::NeuralRendering : 0u);
+            (live.nrEnabled ? P::ConfigureFlags::NeuralRendering : 0u) |
+            (wantFg ? (P::ConfigureFlags::FrameGeneration | P::ConfigureFlags::EightBitFrames) : 0u);
         if (wantDxr) {
             shared.Flags |= P::ConfigureFlags::RayTracingReflections |
                 P::ConfigureFlags::RayTracingDiffuse |
@@ -137,9 +149,12 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         live.hasPreviousCamera = false;
         helperConfiguredNr = (shared.Flags & P::ConfigureFlags::NeuralRendering) != 0;
         if (live.nrEnabled) helperAttemptedNr = true;
-        Log("status stage=universal-configured backend=%u width=%u height=%u output=%ux%u nr=%d nr_active=%d dxr=%d rt_imported=%d wine=%d cpu_sync=%d",
+        helperConfiguredFg = (shared.Flags & P::ConfigureFlags::FrameGeneration) != 0;
+        helperAttemptedFg = true;
+        Log("status stage=universal-configured backend=%u width=%u height=%u output=%ux%u nr=%d nr_active=%d fg=%d fg_active=%d dxr=%d rt_imported=%d wine=%d cpu_sync=%d",
             static_cast<unsigned>(backend), live.width, live.height, outputWidth, outputHeight,
-            live.nrEnabled ? 1 : 0, helperConfiguredNr ? 1 : 0, wantDxr ? 1 : 0, live.bridge->HasUniversalRt() ? 1 : 0,
+            live.nrEnabled ? 1 : 0, helperConfiguredNr ? 1 : 0, live.fgEnabled ? 1 : 0, helperConfiguredFg ? 1 : 0,
+            wantDxr ? 1 : 0, live.bridge->HasUniversalRt() ? 1 : 0,
             live.bridge->IsWine(), live.bridge->WaitOnCpu());
     }
     return true;
@@ -422,7 +437,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     shared.FrameId = ++live.frameId;
     shared.HasReactive = 0;
     shared.HasRtMaterial = 0;
-    shared.HudLess = 0;
+    shared.HudLess = (live.fgEnabled && live.bridge->HasUniversalFg()) ? 1u : 0u;
     shared.NeuralRendering = live.nr;
     if (!live.universalHelper.Call(UpscalerProtocol::Command::Evaluate, 10000)) {
         LiveFail("universal-evaluate", live.universalHelper.failure, static_cast<long>(live.universalHelper.error),
@@ -437,6 +452,10 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     IDirect3DSurface9* target = source;
     if (scaled && (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target)) || !target)) return;
     fearInputPass.Encode(device, target, outputWidth, outputHeight);
+    liveHudLessSaved = false;
+    if (live.fgEnabled && live.bridge->HasUniversalFg() && fearInputPass.EnsureFgSurfaces(device, outputWidth, outputHeight)) {
+        liveHudLessSaved = SUCCEEDED(original.StretchRect(device, target, nullptr, fearInputPass.fgHudLessSurface, nullptr, D3DTEXF_NONE));
+    }
     if (scaled) IDirect3DSurface9_Release(target);
     live.previousCamera = camera;
     live.hasPreviousCamera = true;
@@ -449,6 +468,45 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     const double ms = live.frequency.QuadPart ? double(end.QuadPart - start.QuadPart) * 1000.0 / double(live.frequency.QuadPart) : 0.0;
     live.cpuMs += ms;
     live.cpuMaxMs = std::max(live.cpuMaxMs, ms);
+}
+
+// Optional FSR Frame Generation at Present: generate the intermediate frame and present it before the real frame.
+void LiveGenerateFrame(IDirect3DDevice9* device, const RECT* source, const RECT* destination,
+    HWND window, const RGNDATA* dirtyRegion)
+{
+    if (!live.wroteOutput || !live.fgEnabled || !live.bridge || !live.bridge->HasUniversalFg() || !live.helperStarted) return;
+    const UINT ow = live.bridge->OutputWidth();
+    const UINT oh = live.bridge->OutputHeight();
+    if (!fearInputPass.EnsureFgSurfaces(device, ow, oh)) return;
+    IDirect3DSurface9* back = nullptr;
+    if (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back)) || !back) return;
+    live.bridge->Flush();
+    const std::uint64_t value = live.value + 1;
+    if (live.bridge->SubmitUniversalGenerate(back, liveHudLessSaved ? fearInputPass.fgHudLessSurface : nullptr,
+            fearInputPass.fgGeneratedSurface, value)) {
+        live.value = value;
+        auto& shared = *live.universalHelper.shared;
+        shared.WaitValue = value;
+        shared.SignalValue = value;
+        shared.FrameId = live.frameId;
+        shared.GenerateReset = live.reset ? 1u : 0u;
+        shared.MaxLuminance = 1000.0f;
+        if (live.universalHelper.Call(UpscalerProtocol::Command::Generate, 5000)) {
+            if (!live.bridge->WaitOnCpu() || live.bridge->FinishOutput()) {
+                if (SUCCEEDED(original.StretchRect(device, back, nullptr, fearInputPass.fgSavedSurface, nullptr, D3DTEXF_NONE)) &&
+                    SUCCEEDED(original.StretchRect(device, fearInputPass.fgGeneratedSurface, nullptr, back, nullptr, D3DTEXF_NONE))) {
+                    if (SUCCEEDED(original.Present(device, source, destination, window, dirtyRegion))) {
+                        IDirect3DSurface9_Release(back);
+                        back = nullptr;
+                        original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
+                    }
+                    if (back) original.StretchRect(device, fearInputPass.fgSavedSurface, nullptr, back, nullptr, D3DTEXF_NONE);
+                }
+            }
+        }
+    }
+    if (back) IDirect3DSurface9_Release(back);
+    liveHudLessSaved = false;
 }
 
 // Once a frame at Present, before the next frame starts

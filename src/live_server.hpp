@@ -172,6 +172,7 @@ inline std::atomic<int> nrStyleRequest = -1;
 inline std::atomic<int> nrIntensityMilli = -1;
 inline std::atomic<int> nrInterleaveRequest = -1;
 inline std::atomic<int> nrHaloMilli = -1;
+inline std::atomic<int> fgRequest = -1;
 inline std::atomic<int> dxrNrdEnabled = 1;
 inline std::atomic<int> dxrReservoirsEnabled = 1;
 inline std::atomic<int> dxrProbesEnabled = 0;
@@ -746,6 +747,9 @@ inline void Serve(SOCKET client)
             }
         } else if (command == "nr on" || command == "nr off") {
             nrRequest.store(command == "nr on" ? 1 : 0, std::memory_order_relaxed);
+            SendStatus(client, true);
+        } else if (command == "fg on" || command == "fg off") {
+            fgRequest.store(command == "fg on" ? 1 : 0, std::memory_order_relaxed);
             SendStatus(client, true);
         } else if (command.starts_with("nr-passes ")) {
             unsigned passes = 0;

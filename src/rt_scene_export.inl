@@ -1920,7 +1920,8 @@ struct UniversalRtScene {
     std::uint64_t erasures = 0;
     std::unordered_set<std::uint64_t> sentGeometries;
     std::unordered_map<std::uint32_t, std::uint32_t> alphaSlots;
-    std::uint32_t nextAlphaSlot = 0;
+    std::unordered_map<std::uint32_t, std::uint32_t> colorSlots;
+    std::array<std::uint32_t, RenderScene::TextureTierCount> nextTierSlot{};
     std::vector<std::uint32_t> packedUvs;
     std::vector<std::uint8_t> rgbaScratch;
     std::uint64_t nextSkinPoseId = 1;
@@ -2019,7 +2020,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         ++rtUniversal.epoch;
         rtUniversal.sentGeometries.clear();
         rtUniversal.alphaSlots.clear();
-        rtUniversal.nextAlphaSlot = 0;
+        rtUniversal.colorSlots.clear();
+        rtUniversal.nextTierSlot = {};
         rtLink.level.clear();
         rtLink.props.clear();
         rtLink.bodies.clear();
@@ -2087,7 +2089,23 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     frame.BlasBudgetMiB = 512u;
     packet.TextureBytes = 0;
 
-    // Upload an alpha-cutout mask into TextureTier::Detailed (up to 256x256 RGBA8)
+    // Allocate a 1-based texture slot in the smallest tier fitting (w, h)
+    const auto allocTextureSlot = [&](std::uint32_t w, std::uint32_t h) -> std::uint32_t {
+        if (!w || !h) return 0u;
+        const std::uint32_t side = std::max(w, h);
+        for (std::uint32_t t = 0; t < RenderScene::TextureTierCount; ++t) {
+            const auto tier = RenderScene::TextureTier(t);
+            if (side > RenderScene::TextureSide(tier)) continue;
+            const std::uint32_t limit = RenderScene::TextureSlots(frame.BlasBudgetMiB, tier);
+            if (rtUniversal.nextTierSlot[t] >= limit) continue;
+            const std::uint32_t slot = RenderScene::TextureBase(tier) + 1u + rtUniversal.nextTierSlot[t];
+            ++rtUniversal.nextTierSlot[t];
+            return slot;
+        }
+        return 0u;
+    };
+
+    // Upload an alpha-cutout mask as RGBA8
     const auto ensureAlphaSlot = [&](std::uint32_t alphaId) -> std::uint32_t {
         if (!alphaId) return 0u;
         if (const auto it = rtUniversal.alphaSlots.find(alphaId); it != rtUniversal.alphaSlots.end())
@@ -2095,13 +2113,11 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         const auto found = rtLink.alphaTextures.find(alphaId);
         if (found == rtLink.alphaTextures.end() || !found->second.readable) return 0u;
         const auto& img = found->second.image;
-        if (!img.width || !img.height || img.width > 256u || img.height > 256u) return 0u;
-        const std::uint32_t tierBase = RenderScene::TextureBase(RenderScene::TextureTier::Detailed);
-        const std::uint32_t tierLimit = RenderScene::TextureSlots(frame.BlasBudgetMiB, RenderScene::TextureTier::Detailed);
-        if (rtUniversal.nextAlphaSlot >= tierLimit) return 0u;
-        const std::uint32_t slot = tierBase + 1u + rtUniversal.nextAlphaSlot;
+        if (!img.width || !img.height || img.width > 512u || img.height > 512u) return 0u;
         const std::size_t pixels = std::size_t(img.width) * img.height;
         if (img.texels.size() < pixels) return 0u;
+        const std::uint32_t slot = allocTextureSlot(img.width, img.height);
+        if (!slot) return 0u;
         rtUniversal.rgbaScratch.resize(pixels * 4u);
         for (std::size_t i = 0; i < pixels; ++i) {
             rtUniversal.rgbaScratch[i * 4u + 0] = 180u;
@@ -2109,24 +2125,65 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
             rtUniversal.rgbaScratch[i * 4u + 2] = 180u;
             rtUniversal.rgbaScratch[i * 4u + 3] = img.texels[i];
         }
-        RenderScene::TextureRecord rec{};
-        rec.Slot = slot;
-        rec.Width = img.width;
-        rec.Height = img.height;
-        rec.Flags = 0u; // uncompressed RGBA8
+        RenderScene::TextureRecord rec{slot, img.width, img.height, 0u};
         if (!RenderScene::AppendTexture(packet, rec, RenderScene::Raw(rtUniversal.rgbaScratch))) return 0u;
-        ++rtUniversal.nextAlphaSlot;
         rtUniversal.alphaSlots.emplace(alphaId, slot);
         return slot;
+    };
+
+    // Upload a diffuse/emissive RGBA8 color texture from rtLink.textures
+    const auto ensureColorSlot = [&](std::uint32_t texId) -> std::uint32_t {
+        if (!texId) return 0u;
+        if (const auto it = rtUniversal.colorSlots.find(texId); it != rtUniversal.colorSlots.end())
+            return it->second;
+        const auto found = rtLink.textures.find(texId);
+        if (found == rtLink.textures.end() || !found->second.hasColor || found->second.pixels.empty()) return 0u;
+        const auto& recSrc = found->second.record;
+        if ((recSrc.faces & 0xffffu) != 1u || !recSrc.width || !recSrc.height ||
+            recSrc.width > 512u || recSrc.height > 512u) return 0u;
+        if (found->second.pixels.size() < std::size_t(recSrc.width) * recSrc.height) return 0u;
+        const std::uint32_t slot = allocTextureSlot(recSrc.width, recSrc.height);
+        if (!slot) return 0u;
+        RenderScene::TextureRecord rec{};
+        rec.Slot = slot;
+        rec.Width = recSrc.width;
+        rec.Height = recSrc.height;
+        rec.Flags = (recSrc.faces & rt_link::TextureSrgb) ? RenderScene::TextureFlags::Srgb : 0u;
+        if (!RenderScene::AppendTexture(packet, rec, RenderScene::Raw(found->second.pixels))) return 0u;
+        rtUniversal.colorSlots.emplace(texId, slot);
+        return slot;
+    };
+
+    struct ResolvedMat {
+        std::uint32_t diffuseSlot = 0;
+        std::uint32_t ambientRgb8 = 0x00888888u;
+        bool cutout = false;
+        bool emissive = false;
     };
 
     // Serialize new geometries & all instances into RenderScene::Packet
     std::size_t geomCursor = 0;
     std::uint32_t newMeshes = 0;
     std::uint32_t instCount = 0;
+    bool hasAnyEmissive = false;
 
-    const auto ensureGeometry = [&](const rt_scene::Instance& instance, std::uint64_t key, std::uint32_t& outAlphaSlot) -> bool {
-        outAlphaSlot = instance.alphaTexture ? ensureAlphaSlot(instance.alphaTexture) : 0u;
+    const auto ensureGeometry = [&](const rt_scene::Instance& instance, std::uint64_t key, ResolvedMat& mat) -> bool {
+        mat = {};
+        const auto* range = RtMaterialFor(instance);
+        std::uint32_t alphaSlot = instance.alphaTexture ? ensureAlphaSlot(instance.alphaTexture) : 0u;
+        std::uint32_t colorSlot = 0u;
+        if (range) {
+            if (range->material.emissive) {
+                colorSlot = ensureColorSlot(range->material.emissive);
+                if (colorSlot) mat.emissive = true;
+            }
+            if (!colorSlot && range->material.diffuse)
+                colorSlot = ensureColorSlot(range->material.diffuse);
+            if (range->material.ambient)
+                mat.ambientRgb8 = range->material.ambient & 0x00ffffffu;
+        }
+        mat.diffuseSlot = alphaSlot ? alphaSlot : colorSlot;
+        mat.cutout = alphaSlot != 0u;
         if (rtUniversal.sentGeometries.contains(key)) return true;
         if (newMeshes >= RenderScene::MaxNewMeshes) return false;
         if (!rt_scene::Extract(store, instance, rtLink.positions, rtLink.indices)) return false;
@@ -2143,16 +2200,26 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         RenderScene::MeshView mv{};
         mv.positions = RenderScene::Raw(rtLink.positions);
         mv.indices = RenderScene::Raw(rtLink.indices);
-        if (outAlphaSlot && rt_scene::ExtractUvs(store, instance, rtLink.uvs) && rtLink.uvs.size() == std::size_t(vertexCount) * 2u) {
-            rtUniversal.packedUvs.resize(vertexCount);
-            for (std::uint32_t v = 0; v < vertexCount; ++v) {
-                rtUniversal.packedUvs[v] = RenderScene::PackHalfUV(rtLink.uvs[v * 2u]) |
-                    (RenderScene::PackHalfUV(rtLink.uvs[v * 2u + 1u]) << 16u);
+        // ExtractUvs returns per-triangle-corner UVs (indexCount * 2 floats); scatter to per-vertex half2
+        if ((instance.hasUv || instance.alphaTexture) &&
+            rt_scene::ExtractUvs(store, instance, rtLink.uvs) &&
+            rtLink.uvs.size() == std::size_t(indexCount) * 2u) {
+            rtUniversal.packedUvs.assign(vertexCount, 0u);
+            for (std::uint32_t i = 0; i < indexCount; ++i) {
+                const std::uint32_t v = rtLink.indices[i];
+                if (v < vertexCount) {
+                    rtUniversal.packedUvs[v] = RenderScene::PackHalfUV(rtLink.uvs[i * 2u]) |
+                        (RenderScene::PackHalfUV(rtLink.uvs[i * 2u + 1u]) << 16u);
+                }
             }
-            g.Flags = RenderScene::GeometryFlags::HasUvs | RenderScene::GeometryFlags::Cutout;
+            g.Flags = RenderScene::GeometryFlags::HasUvs |
+                (mat.cutout ? RenderScene::GeometryFlags::Cutout : 0u) |
+                (mat.emissive ? RenderScene::GeometryFlags::Emissive : 0u);
             mv.uv = RenderScene::Raw(rtUniversal.packedUvs);
         } else {
-            outAlphaSlot = 0u;
+            mat.diffuseSlot = 0u;
+            mat.cutout = false;
+            mat.emissive = false;
         }
         if (!RenderScene::AppendGeometry(packet, geomCursor, g, mv)) return false;
         rtUniversal.sentGeometries.insert(key);
@@ -2161,7 +2228,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     };
 
     const auto pushInstance = [&](const rt_scene::Instance& instance, std::uint64_t key,
-                                  std::uint32_t flags, std::uint32_t alphaSlot, bool identityWorld, bool cameraHidden) {
+                                  std::uint32_t flags, const ResolvedMat& mat, bool identityWorld, bool cameraHidden) {
         if (instCount >= RenderScene::MaxInstances) return;
         auto& dst = packet.Instances[instCount++];
         dst = {};
@@ -2178,10 +2245,17 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
                 dst.Transform[2][c] =  0.01f * instance.objectToWorld[1][c];
             }
         }
-        dst.Flags = flags | (alphaSlot ? RenderScene::InstanceFlags::CutoutGrid : 0u);
-        dst.AlbedoRgb8 = 0x00888888u;
-        dst.DiffuseTextureSlot = alphaSlot;
-        dst.Surface = alphaSlot ? 0u : RenderScene::SurfaceFlags::Opaque;
+        dst.Flags = flags |
+            (mat.cutout ? RenderScene::InstanceFlags::CutoutGrid : 0u) |
+            (mat.emissive ? RenderScene::InstanceFlags::Emissive : 0u);
+        dst.AlbedoRgb8 = mat.ambientRgb8;
+        dst.DiffuseTextureSlot = mat.diffuseSlot;
+        dst.Surface = mat.cutout ? 0u : RenderScene::SurfaceFlags::Opaque;
+        if (mat.emissive) {
+            const float strength = 2.0f;
+            std::memcpy(&dst.Reserved, &strength, sizeof(strength));
+            hasAnyEmissive = true;
+        }
         if (cameraHidden) dst.SetCameraVisible(false);
     };
 
@@ -2276,7 +2350,12 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
             }
             if (body.lastPose) {
                 const std::uint32_t idx = instCount;
-                pushInstance(body.instance, body.dynamicKey, RenderScene::InstanceFlags::DynamicSkinned, 0u, false, false);
+                ResolvedMat skinMat{};
+                if (const auto* range = RtMaterialFor(body.instance)) {
+                    if (range->material.diffuse) skinMat.diffuseSlot = ensureColorSlot(range->material.diffuse);
+                    if (range->material.ambient) skinMat.ambientRgb8 = range->material.ambient & 0x00ffffffu;
+                }
+                pushInstance(body.instance, body.dynamicKey, RenderScene::InstanceFlags::DynamicSkinned, skinMat, false, false);
                 if (instCount > idx) placedBodies.emplace_back(std::size_t(match), idx);
             }
             continue;
@@ -2354,17 +2433,17 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         RtUseAmbientCutout(exact);
         const auto key = rt_scene::GeometryKey(exact);
         if (key != sourceKey && rtLink.level.contains(key)) continue;
-        std::uint32_t alphaSlot = 0u;
-        if (!ensureGeometry(exact, key, alphaSlot)) continue;
-        pushInstance(exact, key, RenderScene::InstanceFlags::StaticArchitecture, alphaSlot, true, false);
+        ResolvedMat mat{};
+        if (!ensureGeometry(exact, key, mat)) continue;
+        pushInstance(exact, key, RenderScene::InstanceFlags::StaticArchitecture, mat, true, false);
     }
     for (const auto& prop : props) {
         auto inst = prop.instance;
         RtUseAmbientCutout(inst);
         const auto key = rt_scene::GeometryKey(inst);
-        std::uint32_t alphaSlot = 0u;
-        if (!ensureGeometry(inst, key, alphaSlot)) continue;
-        pushInstance(inst, key, RenderScene::InstanceFlags::StaticProp, alphaSlot, false, prop.nearEye);
+        ResolvedMat mat{};
+        if (!ensureGeometry(inst, key, mat)) continue;
+        pushInstance(inst, key, RenderScene::InstanceFlags::StaticProp, mat, false, prop.nearEye);
     }
 
     // Populate remaining FrameData fields
@@ -2425,7 +2504,36 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     if (rtLampShadows) rtFlags |= F::LocalShadows;
     if (live_server::dxrReservoirsEnabled.load(std::memory_order_relaxed)) rtFlags |= F::Reservoirs;
     if (live_server::dxrProbesEnabled.load(std::memory_order_relaxed)) rtFlags |= F::Probes;
+    if (hasAnyEmissive) rtFlags |= F::HasEmissive | F::Emissive;
     frame.Flags = rtFlags;
+
+    // Convert F.E.A.R. particles to RenderScene::Effects::Particle (up to 64 nearest sprites)
+    if (!rtFrameParticles.empty()) {
+        const std::size_t pCount = std::min<std::size_t>(rtFrameParticles.size(), 64u);
+        const auto pPriority = [&](const rt_link::Particle& p) {
+            double d2 = 0.0;
+            for (unsigned i = 0; i < 3; ++i) {
+                const double o = p.position[i] - eyeFear[i];
+                d2 += o * o;
+            }
+            return double(p.radius) * std::abs(double(p.alpha)) / (2500.0 + d2);
+        };
+        std::partial_sort(rtFrameParticles.begin(), rtFrameParticles.begin() + pCount, rtFrameParticles.end(),
+            [&](const auto& a, const auto& b) { return pPriority(a) > pPriority(b); });
+        for (std::size_t i = 0; i < pCount; ++i) {
+            const auto& src = rtFrameParticles[i];
+            auto& dst = frame.Fx.Particle[i];
+            dst.Position[0] =  0.01f * src.position[0];
+            dst.Position[1] = -0.01f * src.position[2];
+            dst.Position[2] =  0.01f * src.position[1];
+            dst.Radius = std::max(0.01f, src.radius * 0.01f);
+            dst.Color[0] = std::max(0.0f, src.color[0]);
+            dst.Color[1] = std::max(0.0f, src.color[1]);
+            dst.Color[2] = std::max(0.0f, src.color[2]);
+            dst.Opacity = src.alpha;
+        }
+        frame.Fx.Particles = static_cast<std::uint32_t>(pCount);
+    }
 
     // Convert F.E.A.R. level lights to RenderScene::Light (Z-up, meters)
     auto& candidates = rtLink.lightCandidates;
