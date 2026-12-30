@@ -1,4 +1,9 @@
 // Live helper lifecycle (FSR / DXR / Frame Generation / Neural Rendering IPC).
+bool EnsureUniversalRtScene();
+bool UniversalRtRequested();
+void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool hasDiffuseGuide, bool hasReflectionTarget);
+IDirect3DTexture9* RtReflectionTargetForFrame(IDirect3DDevice9* device, bool wanted, UINT width, UINT height);
+
 void LiveFail(const char* stage, const char* reason, long code, const char* message = "")
 {
     Log("error stage=fsr-%s reason=%s code=%ld message=\"%s\"", stage, reason ? reason : "unknown", code, message);
@@ -54,6 +59,7 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         else if (live.universalBackend == 3) backend = P::Backend::Native;
         else backend = shared.DLSSAvailable ? P::Backend::DLSS : P::Backend::FSR;
 
+        const bool wantDxr = shared.DXRAvailable != 0 && UniversalRtRequested() && EnsureUniversalRtScene();
         shared.ConfigureBackend = backend;
         shared.Width = live.width;
         shared.Height = live.height;
@@ -64,6 +70,12 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         shared.Flags = P::ConfigureFlags::HighDynamicRange |
             P::ConfigureFlags::OptionalReactive |
             (live.nrEnabled ? P::ConfigureFlags::NeuralRendering : 0u);
+        if (wantDxr) {
+            shared.Flags |= P::ConfigureFlags::RayTracingReflections |
+                P::ConfigureFlags::RayTracingDiffuse |
+                P::ConfigureFlags::OmitMaterial |
+                P::ConfigureFlags::OmitPreFog;
+        }
         if (live.bridge->IsWine()) {
             shared.Flags |= P::ConfigureFlags::Wine;
             if (live.bridge->PrepareUniversalGameFence(shared, live.universalHelper.ProcessHandle()))
@@ -81,9 +93,10 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         }
         live.reset = true;
         live.hasPreviousCamera = false;
-        Log("status stage=universal-configured backend=%u width=%u height=%u output=%ux%u nr=%d wine=%d cpu_sync=%d",
+        Log("status stage=universal-configured backend=%u width=%u height=%u output=%ux%u nr=%d dxr=%d rt_imported=%d wine=%d cpu_sync=%d",
             static_cast<unsigned>(backend), live.width, live.height, outputWidth, outputHeight,
-            live.nrEnabled ? 1 : 0, live.bridge->IsWine(), live.bridge->WaitOnCpu());
+            live.nrEnabled ? 1 : 0, wantDxr ? 1 : 0, live.bridge->HasUniversalRt() ? 1 : 0,
+            live.bridge->IsWine(), live.bridge->WaitOnCpu());
     }
     return true;
 }
@@ -316,10 +329,29 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
             !reset, live.width, live.height, outputWidth, outputHeight))
         return;
 
+    IDirect3DTexture9* rtNormTex = nullptr;
+    IDirect3DTexture9* rtSpecTex = nullptr;
+    IDirect3DTexture9* rtDiffTex = nullptr;
+    IDirect3DTexture9* rtReflOut = nullptr;
+    if (live.bridge->HasUniversalRt() && gbufferTargets.written && gbufferTargets.textures[0] &&
+        gbufferTargets.width == live.width && gbufferTargets.height == live.height) {
+        if (fearInputPass.PackRtGbuffer(device, gbufferTargets.textures[0],
+                gbufferTargets.specularWritten ? gbufferTargets.textures[2] : nullptr,
+                gbufferTargets.specularSrgb, live.width, live.height)) {
+            rtNormTex = fearInputPass.rtNormalBGRA;
+            rtSpecTex = fearInputPass.rtSpecularBGRA;
+            if (live.bridge->HasUniversalRtDiffuse() && gbufferTargets.textures[1])
+                rtDiffTex = gbufferTargets.textures[1];
+            if (rtReflections && live.bridge->HasUniversalRtReflection())
+                rtReflOut = RtReflectionTargetForFrame(device, true, live.width, live.height);
+            RtWriteUniversalPacket(camera, reset, rtDiffTex != nullptr, rtReflOut != nullptr);
+        }
+    }
+
     live.bridge->Flush();
     const std::uint64_t value = live.value + 1;
     if (!live.bridge->SubmitUniversalFrame(fearInputPass.colorF16, fearInputPass.depthR32, fearInputPass.motionRG16,
-            fearInputPass.outputF16, value)) {
+            fearInputPass.outputF16, value, rtNormTex, rtSpecTex, rtDiffTex, rtReflOut)) {
         LiveFail("universal-submit", live.bridge->failure, live.bridge->result);
         return;
     }
@@ -337,14 +369,15 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     shared.JitterY = live.jitterPixels[1];
     shared.MotionScaleX = static_cast<float>(live.width);
     shared.MotionScaleY = static_cast<float>(live.height);
-    shared.CameraNear = static_cast<float>(camera.nearPlane);
-    shared.CameraFar = static_cast<float>(camera.farPlane > 0 ? camera.farPlane : 10000.0);
+    shared.CameraNear = static_cast<float>(camera.nearPlane * 0.01);
+    shared.CameraFar = static_cast<float>((camera.farPlane > 0 ? camera.farPlane : 10000.0) * 0.01);
     shared.CameraFovY = static_cast<float>(camera.verticalFov);
     shared.FrameTimeMs = (sinceLast > 0 && sinceLast <= 250) ? static_cast<float>(sinceLast) : (1000.0f / 60.0f);
     shared.Sharpness = live.sharpness;
     shared.Reset = reset ? 1u : 0u;
     shared.FrameId = ++live.frameId;
     shared.HasReactive = 0;
+    shared.HasRtMaterial = 0;
     shared.HudLess = 0;
     shared.NeuralRendering = live.nr;
     if (!live.universalHelper.Call(UpscalerProtocol::Command::Evaluate, 10000)) {
@@ -356,6 +389,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
         live.reset = true;
         return;
     }
+    RtCopied(rtReflOut != nullptr, false);
     IDirect3DSurface9* target = source;
     if (scaled && (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target)) || !target)) return;
     fearInputPass.Encode(device, target, outputWidth, outputHeight);

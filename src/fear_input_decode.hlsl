@@ -83,3 +83,26 @@ float4 FearInputEncode(float2 uv : TEXCOORD0) : COLOR0
     float4 lin = tex2D(sceneSampler, uv);
     return float4(saturate(LinearToSrgb(max(lin.rgb, 0.0))), 1.0);
 }
+
+struct RtGbufferOut
+{
+    float4 normal   : COLOR0; // D3DFMT_A8R8G8B8 (Z-up world normal * 0.5 + 0.5)
+    float4 specular : COLOR1; // D3DFMT_A8R8G8B8 (R = specular intensity, G = gloss, B = AO = 1, A = 1)
+};
+
+RtGbufferOut FearRtGbufferPack(float2 uv : TEXCOORD0)
+{
+    RtGbufferOut o;
+    float3 n = tex2D(sceneSampler, uv).rgb * 2.0 - 1.0;
+    float len2 = dot(n, n);
+    // Rotate F.E.A.R. Y-up world normal to helper Z-up: (x, y, z) -> (x, -z, y)
+    float3 nZup = len2 > 1e-4 ? normalize(float3(n.x, -n.z, n.y)) : float3(0.0, 0.0, 1.0);
+    o.normal = float4(nZup * 0.5 + 0.5, 1.0);
+
+    float4 sp = tex2D(packedDepthSampler, uv);
+    float intensity = flags.x > 0.5 ? max(sp.r, max(sp.g, sp.b)) : 0.04;
+    if (flags.x > 0.5 && flags.y > 0.5) intensity = SrgbToLinear(intensity.xxx).x;
+    float gloss = flags.x > 0.5 ? sp.a : 0.15;
+    o.specular = float4(saturate(intensity), saturate(gloss), 1.0, 1.0);
+    return o;
+}

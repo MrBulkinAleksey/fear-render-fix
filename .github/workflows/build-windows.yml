@@ -53,6 +53,7 @@ jobs:
           CLOUDS_OVERLAY_PSO_BASE64: ${{ needs.fsr-replay.outputs.clouds-overlay-pso }}
           FEAR_INPUT_DECODE_PSO_BASE64: ${{ needs.fsr-replay.outputs.fear-input-decode-pso }}
           FEAR_INPUT_ENCODE_PSO_BASE64: ${{ needs.fsr-replay.outputs.fear-input-encode-pso }}
+          FEAR_RT_GBUFFER_PACK_PSO_BASE64: ${{ needs.fsr-replay.outputs.fear-rt-gbuffer-pack-pso }}
         run: |
           echo "$INDIRECT_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/IndirectLight.pso"
           mkdir -p "$RUNNER_TEMP/shaders" "$RUNNER_TEMP/fear-shaders" "$RUNNER_TEMP/fsr-replay"
@@ -64,6 +65,7 @@ jobs:
           echo "$CLOUDS_OVERLAY_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/VolumetricCloudsOverlay.pso"
           echo "$FEAR_INPUT_DECODE_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/FearInputDecode.pso"
           echo "$FEAR_INPUT_ENCODE_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/FearInputEncode.pso"
+          echo "$FEAR_RT_GBUFFER_PACK_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/FearRtGbufferPack.pso"
           gh release download latest -p fear-shaders.zip -p FEAR.Helper.zip -D "$RUNNER_TEMP"
           python3 -m zipfile -e "$RUNNER_TEMP/fear-shaders.zip" "$RUNNER_TEMP/fear-shaders"
           python3 -m zipfile -e "$RUNNER_TEMP/FEAR.Helper.zip" "$RUNNER_TEMP/fsr-replay"
@@ -91,6 +93,7 @@ jobs:
       clouds-overlay-pso: ${{ steps.compile.outputs.clouds-overlay-pso }}
       fear-input-decode-pso: ${{ steps.compile.outputs.fear-input-decode-pso }}
       fear-input-encode-pso: ${{ steps.compile.outputs.fear-input-encode-pso }}
+      fear-rt-gbuffer-pack-pso: ${{ steps.compile.outputs.fear-rt-gbuffer-pack-pso }}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -122,7 +125,8 @@ jobs:
             @('clouds-pso', 'VolumetricClouds', 'src/volumetric_clouds.hlsl', '/O3'),
             @('clouds-overlay-pso', 'VolumetricCloudsOverlay', 'src/volumetric_clouds.hlsl', '/O3'),
             @('fear-input-decode-pso', 'FearInputDecode', 'src/fear_input_decode.hlsl', '/O3'),
-            @('fear-input-encode-pso', 'FearInputEncode', 'src/fear_input_decode.hlsl', '/O3'))
+            @('fear-input-encode-pso', 'FearInputEncode', 'src/fear_input_decode.hlsl', '/O3'),
+            @('fear-rt-gbuffer-pack-pso', 'FearRtGbufferPack', 'src/fear_input_decode.hlsl', '/O3'))
           foreach ($entry in $entries) {
             $output = "$env:RUNNER_TEMP/$($entry[1]).pso"
             fxc /nologo /T ps_3_0 /E $entry[1] $entry[3] /Fo $output $entry[2]

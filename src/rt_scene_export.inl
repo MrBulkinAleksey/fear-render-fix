@@ -1906,3 +1906,325 @@ void RtSceneEndFrame()
             break;
         }
 }
+
+// Universal dx12-render-helper DXR scene transport (RayTracingSceneProtocol / RenderScene::Packet).
+// Converts F.E.A.R. world space (Y-up, 100 units = 1 m) to helper world space (Z-up, meters)
+// via the pure right-handed rotation + uniform scale R = 0.01 * RotX(+90 deg):
+//   (x, y, z)_FEAR -> (0.01 * x, -0.01 * z, 0.01 * y)_helper
+struct UniversalRtScene {
+    HANDLE mapping = nullptr;
+    RayTracingSceneProtocol::Shared* packet = nullptr;
+    std::uint32_t serial = 0;
+    std::uint32_t frameIndex = 0;
+    std::uint32_t epoch = 1;
+    std::uint64_t erasures = 0;
+    std::unordered_set<std::uint64_t> sentGeometries;
+    bool hasPrevWorldToClip = false;
+    fsr_live::Matrix prevWorldToClipHelper{};
+    float prevJitter[2]{};
+    bool loggedReady = false;
+    bool loggedStatus = false;
+    std::uint32_t lastLoggedFrame = 0;
+    std::uint32_t lastInstances = 0;
+    std::uint32_t lastLights = 0;
+    std::uint32_t lastNewMeshes = 0;
+};
+UniversalRtScene rtUniversal;
+
+bool EnsureUniversalRtScene()
+{
+    if (rtUniversal.packet) return true;
+    wchar_t name[96]{};
+    RayTracingSceneProtocol::MappingName(name, GetCurrentProcessId());
+    const std::uint64_t size = sizeof(RayTracingSceneProtocol::Shared);
+    rtUniversal.mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+        static_cast<DWORD>(size >> 32), static_cast<DWORD>(size & 0xffffffffu), name);
+    if (!rtUniversal.mapping) {
+        Log("error stage=dxr-scene-mapping err=%lu", static_cast<unsigned long>(GetLastError()));
+        return false;
+    }
+    rtUniversal.packet = static_cast<RayTracingSceneProtocol::Shared*>(
+        MapViewOfFile(rtUniversal.mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(RayTracingSceneProtocol::Shared)));
+    if (!rtUniversal.packet) {
+        Log("error stage=dxr-scene-map err=%lu", static_cast<unsigned long>(GetLastError()));
+        CloseHandle(rtUniversal.mapping);
+        rtUniversal.mapping = nullptr;
+        return false;
+    }
+    std::memset(rtUniversal.packet, 0, sizeof(RayTracingSceneProtocol::Shared));
+    rtUniversal.packet->Signature = RenderScene::Magic;
+    Log("status stage=dxr-scene-mapping-ready bytes=%zu", sizeof(RayTracingSceneProtocol::Shared));
+    return true;
+}
+
+bool UniversalRtRequested()
+{
+    return rtReflections || rtBounce || rtAmbientOcclusion || rtLampShadows;
+}
+
+IDirect3DTexture9* RtReflectionTargetForFrame(IDirect3DDevice9* device, bool wanted, UINT width, UINT height)
+{
+    return RtCopyForFrame(rtReflectionCopy, device, wanted, width, height, D3DFMT_A16B16G16R16F);
+}
+
+void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool hasDiffuseGuide, bool hasReflectionTarget)
+{
+    if (!EnsureUniversalRtScene()) return;
+    auto& packet = *rtUniversal.packet;
+    if (packet.Result == RenderScene::Status::Unsupported || packet.Result == RenderScene::Status::Failed) {
+        if (!rtUniversal.loggedStatus) {
+            rtUniversal.loggedStatus = true;
+            Log("error stage=dxr-scene-status result=%u", static_cast<unsigned>(packet.Result));
+        }
+        return;
+    }
+    if (packet.Result == RenderScene::Status::Ready && !rtUniversal.loggedReady) {
+        rtUniversal.loggedReady = true;
+        Log("status stage=dxr-scene-ready built_instances=%u resident_meshes=%u dxr_gpu_us=%u",
+            packet.BuiltInstances, packet.ResidentMeshes, packet.DxrGpuUs);
+    }
+
+    auto& store = buffer_census::store;
+    if (const auto erasures = store.Erasures(); erasures != rtUniversal.erasures) {
+        rtUniversal.erasures = erasures;
+        ++rtUniversal.epoch;
+        rtUniversal.sentGeometries.clear();
+        rtLink.level.clear();
+        rtLink.props.clear();
+        rtLink.bodies.clear();
+        rtLink.bodySerial = 0;
+        rtLink.skinMeshes.clear();
+        rtLink.levelLights.clear();
+        rtLink.freeLightSlots.clear();
+        rtLink.nextLightSlot = 1;
+        for (auto& light : rtFrameLights) light.texture = 0;
+    }
+
+    // Derive camera eye in F.E.A.R. world space (cm, Y-up)
+    double eyeFear[3]{};
+    try {
+        const auto invVp = fsr_live::Inverse(camera.viewProjection);
+        for (unsigned i = 0; i < 3; ++i) eyeFear[i] = invVp[i][2] / invVp[3][2];
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    if (!std::isfinite(eyeFear[0]) || !std::isfinite(eyeFear[1]) || !std::isfinite(eyeFear[2])) return;
+    std::copy_n(eyeFear, 3, rtLink.lastEye);
+    rtLink.lastEyeKnown = true;
+
+    // Convert WorldToClip_fear -> WorldToClip_helper = WorldToClip_fear * R_inv
+    // where R_inv(X, Y, Z) = (100*X, 100*Z, -100*Y).
+    fsr_live::Matrix worldToClipHelper{};
+    for (unsigned r = 0; r < 4; ++r) {
+        worldToClipHelper[r][0] =  100.0 * camera.viewProjection[r][0];
+        worldToClipHelper[r][1] = -100.0 * camera.viewProjection[r][2];
+        worldToClipHelper[r][2] =  100.0 * camera.viewProjection[r][1];
+        worldToClipHelper[r][3] =          camera.viewProjection[r][3];
+    }
+    const double eyeHelper[3] = {
+         0.01 * eyeFear[0],
+        -0.01 * eyeFear[2],
+         0.01 * eyeFear[1],
+    };
+
+    // RelativeWorldToClip_helper = WorldToClip_helper * T(eyeHelper)
+    fsr_live::Matrix relWorldToClip = worldToClipHelper;
+    for (unsigned r = 0; r < 4; ++r) {
+        relWorldToClip[r][3] += worldToClipHelper[r][0] * eyeHelper[0]
+                              + worldToClipHelper[r][1] * eyeHelper[1]
+                              + worldToClipHelper[r][2] * eyeHelper[2];
+    }
+    fsr_live::Matrix clipToRelWorld{};
+    try {
+        clipToRelWorld = fsr_live::Inverse(relWorldToClip);
+    } catch (const std::runtime_error&) {
+        return;
+    }
+
+    const bool historyValid = !reset && rtUniversal.hasPrevWorldToClip;
+    fsr_live::Matrix relWorldToPrevClip = historyValid ? rtUniversal.prevWorldToClipHelper : worldToClipHelper;
+    for (unsigned r = 0; r < 4; ++r) {
+        relWorldToPrevClip[r][3] += relWorldToPrevClip[r][0] * eyeHelper[0]
+                                  + relWorldToPrevClip[r][1] * eyeHelper[1]
+                                  + relWorldToPrevClip[r][2] * eyeHelper[2];
+    }
+
+    // Gather static level meshes and moving/prop meshes from the last frame
+    std::vector<std::pair<const rt_scene::Instance*, std::uint64_t>> moving;
+    for (const auto& instance : rtGather.frame.Last()) {
+        if (!instance.hasWorld) continue;
+        if (instance.skinned) continue; // static & rigid props first; skinned handled below
+        const auto key = rt_scene::GeometryKey(instance);
+        if (rt_scene::PlacedAsIs(instance)) rtLink.level.try_emplace(key, instance);
+        else moving.emplace_back(&instance, key);
+    }
+
+    // Serialize new geometries & all instances into RenderScene::Packet
+    std::size_t geomCursor = 0;
+    std::uint32_t newMeshes = 0;
+    std::uint32_t instCount = 0;
+
+    const auto ensureGeometry = [&](const rt_scene::Instance& instance, std::uint64_t key) -> bool {
+        if (rtUniversal.sentGeometries.contains(key)) return true;
+        if (newMeshes >= RenderScene::MaxNewMeshes) return false;
+        if (!rt_scene::Extract(store, instance, rtLink.positions, rtLink.indices)) return false;
+        const auto vertexCount = static_cast<std::uint32_t>(rtLink.positions.size() / 3);
+        const auto indexCount = static_cast<std::uint32_t>(rtLink.indices.size());
+        if (!vertexCount || !indexCount || (indexCount % 3) != 0) return false;
+        RenderScene::Geometry g{};
+        g.Id = key;
+        g.Vertices = vertexCount;
+        g.Indices = indexCount;
+        g.Flags = 0u;
+        g.Reserved = 0u;
+        RenderScene::MeshView mv{};
+        mv.positions = RenderScene::Raw(rtLink.positions);
+        mv.indices = RenderScene::Raw(rtLink.indices);
+        if (!RenderScene::AppendGeometry(packet, geomCursor, g, mv)) return false;
+        rtUniversal.sentGeometries.insert(key);
+        ++newMeshes;
+        return true;
+    };
+
+    const auto pushInstance = [&](const rt_scene::Instance& instance, std::uint64_t key,
+                                  std::uint32_t flags, bool identityWorld, bool cameraHidden) {
+        if (instCount >= RenderScene::MaxInstances) return;
+        auto& dst = packet.Instances[instCount++];
+        dst = {};
+        dst.Id = key;
+        // Transform_helper = R * ObjectToWorld_fear, where R = 0.01 * RotX(+90 deg)
+        if (identityWorld) {
+            dst.Transform[0][0] =  0.01f;
+            dst.Transform[1][2] = -0.01f;
+            dst.Transform[2][1] =  0.01f;
+        } else {
+            for (unsigned c = 0; c < 4; ++c) {
+                dst.Transform[0][c] =  0.01f * instance.objectToWorld[0][c];
+                dst.Transform[1][c] = -0.01f * instance.objectToWorld[2][c];
+                dst.Transform[2][c] =  0.01f * instance.objectToWorld[1][c];
+            }
+        }
+        dst.Flags = flags;
+        dst.AlbedoRgb8 = 0x00888888u;
+        dst.Surface = RenderScene::SurfaceFlags::Opaque;
+        if (cameraHidden) dst.SetCameraVisible(false);
+    };
+
+    for (const auto& [key, instance] : rtLink.level) {
+        if (!ensureGeometry(instance, key)) continue;
+        pushInstance(instance, key, RenderScene::InstanceFlags::StaticArchitecture, true, false);
+    }
+    for (const auto& [instPtr, key] : moving) {
+        if (!ensureGeometry(*instPtr, key)) continue;
+        pushInstance(*instPtr, key, RenderScene::InstanceFlags::StaticProp, false, false);
+    }
+
+    // Populate FrameData
+    auto& frame = packet.Frame;
+    std::memset(&frame, 0, sizeof(frame));
+    for (unsigned r = 0; r < 4; ++r) {
+        for (unsigned c = 0; c < 4; ++c) {
+            frame.WorldToClip[r][c] = static_cast<float>(worldToClipHelper[r][c]);
+            frame.ClipToRelativeWorld[r][c] = static_cast<float>(clipToRelWorld[r][c]);
+            frame.RelativeWorldToPreviousClip[r][c] = static_cast<float>(relWorldToPrevClip[r][c]);
+        }
+    }
+    for (unsigned i = 0; i < 3; ++i) frame.EyePosition[i] = static_cast<float>(eyeHelper[i]);
+    const float currentJitter[2] = {live.jitterPixels[0], live.jitterPixels[1]};
+    RayTracingSceneProtocol::SetRasterOffsets(frame, currentJitter, historyValid ? rtUniversal.prevJitter : currentJitter);
+
+    frame.SunDirection[0] = 0.0f;
+    frame.SunDirection[1] = 0.3f;
+    frame.SunDirection[2] = 0.953939f;
+    frame.SunIntensity = 0.0f;
+    frame.SunColor[0] = frame.SunColor[1] = frame.SunColor[2] = 1.0f;
+    frame.AmbientScale = 1.0f;
+    frame.AmbientColor[0] = 0.04f;
+    frame.AmbientColor[1] = 0.04f;
+    frame.AmbientColor[2] = 0.04f;
+    frame.SkyZenithColor[0] = 0.02f;
+    frame.SkyZenithColor[1] = 0.03f;
+    frame.SkyZenithColor[2] = 0.05f;
+    frame.SkyHorizonColor[0] = 0.04f;
+    frame.SkyHorizonColor[1] = 0.05f;
+    frame.SkyHorizonColor[2] = 0.07f;
+    frame.MaxRayDistance = 80.0f;
+    frame.FullRoughness = 0.35f;
+    frame.GlossCutoff = 0.05f;
+    frame.Wetness = 0.0f;
+    frame.NearClip = std::max(0.01f, static_cast<float>(camera.nearPlane * 0.01));
+    frame.FarClip = std::max(frame.NearClip + 1.0f, static_cast<float>((camera.farPlane > 0 ? camera.farPlane : 10000.0) * 0.01));
+    frame.FrameIndex = ++rtUniversal.frameIndex;
+    frame.BlasBudgetMiB = 512u;
+    frame.SceneEpoch = rtUniversal.epoch;
+    frame.TargetMs = 10.0f;
+    frame.InteriorFactor = 1.0f;
+
+    namespace F = RenderScene::ReflectionFlags;
+    std::uint32_t rtFlags = F::Enabled | F::Filter | F::Adaptive | F::Budget;
+    if (historyValid) rtFlags |= F::HistoryValid;
+    if (hasDiffuseGuide) rtFlags |= F::HasDiffuse;
+    if (rtReflections && hasReflectionTarget) rtFlags |= F::Reflections;
+    if (rtBounce) rtFlags |= F::DiffuseGI | F::NrdDiffuse;
+    if (rtAmbientOcclusion) rtFlags |= F::AmbientOcclusion;
+    if (rtLampShadows) rtFlags |= F::LocalShadows;
+    frame.Flags = rtFlags;
+
+    // Convert F.E.A.R. level lights to RenderScene::Light (Z-up, meters)
+    auto& candidates = rtLink.lightCandidates;
+    candidates.clear();
+    UpdateLevelLights(candidates, eyeFear);
+    std::uint32_t lightCount = 0;
+    for (const auto& src : candidates) {
+        if (lightCount >= RenderScene::MaxLights) break;
+        if (!(src.inverseRadius > 0.0f)) continue;
+        auto& dst = frame.Lights[lightCount++];
+        dst = {};
+        dst.Position[0] =  0.01f * src.position[0];
+        dst.Position[1] = -0.01f * src.position[2];
+        dst.Position[2] =  0.01f * src.position[1];
+        dst.InverseRadius = src.inverseRadius * 100.0f;
+        dst.Color[0] = std::max(0.0f, src.color[0]);
+        dst.Color[1] = std::max(0.0f, src.color[1]);
+        dst.Color[2] = std::max(0.0f, src.color[2]);
+        dst.Flags = RenderScene::LightFlags::FixedSource;
+        if (src.type == rt_link::Spot) {
+            // Derive spot axis from row 2 of spot projection (forward direction in F.E.A.R. world space)
+            const float dx = src.projection[2][0], dy = src.projection[2][1], dz = src.projection[2][2];
+            const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (len > 1e-4f) {
+                dst.Direction[0] =  dx / len;
+                dst.Direction[1] = -dz / len;
+                dst.Direction[2] =  dy / len;
+                dst.OuterCos = 0.5f;
+                dst.InnerCos = 0.85f;
+                dst.Flags |= RenderScene::LightFlags::Spot;
+            }
+        }
+    }
+    frame.LightCount = lightCount;
+
+    packet.GeometryBytes = static_cast<std::uint32_t>(geomCursor);
+    packet.TextureBytes = 0;
+    packet.InstanceCount = instCount;
+    packet.DynamicCount = 0;
+    packet.MotionOnly = 0;
+    MemoryBarrier();
+    packet.FrameSerial = frame.FrameIndex;
+    packet.Serial = ++rtUniversal.serial;
+
+    rtUniversal.prevWorldToClipHelper = worldToClipHelper;
+    rtUniversal.hasPrevWorldToClip = true;
+    rtUniversal.prevJitter[0] = currentJitter[0];
+    rtUniversal.prevJitter[1] = currentJitter[1];
+    rtUniversal.lastInstances = instCount;
+    rtUniversal.lastLights = lightCount;
+    rtUniversal.lastNewMeshes = newMeshes;
+
+    if (frame.FrameIndex - rtUniversal.lastLoggedFrame >= 300) {
+        rtUniversal.lastLoggedFrame = frame.FrameIndex;
+        Log("status stage=dxr-universal frame=%u epoch=%u result=%u instances=%u built=%u resident=%u lights=%u new_meshes=%u dxr_us=%u flags=0x%08X",
+            frame.FrameIndex, rtUniversal.epoch, static_cast<unsigned>(packet.Result), instCount,
+            packet.BuiltInstances, packet.ResidentMeshes, lightCount, newMeshes, packet.DxrGpuUs, rtFlags);
+    }
+}

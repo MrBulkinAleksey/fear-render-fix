@@ -19,6 +19,8 @@
 #include "contact_shadows.hpp"
 #include "detail_texture.hpp"
 #include "dxvk_bridge.hpp"
+#include "raytracing_scene_protocol.hpp"
+#include "renderer/writer.hpp"
 #include "fsr_camera.hpp"
 #include "gbuffer.hpp"
 #include "fsr_live_input.hpp"

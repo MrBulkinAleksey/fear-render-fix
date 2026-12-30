@@ -24,7 +24,8 @@ if [ -n "${FEAR_SHADER_DIR:-}" ]; then
     { cat build/volumetric_clouds.hpp; tail -n +4 build/volumetric_clouds_overlay.hpp; } > src/volumetric_clouds_bytecode.hpp
     python3 tools/embed_pixel_shader.py "$FEAR_SHADER_DIR/FearInputDecode.pso" build/fear_input_decode.hpp FearInputDecodeBytecode
     python3 tools/embed_pixel_shader.py "$FEAR_SHADER_DIR/FearInputEncode.pso" build/fear_input_encode.hpp FearInputEncodeBytecode
-    { cat build/fear_input_decode.hpp; tail -n +4 build/fear_input_encode.hpp; } > build/fear_input_decode_bytecode.hpp
+    python3 tools/embed_pixel_shader.py "$FEAR_SHADER_DIR/FearRtGbufferPack.pso" build/fear_rt_gbuffer_pack.hpp FearRtGbufferPackBytecode
+    { cat build/fear_input_decode.hpp; tail -n +4 build/fear_input_encode.hpp; tail -n +4 build/fear_rt_gbuffer_pack.hpp; } > build/fear_input_decode_bytecode.hpp
     python3 tools/embed_contact_shader.py --lamp "$FEAR_SHADER_DIR/LampVisibility.pso" src/lamp_shadow_bytecode.hpp
 fi
 
@@ -62,7 +63,7 @@ PY
 
 uv run --with ziglang==0.17.1 python -m ziglang c++ \
     -target x86-windows-gnu -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Wno-unused-command-line-argument -Ibuild -Ibuild/include -Iexternal/dx12-render-helper/include -shared src/main.cpp \
+    -Wno-unused-command-line-argument -Ibuild -Ibuild/include -isystem external/dx12-render-helper/include -shared src/main.cpp \
     -luser32 -lgdi32 -lws2_32 -o build/FEAR.RenderFix.asi
 
 python3 - <<'PY'

@@ -255,6 +255,9 @@ public:
     }
 
     bool Ready() const { return uOutput_.image != VK_NULL_HANDLE; }
+    bool HasUniversalRt() const { return uRtNormal_.image != VK_NULL_HANDLE && uRtSpecular_.image != VK_NULL_HANDLE; }
+    bool HasUniversalRtDiffuse() const { return uRtDiffuse_.image != VK_NULL_HANDLE; }
+    bool HasUniversalRtReflection() const { return uRtReflection_.image != VK_NULL_HANDLE; }
     bool IsWine() const { return wine_; }
     bool WaitOnCpu() const { return wine_ && !gameFence_; }
     uint32_t Width() const { return width_; }
@@ -323,6 +326,18 @@ public:
             ImportImage(uDepth_, h(T::Depth), width, height, VK_FORMAT_R32_SFLOAT) &&
             ImportImage(uMotion_, h(T::Motion), width, height, VK_FORMAT_R16G16_SFLOAT) &&
             ImportImage(uOutput_, h(T::Output), outputWidth, outputHeight, VK_FORMAT_R16G16B16A16_SFLOAT);
+        if (ok && h(T::RtNormal) && h(T::RtSpecular)) {
+            if (!ImportImage(uRtNormal_, h(T::RtNormal), width, height, VK_FORMAT_B8G8R8A8_UNORM) ||
+                !ImportImage(uRtSpecular_, h(T::RtSpecular), width, height, VK_FORMAT_B8G8R8A8_UNORM)) {
+                DestroyImage(uRtNormal_);
+                DestroyImage(uRtSpecular_);
+            } else {
+                if (h(T::RtDiffuse) && !ImportImage(uRtDiffuse_, h(T::RtDiffuse), width, height, VK_FORMAT_B8G8R8A8_UNORM))
+                    DestroyImage(uRtDiffuse_);
+                if (h(T::RtReflection) && !ImportImage(uRtReflection_, h(T::RtReflection), width, height, VK_FORMAT_R16G16B16A16_SFLOAT))
+                    DestroyImage(uRtReflection_);
+            }
+        }
         if (!wine_) {
             ok = ok &&
                 ImportFence(inputSemaphore_, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared.InputFenceHandle))) &&
@@ -348,17 +363,25 @@ public:
     }
 
     template <typename Texture>
-    bool SubmitUniversalFrame(Texture* colorTex, Texture* depthTex, Texture* motionTex, Texture* outputTex, uint64_t value)
+    bool SubmitUniversalFrame(Texture* colorTex, Texture* depthTex, Texture* motionTex, Texture* outputTex, uint64_t value,
+        Texture* rtNormalTex = nullptr, Texture* rtSpecularTex = nullptr, Texture* rtDiffuseTex = nullptr,
+        Texture* rtReflectionOutTex = nullptr)
     {
         GameImage color, depth, motion, dst;
         if (!GetGameImage(colorTex, color) || !GetGameImage(depthTex, depth) ||
             !GetGameImage(motionTex, motion) || !GetGameImage(outputTex, dst))
             return Fail("universal-image-lookup");
 
+        GameImage rtNorm{}, rtSpec{}, rtDiff{}, rtReflOut{};
+        const bool copyRtNorm = rtNormalTex && uRtNormal_.image && GetGameImage(rtNormalTex, rtNorm);
+        const bool copyRtSpec = rtSpecularTex && uRtSpecular_.image && GetGameImage(rtSpecularTex, rtSpec);
+        const bool copyRtDiff = rtDiffuseTex && uRtDiffuse_.image && GetGameImage(rtDiffuseTex, rtDiff);
+        const bool copyRtRefl = rtReflectionOutTex && uRtReflection_.image && GetGameImage(rtReflectionOutTex, rtReflOut);
+
         auto& slot = NextSlot();
         VkCommandBuffer inputs = slot.inputs;
         Begin(inputs);
-        VkImageMemoryBarrier before[6], after[6];
+        VkImageMemoryBarrier before[12], after[12];
         unsigned count = 0;
         const auto shareIn = [&](const GameImage& src, SharedImage& sharedImg) {
             before[count] = ImageBarrier(src.image, src.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -373,36 +396,49 @@ public:
         shareIn(color, uColor_);
         shareIn(depth, uDepth_);
         shareIn(motion, uMotion_);
+        if (copyRtNorm) shareIn(rtNorm, uRtNormal_);
+        if (copyRtSpec) shareIn(rtSpec, uRtSpecular_);
+        if (copyRtDiff) shareIn(rtDiff, uRtDiffuse_);
         vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
             0, nullptr, count, before);
         const VkImageCopy inCopy = FullCopy(width_, height_);
         vk_.vkCmdCopyImage(inputs, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, uColor_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inCopy);
         vk_.vkCmdCopyImage(inputs, depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, uDepth_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inCopy);
         vk_.vkCmdCopyImage(inputs, motion.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, uMotion_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inCopy);
+        if (copyRtNorm)
+            vk_.vkCmdCopyImage(inputs, rtNorm.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, uRtNormal_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inCopy);
+        if (copyRtSpec)
+            vk_.vkCmdCopyImage(inputs, rtSpec.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, uRtSpecular_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inCopy);
+        if (copyRtDiff)
+            vk_.vkCmdCopyImage(inputs, rtDiff.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, uRtDiffuse_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inCopy);
         vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
             0, nullptr, count, after);
         if (!Check(vk_.vkEndCommandBuffer(inputs), "end-universal-inputs")) return false;
 
         VkCommandBuffer output = slot.output;
         Begin(output);
-        VkImageMemoryBarrier outBefore[2] = {
-            ImageBarrier(uOutput_.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                0, VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_EXTERNAL, queueFamily_),
-            ImageBarrier(dst.image, dst.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT),
+        VkImageMemoryBarrier outBefore[4], outAfter[4];
+        unsigned outCount = 0;
+        const auto shareOut = [&](SharedImage& sharedImg, const GameImage& target) {
+            outBefore[outCount] = ImageBarrier(sharedImg.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                0, VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_EXTERNAL, queueFamily_);
+            outAfter[outCount++] = ImageBarrier(sharedImg.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_ACCESS_TRANSFER_READ_BIT, 0, queueFamily_, VK_QUEUE_FAMILY_EXTERNAL);
+            outBefore[outCount] = ImageBarrier(target.image, target.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            outAfter[outCount++] = ImageBarrier(target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, target.layout,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         };
-        VkImageMemoryBarrier outAfter[2] = {
-            ImageBarrier(uOutput_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                VK_ACCESS_TRANSFER_READ_BIT, 0, queueFamily_, VK_QUEUE_FAMILY_EXTERNAL),
-            ImageBarrier(dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dst.layout,
-                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT),
-        };
+        shareOut(uOutput_, dst);
+        if (copyRtRefl) shareOut(uRtReflection_, rtReflOut);
         vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
-            0, nullptr, 2, outBefore);
+            0, nullptr, outCount, outBefore);
         const VkImageCopy outCopy = FullCopy(outputWidth_, outputHeight_);
         vk_.vkCmdCopyImage(output, uOutput_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &outCopy);
+        if (copyRtRefl)
+            vk_.vkCmdCopyImage(output, uRtReflection_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rtReflOut.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inCopy);
         vk_.vkCmdPipelineBarrier(output, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
-            0, nullptr, 2, outAfter);
+            0, nullptr, outCount, outAfter);
         if (!Check(vk_.vkEndCommandBuffer(output), "end-universal-output")) return false;
 
         if (WaitOnCpu()) {
@@ -488,6 +524,7 @@ private:
     std::array<Slot, 4> slots_{};
     unsigned slot_ = 0;
     SharedImage uColor_{}, uDepth_{}, uMotion_{}, uOutput_{};
+    SharedImage uRtNormal_{}, uRtSpecular_{}, uRtDiffuse_{}, uRtReflection_{};
     VkSemaphore inputSemaphore_ = VK_NULL_HANDLE;
     VkSemaphore outputSemaphore_ = VK_NULL_HANDLE;
     uint32_t width_ = 0, height_ = 0, outputWidth_ = 0, outputHeight_ = 0;
@@ -495,6 +532,13 @@ private:
     bool gameFence_ = false;
     unsigned pendingOutputSlot_ = 0;
     bool hasPendingOutput_ = false;
+
+    void DestroyImage(SharedImage& image)
+    {
+        if (image.image) vk_.vkDestroyImage(device_, image.image, nullptr);
+        if (image.memory) vk_.vkFreeMemory(device_, image.memory, nullptr);
+        image = {};
+    }
 
     void ReleaseImages()
     {
@@ -504,11 +548,8 @@ private:
             vk_.vkResetFences(device_, 1, &slot.fence);
             slot.submitted = false;
         }
-        for (auto* image : {&uColor_, &uDepth_, &uMotion_, &uOutput_}) {
-            if (image->image) vk_.vkDestroyImage(device_, image->image, nullptr);
-            if (image->memory) vk_.vkFreeMemory(device_, image->memory, nullptr);
-            *image = {};
-        }
+        for (auto* image : {&uColor_, &uDepth_, &uMotion_, &uOutput_, &uRtNormal_, &uRtSpecular_, &uRtDiffuse_, &uRtReflection_})
+            DestroyImage(*image);
     }
 
     void DestroySemaphores()
