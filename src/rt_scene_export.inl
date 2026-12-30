@@ -1919,6 +1919,11 @@ struct UniversalRtScene {
     std::uint32_t epoch = 1;
     std::uint64_t erasures = 0;
     std::unordered_set<std::uint64_t> sentGeometries;
+    std::unordered_map<std::uint32_t, std::uint32_t> alphaSlots;
+    std::uint32_t nextAlphaSlot = 0;
+    std::vector<std::uint32_t> packedUvs;
+    std::vector<std::uint8_t> rgbaScratch;
+    std::uint64_t nextSkinPoseId = 1;
     bool hasPrevWorldToClip = false;
     fsr_live::Matrix prevWorldToClipHelper{};
     float prevJitter[2]{};
@@ -2013,11 +2018,14 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         rtUniversal.erasures = erasures;
         ++rtUniversal.epoch;
         rtUniversal.sentGeometries.clear();
+        rtUniversal.alphaSlots.clear();
+        rtUniversal.nextAlphaSlot = 0;
         rtLink.level.clear();
         rtLink.props.clear();
         rtLink.bodies.clear();
         rtLink.bodySerial = 0;
         rtLink.skinMeshes.clear();
+        rtLink.alphaTextures.clear();
         rtLink.levelLights.clear();
         rtLink.freeLightSlots.clear();
         rtLink.nextLightSlot = 1;
@@ -2073,28 +2081,59 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
                                   + relWorldToPrevClip[r][2] * eyeHelper[2];
     }
 
-    // Gather static level meshes and moving/prop meshes from the last frame
-    std::vector<std::pair<const rt_scene::Instance*, std::uint64_t>> moving;
-    for (const auto& instance : rtGather.frame.Last()) {
-        if (!instance.hasWorld) continue;
-        if (instance.skinned) continue; // static & rigid props first; skinned handled below
-        const auto key = rt_scene::GeometryKey(instance);
-        if (rt_scene::PlacedAsIs(instance)) rtLink.level.try_emplace(key, instance);
-        else moving.emplace_back(&instance, key);
-    }
+    // Prepare FrameData budget before AppendTexture validates slots
+    auto& frame = packet.Frame;
+    std::memset(&frame, 0, sizeof(frame));
+    frame.BlasBudgetMiB = 512u;
+    packet.TextureBytes = 0;
+
+    // Upload an alpha-cutout mask into TextureTier::Detailed (up to 256x256 RGBA8)
+    const auto ensureAlphaSlot = [&](std::uint32_t alphaId) -> std::uint32_t {
+        if (!alphaId) return 0u;
+        if (const auto it = rtUniversal.alphaSlots.find(alphaId); it != rtUniversal.alphaSlots.end())
+            return it->second;
+        const auto found = rtLink.alphaTextures.find(alphaId);
+        if (found == rtLink.alphaTextures.end() || !found->second.readable) return 0u;
+        const auto& img = found->second.image;
+        if (!img.width || !img.height || img.width > 256u || img.height > 256u) return 0u;
+        const std::uint32_t tierBase = RenderScene::TextureBase(RenderScene::TextureTier::Detailed);
+        const std::uint32_t tierLimit = RenderScene::TextureSlots(frame.BlasBudgetMiB, RenderScene::TextureTier::Detailed);
+        if (rtUniversal.nextAlphaSlot >= tierLimit) return 0u;
+        const std::uint32_t slot = tierBase + 1u + rtUniversal.nextAlphaSlot;
+        const std::size_t pixels = std::size_t(img.width) * img.height;
+        if (img.texels.size() < pixels) return 0u;
+        rtUniversal.rgbaScratch.resize(pixels * 4u);
+        for (std::size_t i = 0; i < pixels; ++i) {
+            rtUniversal.rgbaScratch[i * 4u + 0] = 180u;
+            rtUniversal.rgbaScratch[i * 4u + 1] = 180u;
+            rtUniversal.rgbaScratch[i * 4u + 2] = 180u;
+            rtUniversal.rgbaScratch[i * 4u + 3] = img.texels[i];
+        }
+        RenderScene::TextureRecord rec{};
+        rec.Slot = slot;
+        rec.Width = img.width;
+        rec.Height = img.height;
+        rec.Flags = 0u; // uncompressed RGBA8
+        if (!RenderScene::AppendTexture(packet, rec, RenderScene::Raw(rtUniversal.rgbaScratch))) return 0u;
+        ++rtUniversal.nextAlphaSlot;
+        rtUniversal.alphaSlots.emplace(alphaId, slot);
+        return slot;
+    };
 
     // Serialize new geometries & all instances into RenderScene::Packet
     std::size_t geomCursor = 0;
     std::uint32_t newMeshes = 0;
     std::uint32_t instCount = 0;
 
-    const auto ensureGeometry = [&](const rt_scene::Instance& instance, std::uint64_t key) -> bool {
+    const auto ensureGeometry = [&](const rt_scene::Instance& instance, std::uint64_t key, std::uint32_t& outAlphaSlot) -> bool {
+        outAlphaSlot = instance.alphaTexture ? ensureAlphaSlot(instance.alphaTexture) : 0u;
         if (rtUniversal.sentGeometries.contains(key)) return true;
         if (newMeshes >= RenderScene::MaxNewMeshes) return false;
         if (!rt_scene::Extract(store, instance, rtLink.positions, rtLink.indices)) return false;
         const auto vertexCount = static_cast<std::uint32_t>(rtLink.positions.size() / 3);
         const auto indexCount = static_cast<std::uint32_t>(rtLink.indices.size());
         if (!vertexCount || !indexCount || (indexCount % 3) != 0) return false;
+
         RenderScene::Geometry g{};
         g.Id = key;
         g.Vertices = vertexCount;
@@ -2104,6 +2143,17 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         RenderScene::MeshView mv{};
         mv.positions = RenderScene::Raw(rtLink.positions);
         mv.indices = RenderScene::Raw(rtLink.indices);
+        if (outAlphaSlot && rt_scene::ExtractUvs(store, instance, rtLink.uvs) && rtLink.uvs.size() == std::size_t(vertexCount) * 2u) {
+            rtUniversal.packedUvs.resize(vertexCount);
+            for (std::uint32_t v = 0; v < vertexCount; ++v) {
+                rtUniversal.packedUvs[v] = RenderScene::PackHalfUV(rtLink.uvs[v * 2u]) |
+                    (RenderScene::PackHalfUV(rtLink.uvs[v * 2u + 1u]) << 16u);
+            }
+            g.Flags = RenderScene::GeometryFlags::HasUvs | RenderScene::GeometryFlags::Cutout;
+            mv.uv = RenderScene::Raw(rtUniversal.packedUvs);
+        } else {
+            outAlphaSlot = 0u;
+        }
         if (!RenderScene::AppendGeometry(packet, geomCursor, g, mv)) return false;
         rtUniversal.sentGeometries.insert(key);
         ++newMeshes;
@@ -2111,7 +2161,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     };
 
     const auto pushInstance = [&](const rt_scene::Instance& instance, std::uint64_t key,
-                                  std::uint32_t flags, bool identityWorld, bool cameraHidden) {
+                                  std::uint32_t flags, std::uint32_t alphaSlot, bool identityWorld, bool cameraHidden) {
         if (instCount >= RenderScene::MaxInstances) return;
         auto& dst = packet.Instances[instCount++];
         dst = {};
@@ -2128,24 +2178,196 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
                 dst.Transform[2][c] =  0.01f * instance.objectToWorld[1][c];
             }
         }
-        dst.Flags = flags;
+        dst.Flags = flags | (alphaSlot ? RenderScene::InstanceFlags::CutoutGrid : 0u);
         dst.AlbedoRgb8 = 0x00888888u;
-        dst.Surface = RenderScene::SurfaceFlags::Opaque;
+        dst.DiffuseTextureSlot = alphaSlot;
+        dst.Surface = alphaSlot ? 0u : RenderScene::SurfaceFlags::Opaque;
         if (cameraHidden) dst.SetCameraVisible(false);
     };
 
-    for (const auto& [key, instance] : rtLink.level) {
-        if (!ensureGeometry(instance, key)) continue;
-        pushInstance(instance, key, RenderScene::InstanceFlags::StaticArchitecture, true, false);
-    }
-    for (const auto& [instPtr, key] : moving) {
-        if (!ensureGeometry(*instPtr, key)) continue;
-        pushInstance(*instPtr, key, RenderScene::InstanceFlags::StaticProp, false, false);
+    const auto originOf = [](const rt_scene::Instance& inst) {
+        return std::array<float, 3>{inst.objectToWorld[0][3], inst.objectToWorld[1][3], inst.objectToWorld[2][3]};
+    };
+    const auto distSq = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
+        float s = 0.0f;
+        for (unsigned i = 0; i < 3; ++i) s += (a[i] - b[i]) * (a[i] - b[i]);
+        return s;
+    };
+
+    // Gather static level, rigid props, and skinned characters from the last frame
+    constexpr float SkinnedRadius = 1500.0f, NearEyeVertex = 30.0f;
+    const std::uint64_t payload = ++rtLink.skinPayload;
+    std::vector<std::pair<const rt_scene::Instance*, std::uint64_t>> moving;
+    std::vector<std::pair<std::size_t, std::uint32_t>> placedBodies;
+    for (const auto& instance : rtGather.frame.Last()) {
+        if (!instance.hasWorld) continue;
+        const auto key = rt_scene::GeometryKey(instance);
+        if (instance.skinned) {
+            if (!rtCharacters) continue;
+            double distance = 0.0;
+            for (unsigned axis = 0; axis < 3; ++axis) {
+                const double off = instance.objectToWorld[axis][3] - eyeFear[axis];
+                distance += off * off;
+            }
+            if (distance > double(SkinnedRadius) * SkinnedRadius) continue;
+            const auto* bones = rtGather.frame.LastBones(instance);
+            if (!bones) continue;
+            auto& bodies = rtLink.bodies;
+            std::ptrdiff_t match = -1;
+            float best = 64.0f * 64.0f;
+            for (std::size_t b = 0; b < bodies.size(); ++b) {
+                if (bodies[b].key != key || bodies[b].lastFrame == payload) continue;
+                const float d = distSq(originOf(bodies[b].instance), originOf(instance));
+                if (d < best) { best = d; match = std::ptrdiff_t(b); }
+            }
+            if (match < 0) {
+                if (bodies.size() >= 256) continue;
+                RtLink::Body fresh;
+                fresh.key = key;
+                fresh.dynamicKey = 0x8000000000000000ull | (++rtUniversal.nextSkinPoseId);
+                bodies.push_back(fresh);
+                match = std::ptrdiff_t(bodies.size() - 1);
+            }
+            auto& body = bodies[std::size_t(match)];
+            const std::size_t boneValues = std::size_t(instance.boneRegisters) * 4;
+            bool same = body.bones.size() == boneValues;
+            for (std::size_t v = 0; v < boneValues && same; ++v)
+                same = std::abs(bones[v / 4][v % 4] - body.bones[v]) <= 1e-4f;
+            body.still = same ? body.still + 1 : 0;
+            body.bones.resize(boneValues);
+            for (std::size_t v = 0; v < boneValues; ++v) body.bones[v] = bones[v / 4][v % 4];
+            body.instance = instance;
+            body.lastFrame = payload;
+            body.missed = 0;
+            const bool needPose = !body.lastPose || (!same && (payload - body.lastPose >= 6));
+            if (needPose && newMeshes < RenderScene::MaxNewMeshes) {
+                auto& mesh = rtLink.skinMeshes[key].mesh;
+                if (!mesh.valid && !mesh.indices.empty()) continue;
+                if (!mesh.valid && !rt_scene::BuildSkinnedMesh(store, instance, mesh)) {
+                    mesh.indices.assign(1, 0);
+                    continue;
+                }
+                if (!rt_scene::PoseSkinned(mesh, bones, instance.boneRegisters, rtLink.positions)) continue;
+                body.eyeAnchor = false;
+                const auto& m = instance.objectToWorld;
+                for (std::size_t v = 0; v + 2 < rtLink.positions.size() && !body.eyeAnchor; v += 3) {
+                    const float* q = &rtLink.positions[v];
+                    double d = 0.0;
+                    for (unsigned r = 0; r < 3; ++r) {
+                        const double w = m[r][0] * q[0] + m[r][1] * q[1] + m[r][2] * q[2] + m[r][3] - eyeFear[r];
+                        d += w * w;
+                    }
+                    body.eyeAnchor = d < double(NearEyeVertex) * NearEyeVertex;
+                }
+                const auto vertexCount = static_cast<std::uint32_t>(rtLink.positions.size() / 3);
+                const auto indexCount = static_cast<std::uint32_t>(mesh.indices.size());
+                if (vertexCount && indexCount && (indexCount % 3) == 0) {
+                    const std::uint64_t poseId = 0x8000000000000000ull | (++rtUniversal.nextSkinPoseId);
+                    RenderScene::Geometry g{poseId, vertexCount, indexCount, 0u, 0u};
+                    RenderScene::MeshView mv{};
+                    mv.positions = RenderScene::Raw(rtLink.positions);
+                    mv.indices = RenderScene::Raw(mesh.indices);
+                    if (RenderScene::AppendGeometry(packet, geomCursor, g, mv)) {
+                        body.dynamicKey = poseId;
+                        body.lastPose = payload;
+                        ++newMeshes;
+                    }
+                }
+            }
+            if (body.lastPose) {
+                const std::uint32_t idx = instCount;
+                pushInstance(body.instance, body.dynamicKey, RenderScene::InstanceFlags::DynamicSkinned, 0u, false, false);
+                if (instCount > idx) placedBodies.emplace_back(std::size_t(match), idx);
+            }
+            continue;
+        }
+        if (rt_scene::PlacedAsIs(instance)) rtLink.level.try_emplace(key, instance);
+        else moving.emplace_back(&instance, key);
     }
 
-    // Populate FrameData
-    auto& frame = packet.Frame;
-    std::memset(&frame, 0, sizeof(frame));
+    // Mark player's own body as camera-hidden so it appears in reflections/mirrors without self-shadowing
+    std::vector<std::array<float, 3>> ownOrigins;
+    for (const auto& [bodyIdx, instIdx] : placedBodies) {
+        (void)instIdx;
+        const auto& body = rtLink.bodies[bodyIdx];
+        const auto at = originOf(body.instance);
+        const double x = at[0] - eyeFear[0], z = at[2] - eyeFear[2];
+        const bool stillUnderEye = body.own && x * x + z * z <= 48.0 * 48.0 && std::abs(at[1] - eyeFear[1]) <= 200.0;
+        if (body.eyeAnchor || stillUnderEye) ownOrigins.push_back(at);
+    }
+    for (const auto& [bodyIdx, instIdx] : placedBodies) {
+        auto& body = rtLink.bodies[bodyIdx];
+        const auto at = originOf(body.instance);
+        body.own = std::any_of(ownOrigins.begin(), ownOrigins.end(), [&](const auto& o) { return distSq(o, at) < 16.0f; });
+        if (body.own) packet.Instances[instIdx].SetCameraVisible(false);
+    }
+    std::erase_if(rtLink.bodies, [&](const auto& body) {
+        return body.lastFrame != payload && (body.own || payload - body.lastFrame > 10);
+    });
+
+    // Persistent rigid props (grates, buckets, crates, swinging lamps)
+    constexpr std::uint64_t PropFollowFrames = 5, PropSettleFrames = 60;
+    auto& props = rtLink.props;
+    const auto propFrame = ++rtLink.propFrame;
+    std::vector<std::ptrdiff_t> propOf(moving.size(), -1);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (std::size_t m = 0; m < moving.size(); ++m) {
+            if (propOf[m] >= 0) continue;
+            const auto& [instPtr, key] = moving[m];
+            const auto at = originOf(*instPtr);
+            float best = pass == 0 ? 1.0f : 128.0f * 128.0f;
+            for (std::size_t p = 0; p < props.size(); ++p) {
+                if (props[p].key != key || props[p].lastFrame == propFrame ||
+                    (pass == 1 && props[p].lastFrame + PropFollowFrames < propFrame)) continue;
+                const float d = distSq(originOf(props[p].instance), at);
+                if (d <= best) { best = d; propOf[m] = std::ptrdiff_t(p); }
+            }
+            if (propOf[m] >= 0) props[std::size_t(propOf[m])].lastFrame = propFrame;
+        }
+    }
+    const std::array<float, 3> eyeF{float(eyeFear[0]), float(eyeFear[1]), float(eyeFear[2])};
+    for (std::size_t m = 0; m < moving.size(); ++m) {
+        const auto& [instPtr, key] = moving[m];
+        const bool nearEye = distSq(originOf(*instPtr), eyeF) < 80.0f * 80.0f;
+        if (propOf[m] < 0) {
+            if (props.size() < 4096) props.push_back({*instPtr, key, propFrame, 0, 0, nearEye});
+            continue;
+        }
+        auto& prop = props[std::size_t(propOf[m])];
+        if (distSq(originOf(prop.instance), originOf(*instPtr)) > 1.0f) prop.movedFrame = propFrame;
+        prop.instance = *instPtr;
+        prop.missed = 0;
+        prop.nearEye = nearEye;
+    }
+    std::erase_if(props, [&](auto& prop) {
+        if (prop.lastFrame == propFrame) return false;
+        if (prop.nearEye) return true;
+        if (prop.movedFrame && propFrame - prop.movedFrame < PropSettleFrames && propFrame - prop.lastFrame > PropFollowFrames)
+            return true;
+        return propFrame - prop.lastFrame > 600;
+    });
+
+    for (const auto& [sourceKey, instance] : rtLink.level) {
+        auto exact = instance;
+        std::memset(exact.objectToWorld, 0, sizeof(exact.objectToWorld));
+        exact.objectToWorld[0][0] = exact.objectToWorld[1][1] = exact.objectToWorld[2][2] = 1.0f;
+        RtUseAmbientCutout(exact);
+        const auto key = rt_scene::GeometryKey(exact);
+        if (key != sourceKey && rtLink.level.contains(key)) continue;
+        std::uint32_t alphaSlot = 0u;
+        if (!ensureGeometry(exact, key, alphaSlot)) continue;
+        pushInstance(exact, key, RenderScene::InstanceFlags::StaticArchitecture, alphaSlot, true, false);
+    }
+    for (const auto& prop : props) {
+        auto inst = prop.instance;
+        RtUseAmbientCutout(inst);
+        const auto key = rt_scene::GeometryKey(inst);
+        std::uint32_t alphaSlot = 0u;
+        if (!ensureGeometry(inst, key, alphaSlot)) continue;
+        pushInstance(inst, key, RenderScene::InstanceFlags::StaticProp, alphaSlot, false, prop.nearEye);
+    }
+
+    // Populate remaining FrameData fields
     for (unsigned r = 0; r < 4; ++r) {
         for (unsigned c = 0; c < 4; ++c) {
             frame.WorldToClip[r][c] = static_cast<float>(worldToClipHelper[r][c]);
@@ -2156,6 +2378,11 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     for (unsigned i = 0; i < 3; ++i) frame.EyePosition[i] = static_cast<float>(eyeHelper[i]);
     const float currentJitter[2] = {live.jitterPixels[0], live.jitterPixels[1]};
     RayTracingSceneProtocol::SetRasterOffsets(frame, currentJitter, historyValid ? rtUniversal.prevJitter : currentJitter);
+    // Cutout thresholds for alpha-tested grates/fences (FractionScale stays 0 for plain RGB UNORM normals)
+    frame.Materials.CutoutDefault = 0.5f;
+    frame.Materials.StrandMinified = 0.25f;
+    frame.Materials.CutoutJitter = 0.0f;
+    for (unsigned i = 0; i < 4; ++i) frame.Materials.CutoutReference[i] = 0.5f;
 
     frame.SunDirection[0] = 0.0f;
     frame.SunDirection[1] = 0.3f;
@@ -2235,7 +2462,6 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     frame.LightCount = lightCount;
 
     packet.GeometryBytes = static_cast<std::uint32_t>(geomCursor);
-    packet.TextureBytes = 0;
     packet.InstanceCount = instCount;
     packet.DynamicCount = 0;
     packet.MotionOnly = 0;
