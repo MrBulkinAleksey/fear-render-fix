@@ -22,9 +22,9 @@ if [ -n "${FEAR_SHADER_DIR:-}" ]; then
     python3 tools/embed_pixel_shader.py "$FEAR_SHADER_DIR/VolumetricClouds.pso" build/volumetric_clouds.hpp CloudBytecode
     python3 tools/embed_pixel_shader.py "$FEAR_SHADER_DIR/VolumetricCloudsOverlay.pso" build/volumetric_clouds_overlay.hpp CloudOverlayBytecode
     { cat build/volumetric_clouds.hpp; tail -n +4 build/volumetric_clouds_overlay.hpp; } > src/volumetric_clouds_bytecode.hpp
-    python3 tools/embed_pixel_shader.py "$FEAR_SHADER_DIR/SikkmodDecode.pso" build/sikkmod_decode.hpp SikkmodDecodeBytecode
-    python3 tools/embed_pixel_shader.py "$FEAR_SHADER_DIR/SikkmodEncode.pso" build/sikkmod_encode.hpp SikkmodEncodeBytecode
-    { cat build/sikkmod_decode.hpp; tail -n +4 build/sikkmod_encode.hpp; } > build/sikkmod_decode_bytecode.hpp
+    python3 tools/embed_pixel_shader.py "$FEAR_SHADER_DIR/FearInputDecode.pso" build/fear_input_decode.hpp FearInputDecodeBytecode
+    python3 tools/embed_pixel_shader.py "$FEAR_SHADER_DIR/FearInputEncode.pso" build/fear_input_encode.hpp FearInputEncodeBytecode
+    { cat build/fear_input_decode.hpp; tail -n +4 build/fear_input_encode.hpp; } > build/fear_input_decode_bytecode.hpp
     python3 tools/embed_contact_shader.py --lamp "$FEAR_SHADER_DIR/LampVisibility.pso" src/lamp_shadow_bytecode.hpp
 fi
 

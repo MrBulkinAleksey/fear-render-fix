@@ -1,4 +1,4 @@
-// D3D9 ps_3_0 input/output adapter between F.E.A.R. (Sikkmod BGRA8 + 24-bit PackedDepth + ObjectMotion)
+// D3D9 ps_3_0 input/output adapter between F.E.A.R. (BGRA8 + 24-bit PackedDepth + ObjectMotion)
 // and the universal dx12-render-helper (linear RGBA16F Color, R32F Depth [0..1], RG16F Motion prevUV - currUV).
 
 sampler2D sceneSampler : register(s0);
@@ -37,7 +37,7 @@ struct DecodeOut
     float4 motion : COLOR2; // D3DFMT_G16R16F (prevUV - currUV)
 };
 
-DecodeOut SikkmodDecode(float2 uv : TEXCOORD0)
+DecodeOut FearInputDecode(float2 uv : TEXCOORD0)
 {
     DecodeOut o;
     float4 scene = tex2D(sceneSampler, uv);
@@ -78,7 +78,7 @@ DecodeOut SikkmodDecode(float2 uv : TEXCOORD0)
     return o;
 }
 
-float4 SikkmodEncode(float2 uv : TEXCOORD0) : COLOR0
+float4 FearInputEncode(float2 uv : TEXCOORD0) : COLOR0
 {
     float4 lin = tex2D(sceneSampler, uv);
     return float4(saturate(LinearToSrgb(max(lin.rgb, 0.0))), 1.0);

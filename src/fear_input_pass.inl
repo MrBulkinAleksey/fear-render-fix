@@ -1,11 +1,11 @@
-// D3D9 Sikkmod <-> universal dx12-render-helper surface adapter.
-// Decodes Sikkmod BGRA8 + 24-bit PackedDepth + ObjectMotion into linear RGBA16F Color,
+// D3D9 F.E.A.R. <-> universal dx12-render-helper surface adapter.
+// Decodes BGRA8 + 24-bit PackedDepth + ObjectMotion into linear RGBA16F Color,
 // R32F Depth [0..1], and RG16F Motion (prevUV - currUV) in a single MRT draw call,
 // and encodes the linear RGBA16F helper output back into sRGB BGRA8.
 
-#include "sikkmod_decode_bytecode.hpp"
+#include "fear_input_decode_bytecode.hpp"
 
-struct SikkmodPass {
+struct FearInputPass {
     IDirect3DDevice9* device = nullptr;
     UINT width = 0, height = 0;
     UINT outWidth = 0, outHeight = 0;
@@ -53,8 +53,8 @@ struct SikkmodPass {
             !makeRt(w, h, D3DFMT_R32F, depthR32, depthR32Surface) ||
             !makeRt(w, h, D3DFMT_G16R16F, motionRG16, motionRG16Surface) ||
             !makeRt(ow, oh, D3DFMT_A16B16G16R16F, outputF16, outputF16Surface) ||
-            FAILED(IDirect3DDevice9_CreatePixelShader(dev, SikkmodDecodeBytecode, &decodeShader)) ||
-            FAILED(IDirect3DDevice9_CreatePixelShader(dev, SikkmodEncodeBytecode, &encodeShader)) ||
+            FAILED(IDirect3DDevice9_CreatePixelShader(dev, FearInputDecodeBytecode, &decodeShader)) ||
+            FAILED(IDirect3DDevice9_CreatePixelShader(dev, FearInputEncodeBytecode, &encodeShader)) ||
             FAILED(IDirect3DDevice9_CreateStateBlock(dev, D3DSBT_ALL, &state))) {
             Release();
             return false;
@@ -197,4 +197,4 @@ struct SikkmodPass {
     }
 };
 
-SikkmodPass sikkmodPass;
+FearInputPass fearInputPass;
