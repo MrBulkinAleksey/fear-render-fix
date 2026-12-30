@@ -184,7 +184,7 @@ inline bool SiblingPath(HMODULE module, const wchar_t* name, wchar_t (&path)[MAX
 inline bool SnapshotPath(HMODULE module, unsigned id, const Artifact& artifact, wchar_t (&path)[MAX_PATH])
 {
     wchar_t fileName[96];
-    const int length = std::swprintf(fileName, 96, L"FEAR.RenderDiagnostics.capture-%u-%u-%ls.bmp",
+    const int length = std::swprintf(fileName, 96, L"FEAR.RenderFix.capture-%u-%u-%ls.bmp",
         unsigned(GetCurrentProcessId()), id, artifact.fileSuffix);
     return length > 0 && length < 96 && SiblingPath(module, fileName, path);
 }
@@ -764,7 +764,7 @@ inline DWORD WINAPI AcceptClients(void* state)
 inline bool Start(HMODULE module, unsigned port)
 {
     pluginModule = module;
-    if (!SiblingPath(module, L"FEAR.RenderDiagnostics.log", renderLog) ||
+    if (!SiblingPath(module, L"FEAR.RenderFix.log", renderLog) ||
         !SiblingPath(nullptr, L"FEAR_d3d9.log", dxvkLog)) return false;
 
     imageBase = reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr));

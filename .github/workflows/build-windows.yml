@@ -65,14 +65,14 @@ jobs:
           python3 -m zipfile -e "$RUNNER_TEMP/fear-shaders.zip" "$RUNNER_TEMP/fear-shaders"
           python3 -m zipfile -e "$RUNNER_TEMP/FEAR.FsrReplay.zip" "$RUNNER_TEMP/fsr-replay"
           FEAR_INDIRECT_PSO="$RUNNER_TEMP/IndirectLight.pso" FEAR_SHADER_DIR="$RUNNER_TEMP/shaders" FEAR_GAME_SHADERS_DIR="$RUNNER_TEMP/fear-shaders" FEAR_FSR_REPLAY_DIR="$RUNNER_TEMP/fsr-replay" sh build.sh
-          python3 -m zipfile -t dist/FEAR.RenderDiagnostics.zip
+          python3 -m zipfile -t dist/FEAR.RenderFix.zip
 
       - name: Publish the all-in-one Windows package to rolling latest release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view latest >/dev/null 2>&1 || gh release create latest --title "Latest CI build" --notes "Rolling build from main" --prerelease
-          gh release upload latest dist/FEAR.RenderDiagnostics.zip --clobber
+          gh release upload latest dist/FEAR.RenderFix.zip --clobber
           gh release delete-asset latest FEAR.FsrReplay.zip -y || true
           gh release delete-asset latest fear-shaders.zip -y || true
 

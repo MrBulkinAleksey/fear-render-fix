@@ -46,8 +46,8 @@
 
 namespace {
 
-constexpr wchar_t LogName[] = L"FEAR.RenderDiagnostics.log";
-constexpr wchar_t CaptureRequestName[] = L"FEAR.RenderDiagnostics.request";
+constexpr wchar_t LogName[] = L"FEAR.RenderFix.log";
+constexpr wchar_t CaptureRequestName[] = L"FEAR.RenderFix.request";
 constexpr wchar_t FsrReplayExecutable[] = L"fsr\\FEAR.FsrReplay.exe";
 constexpr unsigned MaxEvents = 512;
 
@@ -2095,7 +2095,7 @@ bool SaveSnapshot(surface_dump::Snapshot& snapshot, const live_server::Artifact&
     const HRESULT saved = live_server::SnapshotPath(pluginModule, captureId, artifact, path)
         ? surface_dump::WriteBitmap(snapshot, path) : E_FAIL;
     if (SUCCEEDED(saved)) {
-        Log("snapshot role=%s width=%u height=%u format=0x%08X file=FEAR.RenderDiagnostics.capture-%u-%u-%s.bmp",
+        Log("snapshot role=%s width=%u height=%u format=0x%08X file=FEAR.RenderFix.capture-%u-%u-%s.bmp",
             role, snapshot.desc.Width, snapshot.desc.Height, unsigned(snapshot.desc.Format), process, captureId, role);
     } else {
         Log("snapshot role=%s width=%u height=%u format=0x%08X hresult=0x%08X",
@@ -2223,7 +2223,7 @@ DWORD WINAPI RunReplay(void* state)
             static_cast<unsigned long>(error), static_cast<unsigned long>(exitCode));
         DeleteFileW(job->output);
     } else {
-        Log("snapshot role=upscaled width=%u height=%u format=0x00000016 file=FEAR.RenderDiagnostics.capture-%u-%u-upscaled.bmp",
+        Log("snapshot role=upscaled width=%u height=%u format=0x00000016 file=FEAR.RenderFix.capture-%u-%u-upscaled.bmp",
             job->width, job->height, unsigned(GetCurrentProcessId()), job->id);
         Log("status stage=fsr-live-ready id=%u width=%u height=%u", job->id, job->width, job->height);
     }
@@ -5000,7 +5000,7 @@ void EndLightingFrame()
     if (const int wanted = live_server::effectsRequest.exchange(-1, std::memory_order_relaxed); wanted >= 0) {
         // A reload reads [Effects] and [Effects.Values] again (values set live are replaced by the ini's)
         wchar_t ini[MAX_PATH];
-        if (wanted == 2 && SiblingPath(pluginModule, L"FEAR.RenderDiagnostics.ini", ini)) ReadEffectsSettings(ini);
+        if (wanted == 2 && SiblingPath(pluginModule, L"FEAR.RenderFix.ini", ini)) ReadEffectsSettings(ini);
         effectsEnabled = wanted != 0;
         effectsBefore.reload = effectsAfter.reload = wanted == 2;
         Log("status stage=effects enabled=%d reload=%d", effectsEnabled, wanted == 2);
@@ -8047,7 +8047,7 @@ DWORD WINAPI Initialize(void* self)
     logFile = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (logFile == INVALID_HANDLE_VALUE) return 0;
-    Log("status stage=loaded schema=2 hotkey=Ctrl+Shift+F8 fsr_hotkey=Ctrl+Shift+F9 fsr_toggle=Ctrl+Shift+F10 request_file=FEAR.RenderDiagnostics.request");
+    Log("status stage=loaded schema=2 hotkey=Ctrl+Shift+F8 fsr_hotkey=Ctrl+Shift+F9 fsr_toggle=Ctrl+Shift+F10 request_file=FEAR.RenderFix.request");
 
     if (!SiblingPath(nullptr, L"d3d9.dll", path)) return 0;
     HMODULE d3d9 = nullptr;
@@ -8073,7 +8073,7 @@ DWORD WINAPI Initialize(void* self)
         return 0;
     }
 
-    if (SiblingPath(pluginModule, L"FEAR.RenderDiagnostics.ini", path)) {
+    if (SiblingPath(pluginModule, L"FEAR.RenderFix.ini", path)) {
         QueryPerformanceFrequency(&live.frequency);
         wchar_t sharpness[32]{};
         GetPrivateProfileStringW(L"FSR", L"Sharpness", L"0", sharpness, 32, path);
@@ -8266,7 +8266,7 @@ DWORD WINAPI Initialize(void* self)
     Log("status stage=draw-hooks draw=%d indexed=%d up=%d indexed_up=%d", draw, indexed, up, indexedUp);
     ReleaseSRWLockExclusive(&captureLock);
 
-    if (SiblingPath(pluginModule, L"FEAR.RenderDiagnostics.ini", path)) {
+    if (SiblingPath(pluginModule, L"FEAR.RenderFix.ini", path)) {
         const unsigned port = GetPrivateProfileIntW(L"Live", L"Port", 0, path);
         if (port > 0 && port <= 65535) {
             const bool listening = live_server::Start(pluginModule, port);

@@ -83,17 +83,17 @@ echo "$stamp" > build/external/.stamp
 
 uv run --with ziglang==0.17.1 python -m ziglang c++ \
     -target x86-windows-gnu -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Wno-unused-command-line-argument -Ibuild -Ibuild/include -Iexternal/dx12-render-helper/include $EXTERNAL_INCLUDES -shared src/diagnostics.cpp $objects \
-    -luser32 -lgdi32 -lws2_32 -o build/FEAR.RenderDiagnostics.asi
+    -Wno-unused-command-line-argument -Ibuild -Ibuild/include -Iexternal/dx12-render-helper/include $EXTERNAL_INCLUDES -shared src/main.cpp $objects \
+    -luser32 -lgdi32 -lws2_32 -o build/FEAR.RenderFix.asi
 
 python3 - <<'PY'
 import os
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-with ZipFile("dist/FEAR.RenderDiagnostics.zip", "w", ZIP_DEFLATED) as package:
-    package.write("build/FEAR.RenderDiagnostics.asi", "plugins/FEAR.RenderDiagnostics.asi")
-    package.write("FEAR.RenderDiagnostics.ini", "plugins/FEAR.RenderDiagnostics.ini")
+with ZipFile("dist/FEAR.RenderFix.zip", "w", ZIP_DEFLATED) as package:
+    package.write("build/FEAR.RenderFix.asi", "plugins/FEAR.RenderFix.asi")
+    package.write("FEAR.RenderFix.ini", "plugins/FEAR.RenderFix.ini")
     package.writestr("Capture-Next-Frame.cmd", Path("Capture-Next-Frame.cmd").read_text().replace("\n", "\r\n"))
     package.write("README.md", "README.md")
     package.write("LICENSE-CAS.txt", "LICENSE-CAS.txt")

@@ -78,7 +78,7 @@ def recover_camera(capture: dict) -> Camera:
 
 def capture_bitmap(log: Path, capture: dict, role: str) -> np.ndarray:
     filenames = [item.get("file", "") for item in capture["snapshots"] if item["role"] == role]
-    expected = rf"FEAR\.RenderDiagnostics\.capture-\d+-{capture['id']}-{re.escape(role)}\.bmp"
+    expected = rf"FEAR\.RenderFix\.capture-\d+-{capture['id']}-{re.escape(role)}\.bmp"
     if len(filenames) != 1 or not re.fullmatch(expected, filenames[0]):
         raise ValueError(f"Capture has no saved {role} bitmap")
     blob = log.with_name(filenames[0]).read_bytes()

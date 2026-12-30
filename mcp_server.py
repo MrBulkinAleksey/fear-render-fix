@@ -70,7 +70,7 @@ def read_log(path: Path) -> tuple[list[dict], list[dict]]:
                         captures.append(current)
                     current = None
     except FileNotFoundError as error:
-        raise ToolError(f"Copy FEAR.RenderDiagnostics.log to {path}") from error
+        raise ToolError(f"Copy FEAR.RenderFix.log to {path}") from error
     except (OSError, KeyError, ValueError, OverflowError) as error:
         raise ToolError(f"Could not read the diagnostic log at {path}: {error}") from error
     return status, captures
@@ -422,14 +422,14 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
         dxvk_error = None
         try:
             directory.mkdir(parents=True, exist_ok=True)
-            render_path = directory / "FEAR.RenderDiagnostics.log"
+            render_path = directory / "FEAR.RenderFix.log"
             render_path.write_bytes(live_exchange(live_port, "log render", LIVE_LOG_BYTES))
             _, captures = read_log(render_path)
             capture = select_capture(captures, capture_id)
             saved = [str(render_path)]
             for bit, role in LIVE_ARTIFACTS:
                 if state["snapshots"] & bit:
-                    path = directory / f"FEAR.RenderDiagnostics.capture-{process_id}-{capture_id}-{role}.bmp"
+                    path = directory / f"FEAR.RenderFix.capture-{process_id}-{capture_id}-{role}.bmp"
                     path.write_bytes(live_exchange(live_port, f"snapshot {capture_id} {role}", LIVE_BMP_BYTES))
                     saved.append(str(path))
             try:
@@ -449,7 +449,7 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Diagnose the live F.E.A.R. renderer and read captures over MCP stdio")
-    parser.add_argument("--log", type=Path, default=Path(__file__).with_name("log") / "FEAR.RenderDiagnostics.log")
+    parser.add_argument("--log", type=Path, default=Path(__file__).with_name("log") / "FEAR.RenderFix.log")
     parser.add_argument("--live-port", type=int, default=5052, help="Local SSH reverse-forward port")
     args = parser.parse_args()
     if not 1 <= args.live_port <= 65535:
