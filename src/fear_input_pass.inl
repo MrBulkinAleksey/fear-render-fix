@@ -226,8 +226,8 @@ struct FearInputPass {
         return SUCCEEDED(hr);
     }
 
-    bool PackRtGbuffer(IDirect3DDevice9* dev, IDirect3DTexture9* normalTex, IDirect3DTexture9* specTex,
-        bool specSrgb, UINT w, UINT h)
+    bool PackRtGbuffer(IDirect3DDevice9* dev, IDirect3DTexture9* normalTex, bool normalSrgb,
+        IDirect3DTexture9* specTex, bool specSrgb, UINT w, UINT h)
     {
         if (!rtGbufferShader || !rtNormalBGRASurface || !rtSpecularBGRASurface || !normalTex || !state) return false;
         D3DVIEWPORT9 prevVp{};
@@ -255,7 +255,7 @@ struct FearInputPass {
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-            IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_SRGBTEXTURE, FALSE);
+            IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_SRGBTEXTURE, (s == 0 && normalSrgb) ? TRUE : FALSE);
         }
         IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, FALSE);
         IDirect3DDevice9_SetRenderState(dev, D3DRS_ZWRITEENABLE, FALSE);

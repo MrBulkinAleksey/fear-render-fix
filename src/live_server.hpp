@@ -178,6 +178,7 @@ inline std::atomic<int> dxrReservoirsEnabled = 1;
 inline std::atomic<int> dxrProbesEnabled = 0;
 inline std::atomic<int> dxrFullRoughnessMilli = 350;
 inline std::atomic<int> dxrAmbientMilli = 40;
+inline std::atomic<int> dxrLightScaleMilli = 4000;
 inline HMODULE pluginModule = nullptr;
 inline const unsigned char* imageBase = nullptr;
 inline unsigned imageSize = 0;
@@ -817,6 +818,16 @@ inline void Serve(SOCKET client)
                 Error(client, "expected 0-1");
             } else {
                 dxrAmbientMilli.store(int(val * 1000.0 + 0.5), std::memory_order_relaxed);
+                SendStatus(client, true);
+            }
+        } else if (command.starts_with("dxr-light-scale ")) {
+            const std::string text(command.substr(16));
+            char* end = nullptr;
+            const double val = std::strtod(text.c_str(), &end);
+            if (end == text.c_str() || *end || !(val >= 0.0) || val > 50.0) {
+                Error(client, "expected 0-50");
+            } else {
+                dxrLightScaleMilli.store(int(val * 1000.0 + 0.5), std::memory_order_relaxed);
                 SendStatus(client, true);
             }
         } else if (command == "log render") {

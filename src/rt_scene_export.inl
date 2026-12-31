@@ -2540,6 +2540,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     candidates.clear();
     UpdateLevelLights(candidates, eyeFear);
     std::uint32_t lightCount = 0;
+    const float lightScale = float(live_server::dxrLightScaleMilli.load(std::memory_order_relaxed)) / 1000.0f;
     for (const auto& src : candidates) {
         if (lightCount >= RenderScene::MaxLights) break;
         if (!(src.inverseRadius > 0.0f)) continue;
@@ -2549,9 +2550,9 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         dst.Position[1] = -0.01f * src.position[2];
         dst.Position[2] =  0.01f * src.position[1];
         dst.InverseRadius = src.inverseRadius * 100.0f;
-        dst.Color[0] = std::max(0.0f, src.color[0]);
-        dst.Color[1] = std::max(0.0f, src.color[1]);
-        dst.Color[2] = std::max(0.0f, src.color[2]);
+        dst.Color[0] = std::max(0.0f, src.color[0]) * lightScale;
+        dst.Color[1] = std::max(0.0f, src.color[1]) * lightScale;
+        dst.Color[2] = std::max(0.0f, src.color[2]) * lightScale;
         dst.Flags = RenderScene::LightFlags::FixedSource;
         if (src.type == rt_link::Spot) {
             // Derive spot axis from row 2 of spot projection (forward direction in F.E.A.R. world space)

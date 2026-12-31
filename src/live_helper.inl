@@ -393,7 +393,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     IDirect3DTexture9* rtReflOut = nullptr;
     if (live.bridge->HasUniversalRt() && gbufferTargets.written && gbufferTargets.textures[0] &&
         gbufferTargets.width == live.width && gbufferTargets.height == live.height) {
-        if (fearInputPass.PackRtGbuffer(device, gbufferTargets.textures[0],
+        if (fearInputPass.PackRtGbuffer(device, gbufferTargets.textures[0], gbufferTargets.srgb,
                 gbufferTargets.specularWritten ? gbufferTargets.textures[2] : nullptr,
                 gbufferTargets.specularSrgb, live.width, live.height)) {
             rtNormTex = fearInputPass.rtNormalBGRA;
