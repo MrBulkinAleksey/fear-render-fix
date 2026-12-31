@@ -251,8 +251,10 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                     const float2 tap = min(oldBase + corner, rcp(Frame.xy) - 1);
                     const float4 sample = tex2Dlod(RayReflections, float4((tap + 0.5) * Frame.xy, 0, 0));
                     const float2 w = lerp(1 - oldF, oldF, corner);
-                    const float depthWeight = saturate(1 - abs(sample.a - old.w) / max(4, old.w * 0.025));
-                    const float weight = sample.a > 0 ? w.x * w.y * depthWeight : 0;
+                    // dx12-render-helper stores signed linear view depth in meters; F.E.A.R. old.w is in centimeters
+                    const float sampleDepth = abs(sample.a) * 100.0;
+                    const float depthWeight = saturate(1 - abs(sampleDepth - old.w) / max(4, old.w * 0.025));
+                    const float weight = sample.a != 0 ? w.x * w.y * depthWeight : 0;
                     raySum += sample.rgb * weight;
                     rayWeight += weight;
                 }
@@ -278,8 +280,9 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                         const float2 tapUV = centre + directions[k] * radius * Frame.xy;
                         if (any(tapUV <= 0) || any(tapUV >= 1)) continue;
                         const float4 sample = tex2Dlod(RayReflections, float4(tapUV, 0, 0));
-                        if (sample.a <= 0) continue;
-                        const float weight = saturate(1 - abs(sample.a - old.w) / tolerance);
+                        if (sample.a == 0) continue;
+                        const float sampleDepth = abs(sample.a) * 100.0;
+                        const float weight = saturate(1 - abs(sampleDepth - old.w) / tolerance);
                         raySum += sample.rgb * weight;
                         rayWeight += weight;
                         anySum += sample.rgb;
