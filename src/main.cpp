@@ -1135,7 +1135,7 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         result = effect(indirectRays ? 4 : 0, 0, indirect.bounceHistory);
     }
     if (SUCCEEDED(result) && occlusion && !traced) result = effect(3, 3, indirect.occlusionHistory);
-    if (SUCCEEDED(result)) {
+    if (SUCCEEDED(result) && (bounce || occlusion)) {
         gbufferFlag[2] = tracedBounce ? 1.0f : 0.0f;
         gbufferFlag[3] = traced ? 1.0f : 0.0f;
         IDirect3DDevice9_SetPixelShaderConstantF(device, 13, gbufferFlag, 1);
@@ -3221,7 +3221,8 @@ bool indirectAppliedThisFrame = false;
 
 void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source, const FrameDiffuse& diffuse)
 {
-    const bool indirectLighting = (indirectLightEnabled || occlusionEnabled) && live.packedDepth;
+    const bool skinScatterActive = gbufferTargets.written && gbufferTargets.skinnedDraws > 0 && (skinScatterStrength > 0 || skinScatterMask);
+    const bool indirectLighting = (indirectLightEnabled || occlusionEnabled || skinScatterActive) && live.packedDepth;
     const bool reflections = (screenReflectionsEnabled || (rtReflections && LiveActive())) && gbufferTargets.specularWritten;
     if (!live.cameraSeen || (!indirectLighting && !reflections)) return;
     auto* depth = live.packedDepth ? SceneDepth() : contactDepthFallback;
