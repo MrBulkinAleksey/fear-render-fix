@@ -2490,6 +2490,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     frame.SceneEpoch = rtUniversal.epoch;
     frame.TargetMs = 10.0f;
     frame.InteriorFactor = 1.0f;
+    // DisableLampRadius (bit 3): keep F.E.A.R. point lamps crisp so thin grates/chain-link fences cast clear shadows
+    frame.Fx.Paint.DisabledQuality = 8u;
 
     namespace F = RenderScene::ReflectionFlags;
     std::uint32_t rtFlags = F::Enabled | F::Filter | F::Adaptive | F::Budget;
@@ -2553,7 +2555,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         dst.Color[0] = std::max(0.0f, src.color[0]) * lightScale;
         dst.Color[1] = std::max(0.0f, src.color[1]) * lightScale;
         dst.Color[2] = std::max(0.0f, src.color[2]) * lightScale;
-        dst.Flags = RenderScene::LightFlags::FixedSource;
+        dst.Flags = RenderScene::LightFlags::FixedSource | RenderScene::LightFlags::OccludeFill;
         if (src.type == rt_link::Spot) {
             // Derive spot axis from row 2 of spot projection (forward direction in F.E.A.R. world space)
             const float dx = src.projection[2][0], dy = src.projection[2][1], dz = src.projection[2][2];
