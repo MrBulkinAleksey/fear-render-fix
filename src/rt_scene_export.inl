@@ -2494,8 +2494,9 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     frame.NightEmission = 1.0f;
     frame.TargetMs = 10.0f;
     frame.InteriorFactor = 1.0f;
-    // DisableLampRadius (bit 3): keep F.E.A.R. point lamps crisp so thin grates/chain-link fences cast clear shadows
-    frame.Fx.Paint.DisabledQuality = 8u;
+    // DisableLampRadius (bit 3) + DisableSsrCoverage (bit 8): crisp point-lamp shadows for thin grates,
+    // and skip the helper's coarse 8-step StaticScreenContact so foreground walls/weapons never bleed into DXR reflections.
+    frame.Fx.Paint.DisabledQuality = 8u | 256u;
 
     namespace F = RenderScene::ReflectionFlags;
     std::uint32_t rtFlags = F::Enabled | F::Filter | F::Adaptive | F::Budget;
