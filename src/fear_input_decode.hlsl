@@ -61,7 +61,7 @@ DecodeOut FearInputDecode(float2 uv : TEXCOORD0)
         // object_motion.hlsl wrote (x high, x low, y high, y low) in (R, G, B, A) of 1/32 px from -1024
         mvPixels = float2(moved.r * 256.0 + moved.g, moved.b * 256.0 + moved.a) / 32.0 - 1024.0;
     }
-    else if (zParams.w > 0.5)
+    else if (zParams.w > 0.5 && (!valid || clipW >= 45.0))
     {
         float2 px = floor(uv * sizeParams.xy);
         float2 ndc = float2(px.x * (2.0 * sizeParams.z) - 1.0, 1.0 - px.y * (2.0 * sizeParams.w));
