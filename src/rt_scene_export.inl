@@ -2046,14 +2046,16 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     std::copy_n(eyeFear, 3, rtLink.lastEye);
     rtLink.lastEyeKnown = true;
 
-    // Convert WorldToClip_fear -> WorldToClip_helper = WorldToClip_fear * R_inv
-    // where R_inv(X, Y, Z) = (100*X, 100*Z, -100*Y).
+    // Convert WorldToClip_fear -> WorldToClip_helper = (WorldToClip_fear * R_inv) * 0.01
+    // where R_inv(X, Y, Z) = (100*X, 100*Z, -100*Y). Dividing the homogeneous matrix by 100 keeps
+    // NDC/depth identical while making |WorldToClip[3].xyz| == 1 so dx12-render-helper and NRD
+    // measure linear viewDepth in meters instead of centimeters.
     fsr_live::Matrix worldToClipHelper{};
     for (unsigned r = 0; r < 4; ++r) {
-        worldToClipHelper[r][0] =  100.0 * camera.viewProjection[r][0];
-        worldToClipHelper[r][1] = -100.0 * camera.viewProjection[r][2];
-        worldToClipHelper[r][2] =  100.0 * camera.viewProjection[r][1];
-        worldToClipHelper[r][3] =          camera.viewProjection[r][3];
+        worldToClipHelper[r][0] =  camera.viewProjection[r][0];
+        worldToClipHelper[r][1] = -camera.viewProjection[r][2];
+        worldToClipHelper[r][2] =  camera.viewProjection[r][1];
+        worldToClipHelper[r][3] =  0.01 * camera.viewProjection[r][3];
     }
     const double eyeHelper[3] = {
          0.01 * eyeFear[0],
