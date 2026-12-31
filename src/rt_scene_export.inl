@@ -2167,7 +2167,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     std::uint32_t instCount = 0;
     bool hasAnyEmissive = false;
 
-    const auto ensureGeometry = [&](const rt_scene::Instance& instance, std::uint64_t key, ResolvedMat& mat) -> bool {
+    const float emissiveStrength = float(live_server::dxrEmissiveScaleMilli.load(std::memory_order_relaxed)) / 1000.0f;
+    const auto ensureGeometry = [&](const rt_scene::Instance& instance, std::uint64_t& key, ResolvedMat& mat) -> bool {
         mat = {};
         const auto* range = RtMaterialFor(instance);
         std::uint32_t alphaSlot = instance.alphaTexture ? ensureAlphaSlot(instance.alphaTexture) : 0u;
@@ -2184,6 +2185,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         }
         mat.diffuseSlot = alphaSlot ? alphaSlot : colorSlot;
         mat.cutout = alphaSlot != 0u;
+        if (mat.emissive) key ^= 0x454d495353495645ull;
         if (rtUniversal.sentGeometries.contains(key)) return true;
         if (newMeshes >= RenderScene::MaxNewMeshes) return false;
         if (!rt_scene::Extract(store, instance, rtLink.positions, rtLink.indices)) return false;
@@ -2252,8 +2254,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         dst.DiffuseTextureSlot = mat.diffuseSlot;
         dst.Surface = mat.cutout ? 0u : RenderScene::SurfaceFlags::Opaque;
         if (mat.emissive) {
-            const float strength = 2.0f;
-            std::memcpy(&dst.Reserved, &strength, sizeof(strength));
+            std::memcpy(&dst.Reserved, &emissiveStrength, sizeof(emissiveStrength));
             hasAnyEmissive = true;
         }
         if (cameraHidden) dst.SetCameraVisible(false);
@@ -2431,7 +2432,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         std::memset(exact.objectToWorld, 0, sizeof(exact.objectToWorld));
         exact.objectToWorld[0][0] = exact.objectToWorld[1][1] = exact.objectToWorld[2][2] = 1.0f;
         RtUseAmbientCutout(exact);
-        const auto key = rt_scene::GeometryKey(exact);
+        auto key = rt_scene::GeometryKey(exact);
         if (key != sourceKey && rtLink.level.contains(key)) continue;
         ResolvedMat mat{};
         if (!ensureGeometry(exact, key, mat)) continue;
@@ -2440,7 +2441,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     for (const auto& prop : props) {
         auto inst = prop.instance;
         RtUseAmbientCutout(inst);
-        const auto key = rt_scene::GeometryKey(inst);
+        auto key = rt_scene::GeometryKey(inst);
         ResolvedMat mat{};
         if (!ensureGeometry(inst, key, mat)) continue;
         pushInstance(inst, key, RenderScene::InstanceFlags::StaticProp, mat, false, prop.nearEye);
@@ -2488,6 +2489,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     frame.FrameIndex = ++rtUniversal.frameIndex;
     frame.BlasBudgetMiB = 512u;
     frame.SceneEpoch = rtUniversal.epoch;
+    frame.NightEmission = 1.0f;
     frame.TargetMs = 10.0f;
     frame.InteriorFactor = 1.0f;
     // DisableLampRadius (bit 3): keep F.E.A.R. point lamps crisp so thin grates/chain-link fences cast clear shadows

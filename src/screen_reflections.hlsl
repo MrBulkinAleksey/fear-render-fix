@@ -238,6 +238,9 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
             dot(PreviousProjection[2], clip), dot(PreviousProjection[3], clip));
         const float2 source = old.xy / max(old.w, 1e-4) * float2(0.5, -0.5) + 0.5 + (0.5 + Jitter.xy) * Frame.xy;
         if (old.w > 0) {
+            // dx12-render-helper stores Euclidean distance to eye in meters (length(relativePos)),
+            // whereas old.w is linear view Z in centimeters. Convert old.w -> Euclidean cm so screen edges match.
+            const float oldDist = old.w * (length(p) / max(z, 1e-4));
             float3 raySum = 0;
             float rayWeight = 0;
             if (all(source > 0) && all(source < 1)) {
@@ -251,9 +254,8 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                     const float2 tap = min(oldBase + corner, rcp(Frame.xy) - 1);
                     const float4 sample = tex2Dlod(RayReflections, float4((tap + 0.5) * Frame.xy, 0, 0));
                     const float2 w = lerp(1 - oldF, oldF, corner);
-                    // dx12-render-helper stores signed linear view depth in meters; F.E.A.R. old.w is in centimeters
                     const float sampleDepth = abs(sample.a) * 100.0;
-                    const float depthWeight = saturate(1 - abs(sampleDepth - old.w) / max(4, old.w * 0.025));
+                    const float depthWeight = saturate(1 - abs(sampleDepth - oldDist) / max(6, oldDist * 0.04));
                     const float weight = sample.a != 0 ? w.x * w.y * depthWeight : 0;
                     raySum += sample.rgb * weight;
                     rayWeight += weight;
@@ -274,7 +276,7 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                 [loop]
                 for (int ring = 1; ring <= 7 && rayWeight <= 0; ++ring) {
                     const float radius = exp2(ring + 1); // 4 to 256 pixels, as 2 to 128 texels at half size
-                    const float tolerance = max(8, old.w * 0.04 * ring);
+                    const float tolerance = max(10, oldDist * 0.05 * ring);
                     [unroll]
                     for (int k = 0; k < 8; ++k) {
                         const float2 tapUV = centre + directions[k] * radius * Frame.xy;
@@ -282,7 +284,7 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                         const float4 sample = tex2Dlod(RayReflections, float4(tapUV, 0, 0));
                         if (sample.a == 0) continue;
                         const float sampleDepth = abs(sample.a) * 100.0;
-                        const float weight = saturate(1 - abs(sampleDepth - old.w) / tolerance);
+                        const float weight = saturate(1 - abs(sampleDepth - oldDist) / tolerance);
                         raySum += sample.rgb * weight;
                         rayWeight += weight;
                         anySum += sample.rgb;
