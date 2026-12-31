@@ -25,8 +25,7 @@ void ApplyLiveNrRequests()
     const int nrReq = live_server::nrRequest.exchange(-1, std::memory_order_relaxed);
     if (nrReq >= 0) {
         live.nrEnabled = nrReq != 0;
-        live.nr.Enabled = live.nrEnabled ? 1u : 0u;
-        if (live.nrEnabled && !helperConfiguredNr) helperAttemptedNr = false;
+        if (live.nrEnabled != helperConfiguredNr) helperAttemptedNr = false;
         Log("status stage=nr-live enabled=%d", live.nrEnabled ? 1 : 0);
     }
     const int fgReq = live_server::fgRequest.exchange(-1, std::memory_order_relaxed);
@@ -98,7 +97,7 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
             live.universalHelper.shared->DXRAvailable, live.universalHelper.shared->FrameGenerationAvailable,
             live.universalHelper.Message());
     }
-    const bool needNrReconfigure = live.nrEnabled && !helperConfiguredNr && !helperAttemptedNr;
+    const bool needNrReconfigure = (live.nrEnabled != helperConfiguredNr) && !helperAttemptedNr;
     const bool needFgReconfigure = (live.fgEnabled != helperConfiguredFg) && !helperAttemptedFg;
     if (live.bridge->Width() != live.width || live.bridge->Height() != live.height ||
         live.bridge->OutputWidth() != outputWidth || live.bridge->OutputHeight() != outputHeight ||
@@ -148,7 +147,7 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         live.reset = true;
         live.hasPreviousCamera = false;
         helperConfiguredNr = (shared.Flags & P::ConfigureFlags::NeuralRendering) != 0;
-        if (live.nrEnabled) helperAttemptedNr = true;
+        helperAttemptedNr = true;
         helperConfiguredFg = (shared.Flags & P::ConfigureFlags::FrameGeneration) != 0;
         helperAttemptedFg = true;
         Log("status stage=universal-configured backend=%u width=%u height=%u output=%ux%u nr=%d nr_active=%d fg=%d fg_active=%d dxr=%d rt_imported=%d wine=%d cpu_sync=%d",
