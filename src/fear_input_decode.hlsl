@@ -102,9 +102,11 @@ RtGbufferOut FearRtGbufferPack(float2 uv : TEXCOORD0)
     float4 sp = tex2D(packedDepthSampler, uv);
     float intensity = flags.x > 0.5 ? max(sp.r, max(sp.g, sp.b)) : 0.04;
     if (flags.x > 0.5 && flags.y > 0.5) intensity = SrgbToLinear(intensity.xxx).x;
-    // F.E.A.R. encodes polished metal partitions around sp.a = 0.33 (intensity ~0.8).
-    // Map to dx12-render-helper's 1-roughness scale so metal/glass gets crisp full-res DXR reflections.
-    float gloss = flags.x > 0.5 ? saturate(sp.a * 2.4) * saturate(intensity * 2.0) : 0.0;
+    // Match F.E.A.R.'s MaterialRoughness (screen_reflections.hlsl) so every smooth surface
+    // that SSR traces with a sharp mirror ray (fearRoughness < 0.68) also gets a crisp
+    // roughness=0.04 DXR ray in dx12-render-helper with zero blur seam at the SSR->DXR boundary.
+    float fearRough = max(lerp(0.94, 0.10, sp.a), lerp(0.94, 0.10, saturate(intensity * 2.0)));
+    float gloss = flags.x > 0.5 ? (1.0 - smoothstep(0.68, 0.88, fearRough)) * 0.96 : 0.0;
     o.specular = float4(saturate(intensity), saturate(gloss), 1.0, 1.0);
     return o;
 }
