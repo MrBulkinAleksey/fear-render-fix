@@ -5,7 +5,7 @@
 
 sampler2D sceneSampler : register(s0);
 sampler2D packedDepthSampler : register(s1);
-sampler2D objectMotionSampler : register(s2);
+sampler2D motionOrDepthSampler : register(s2); // object motion (decode), device depth (G-buffer)
 sampler2D albedoSampler : register(s3);
 
 float4 reproject0 : register(c0);
@@ -58,7 +58,7 @@ DecodeOut FearInputDecode(float2 uv : TEXCOORD0)
     o.depth = float4(valid ? z : 1.0, 0.0, 0.0, 1.0);
 
     bool hasObjMv;
-    float4 moved = flags.x > 0.5 ? tex2D(objectMotionSampler, uv) : 0;
+    float4 moved = flags.x > 0.5 ? tex2D(motionOrDepthSampler, uv) : 0;
     float2 objectPixels = DecodeObjectMotion(moved, hasObjMv);
     float2 mvPixels = zParams.w > 0.5 && hasObjMv ? objectPixels : float2(0, 0);
     float mark = flags.y > 0.5 ? tex2D(albedoSampler, uv).a : 0.0;
@@ -119,6 +119,12 @@ RtGbufferOut FearRtGbufferPack(float2 uv : TEXCOORD0)
     // roughness=0.04 DXR ray in dx12-render-helper with zero blur seam at the SSR->DXR boundary.
     float fearRough = max(lerp(0.94, 0.10, sp.a), lerp(0.94, 0.10, saturate(intensity * 2.0)));
     float gloss = flags.x > 0.5 ? (1.0 - smoothstep(0.68, 0.88, fearRough)) * 0.96 : 0.0;
-    o.specular = float4(saturate(intensity), saturate(gloss), 1.0, 1.0);
+    // A rough reflection request can bypass the helper's camera visibility
+    // check. Exclude first-person pixels even then, and keep the glossy
+    // screen-sample rejection active so they cannot light secondary hits.
+    float deviceZ = tex2D(motionOrDepthSampler, uv).r;
+    float viewZ = -zParams.y / max(zParams.x - deviceZ, 1e-7);
+    bool viewModel = flags.z > 0.5 && IsViewModel(tex2D(albedoSampler, uv).a, viewZ);
+    o.specular = viewModel ? float4(0, 1, 0, 1) : float4(saturate(intensity), saturate(gloss), 1.0, 1.0);
     return o;
 }

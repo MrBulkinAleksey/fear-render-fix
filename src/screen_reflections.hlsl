@@ -5,7 +5,6 @@
 sampler2D Scene : register(s0);
 sampler2D Depth : register(s1);
 sampler2D Reflections : register(s2); // premultiplied hit radiance, confidence + 1 for a skinned hit (-1 for a miss)
-sampler2D ObjectMotion : register(s3);
 sampler2D GBufferNormal : register(s6);
 sampler2D GBufferAlbedo : register(s7); // alpha is the receiver coverage mask
 sampler2D GBufferSpecular : register(s8); // specular colour (material encoding), gloss in alpha
@@ -17,7 +16,7 @@ float4 Temporal : register(c3); // inverse half size in zw
 float4 PreviousProjection[4] : register(c4);
 float4 Jitter : register(c8);    // previous and current frame shifts in pixels
 float4 WorldToView[3] : register(c10);
-float4 GBuffer : register(c13); // x: normals available, y: roughness blur, z: object motion available
+float4 GBuffer : register(c13); // x: normals available, y: roughness blur
 float4 Reflection : register(c15); // strength, max ray length, DXR result from the previous frame, roughness below which a pixel traces its own ray
 
 #include "scene_view.hlsli"
@@ -45,7 +44,7 @@ float3 LinearScene(float2 uv)
 bool SkinnedAt(float2 uv)
 {
     const float mark = tex2Dlod(GBufferAlbedo, float4(uv, 0, 0)).a;
-    return mark > 0.625 && mark < 0.875; // gbuffer::SkinnedMark
+    return IsSkinned(mark);
 }
 
 float3 HitRadiance(float2 uv, float z, float distance, float roughness, bool skinned)
@@ -100,7 +99,8 @@ float4 ReflectionTrace(float2 traceUV : TEXCOORD0) : COLOR0
     const bool representative = all(fmod(pixel, 2) < 0.5);
     float2 uv = (pixel + 0.5) * Frame.xy;
     float z = ViewZ(uv);
-    if (z <= 0 || z > Settings.w || tex2Dlod(GBufferAlbedo, float4(uv, 0, 0)).a <= 0.5) return 0;
+    const float mark = tex2Dlod(GBufferAlbedo, float4(uv, 0, 0)).a;
+    if (z <= 0 || z > Settings.w || mark <= 0.5 || IsViewModel(mark, z)) return 0;
     float4 miss = float4(0, 0, 0, -1);
     float4 spec = tex2Dlod(GBufferSpecular, float4(uv, 0, 0));
     // Alpha 0: no ray here, the composite reads the representatives around
@@ -179,7 +179,11 @@ float4 ReflectionTrace(float2 traceUV : TEXCOORD0) : COLOR0
         previousDelta = separation;
     }
     if (hitConfidence <= 0) return miss;
-    const bool skinned = Reflection.z > 0 && SkinnedAt(hitUV);
+    // The gun and hands cover the scene in the depth buffer. They are not
+    // the world surface behind the mirror ray, even on a thin crossing.
+    const float hitMark = tex2Dlod(GBufferAlbedo, float4(hitUV, 0, 0)).a;
+    if (IsViewModel(hitMark, hitDepth)) return miss;
+    const bool skinned = Reflection.z > 0 && IsSkinned(hitMark);
     const float3 hitLight = HitRadiance(hitUV, hitDepth, hitDistance, roughness, skinned);
     return float4(hitLight * hitConfidence, hitConfidence + (skinned ? 1 : 0));
 }
@@ -192,7 +196,9 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
     if (max(spec.r, max(spec.g, spec.b)) < 0.02 || mark <= 0.5)
         return scene;
     float z = ViewZ(uv);
-    if (z <= 0 || z > Settings.w) return scene;
+    // Camera-attached meshes have no matching world-space reflection history.
+    // Preserve the native direct specular and environment lighting on them.
+    if (z <= 0 || z > Settings.w || IsViewModel(mark, z)) return scene;
 
     float3 p = ViewPosition(uv, z);
     float3 n = SurfaceNormal(uv, p);
@@ -239,16 +245,6 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
         const float4 clip = float4(ndc * z, Settings.x * z + Frame.w, z);
         float4 old = float4(dot(PreviousProjection[0], clip), dot(PreviousProjection[1], clip),
             dot(PreviousProjection[2], clip), dot(PreviousProjection[3], clip));
-        if (IsViewModel(mark, z))
-        {
-            bool present;
-            const float4 moved = GBuffer.z > 0 ? tex2Dlod(ObjectMotion, float4(uv, 0, 0)) : 0;
-            const float2 objectPixels = DecodeObjectMotion(moved, present);
-            const float2 cameraPixels = (old.xy / max(old.w, 1e-4) - ndc) * float2(0.5, -0.5) / Frame.xy;
-            const float2 motion = ViewModelMotion(objectPixels, present, cameraPixels);
-            old.xy = (ndc + motion * Frame.xy * float2(2, -2)) * z;
-            old.w = z;
-        }
         const float2 source = old.xy / max(old.w, 1e-4) * float2(0.5, -0.5) + 0.5 + (0.5 + Jitter.xy) * Frame.xy;
         if (old.w > 0) {
             float3 raySum = 0;

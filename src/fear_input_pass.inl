@@ -234,7 +234,8 @@ struct FearInputPass {
     }
 
     bool PackRtGbuffer(IDirect3DDevice9* dev, IDirect3DTexture9* normalTex, bool normalSrgb,
-        IDirect3DTexture9* specTex, bool specSrgb, UINT w, UINT h)
+        IDirect3DTexture9* specTex, bool specSrgb, IDirect3DTexture9* albedo,
+        float zFromW, float zIntercept, UINT w, UINT h)
     {
         if (!rtGbufferShader || !rtNormalBGRASurface || !rtSpecularBGRASurface || !normalTex || !state) return false;
         D3DVIEWPORT9 prevVp{};
@@ -256,7 +257,9 @@ struct FearInputPass {
         IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
         original.SetTexture(dev, 0, reinterpret_cast<IDirect3DBaseTexture9*>(normalTex));
         original.SetTexture(dev, 1, reinterpret_cast<IDirect3DBaseTexture9*>(specTex ? specTex : normalTex));
-        for (DWORD s = 0; s < 2; ++s) {
+        original.SetTexture(dev, 2, reinterpret_cast<IDirect3DBaseTexture9*>(depthR32));
+        original.SetTexture(dev, 3, reinterpret_cast<IDirect3DBaseTexture9*>(albedo));
+        for (DWORD s = 0; s < 4; ++s) {
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_MINFILTER, D3DTEXF_POINT);
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
@@ -279,7 +282,9 @@ struct FearInputPass {
         IDirect3DDevice9_SetRenderState(dev, D3DRS_FILLMODE, D3DFILL_SOLID);
         IDirect3DDevice9_SetRenderState(dev, D3DRS_CLIPPLANEENABLE, 0);
 
-        float flagsConst[4] = {specTex ? 1.0f : 0.0f, specSrgb ? 1.0f : 0.0f, 0.0f, 0.0f};
+        const float zParams[4] = {zFromW, zIntercept, 0, 0};
+        IDirect3DDevice9_SetPixelShaderConstantF(dev, 4, zParams, 1);
+        const float flagsConst[4] = {specTex ? 1.0f : 0.0f, specSrgb ? 1.0f : 0.0f, albedo ? 1.0f : 0.0f, 0};
         IDirect3DDevice9_SetPixelShaderConstantF(dev, 6, flagsConst, 1);
 
         const HRESULT hr = DrawFullscreenQuad(dev, w, h);

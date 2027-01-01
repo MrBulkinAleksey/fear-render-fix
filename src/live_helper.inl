@@ -397,7 +397,8 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     if (live.bridge->HasUniversalRt() && haveGBuffer && gbufferTargets.textures[0]) {
         if (fearInputPass.PackRtGbuffer(device, gbufferTargets.textures[0], gbufferTargets.srgb,
                 gbufferTargets.specularWritten ? gbufferTargets.textures[2] : nullptr,
-                gbufferTargets.specularSrgb, live.width, live.height)) {
+                gbufferTargets.specularSrgb, albedo, static_cast<float>(camera.zFromW),
+                static_cast<float>(camera.zIntercept), live.width, live.height)) {
             rtNormTex = fearInputPass.rtNormalBGRA;
             rtSpecTex = fearInputPass.rtSpecularBGRA;
             if (live.bridge->HasUniversalRtDiffuse()) rtDiffTex = albedo;

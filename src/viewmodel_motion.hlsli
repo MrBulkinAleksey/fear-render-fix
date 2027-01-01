@@ -1,8 +1,12 @@
-// Both the helper inputs and the previous-frame reflection lookup must follow
-// the same surface. G-buffer alpha is 0.75 on skeletal materials and 1 on walls.
+// Shared by motion decoding, DXR receiver selection and screen reflections.
+bool IsSkinned(float mark)
+{
+    return mark > 0.625 && mark < 0.875; // gbuffer::SkinnedMark
+}
+
 bool IsViewModel(float mark, float viewZ)
 {
-    return mark > 0.625 && mark < 0.875 && viewZ > 0.0 && viewZ < 80.0;
+    return IsSkinned(mark) && viewZ > 0.0 && viewZ < 80.0;
 }
 
 // object_motion.hlsl stores two 16-bit offsets at 1/32 pixel, biased by 1024.
