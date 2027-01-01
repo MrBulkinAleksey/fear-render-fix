@@ -198,18 +198,21 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
         return true;
     });
 
-    // First the lamps in the very place they were (two bulbs close together keep their own entries), then those a
-    // little further on from a lamp drawn within the last few frames (one moving: a swinging lamp at 17 fps goes
-    // further than 32 units a frame, and the entry it left became a kept lamp frozen at that phase), then new ones
-    const auto sameKind = [](const rt_link::Light& a, const rt_link::Light& b) {
-        return a.type == b.type && std::abs(a.inverseRadius - b.inverseRadius) <= b.inverseRadius * 0.01f;
+    // PointFill shares the point-light type, but has no individual draw.
+    // A regular lamp at the same position must never claim its registry slot.
+    const auto matchesDrawType = [](const rt_link::Light& known, const rt_link::Light& drawn) {
+        return !(known.flags & rt_link::LightFill) && known.type == drawn.type;
     };
+
+    // Match exact placements first so adjacent bulbs keep distinct slots.
+    // Then follow moving lamps before allocating new slots. A swinging lamp
+    // can travel more than 32 units per frame at 17 fps.
     std::vector<std::ptrdiff_t> matched(rtFrameLights.size(), -1);
     for (std::size_t i = 0; i < rtFrameLights.size(); ++i) {
         const auto& light = rtFrameLights[i];
         const std::array position{light.position[0], light.position[1], light.position[2]};
         for (std::size_t j = 0; j < registry.size(); ++j) {
-            if (registry[j].lastFrame == frame || registry[j].light.type != light.type ||
+            if (registry[j].lastFrame == frame || !matchesDrawType(registry[j].light, light) ||
                 !SameRayTracedLight(registry[j].light, position, light.inverseRadius)) continue;
             registry[j].lastFrame = frame;
             matched[i] = std::ptrdiff_t(j);
@@ -224,13 +227,14 @@ std::size_t UpdateLevelLights(std::vector<rt_link::Light>& candidates, const dou
         float best = 96.0f * 96.0f;
         for (std::size_t j = 0; j < registry.size(); ++j) {
             const auto& entry = registry[j];
-            if (entry.lastFrame == frame || entry.lastFrame + 3 < frame || entry.light.type != light.type) continue;
+            if (entry.lastFrame == frame || entry.lastFrame + 3 < frame || !matchesDrawType(entry.light, light)) continue;
             float distance = 0;
             for (unsigned axis = 0; axis < 3; ++axis) {
                 const float offset = entry.light.position[axis] - light.position[axis];
                 distance += offset * offset;
             }
-            if (!sameKind(entry.light, light) && distance > 1.0f) continue;
+            if (distance > 1.0f && std::abs(entry.light.inverseRadius - light.inverseRadius) > light.inverseRadius * 0.01f)
+                continue;
             if (distance < best) {
                 best = distance;
                 matched[i] = std::ptrdiff_t(j);
@@ -2840,7 +2844,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     }
 
     // Convert F.E.A.R. level lights to RenderScene::Light (Z-up, meters)
-    std::uint32_t lightCount = 0;
+    std::uint32_t lightCount = 0, fillCount = 0;
     const float lightScale = float(live_server::dxrLightScaleMilli.load(std::memory_order_relaxed)) / 1000.0f;
     for (const auto& src : candidates) {
         if (lightCount >= RenderScene::MaxLights) break;
@@ -2854,6 +2858,14 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         dst.Color[0] = std::max(0.0f, src.color[0]) * lightScale;
         dst.Color[1] = std::max(0.0f, src.color[1]) * lightScale;
         dst.Color[2] = std::max(0.0f, src.color[2]) * lightScale;
+        if (src.flags & rt_link::LightFill) {
+            // FEAR's PointFill uses a wrapped diffuse lobe without visibility
+            // rays. Preserve its full radius and keep it out of shadow ranking
+            // on both reflected hits and the primary surface.
+            dst.Flags = RenderScene::LightFlags::Fill | RenderScene::LightFlags::WrappedFill;
+            ++fillCount;
+            continue;
+        }
         dst.Flags = RenderScene::LightFlags::FixedSource | RenderScene::LightFlags::OccludeFill;
         // Emergency selects the helper's per-pixel FlashShadow resolve. It
         // excludes this lamp from the filtered pass, avoiding double shadows.
@@ -2893,11 +2905,11 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         // BuiltInstances is the reply to the preceding Evaluate.
         Log("status stage=dxr-universal frame=%u epoch=%u result=%u instances=%u built=%u resident=%u lights=%u new_meshes=%u dxr_us=%u flags=0x%08X "
             "resubmitted=%u unconfirmed=%u texture_slots=%zu black_diffuse=%u missing_diffuse=%u lit_panels=%u "
-            "cutouts=%u shadow_eligible=%zu cutout_lamp=%u",
+            "cutouts=%u shadow_eligible=%zu cutout_lamp=%u fill_lights=%u",
             frame.FrameIndex, rtUniversal.epoch, static_cast<unsigned>(packet.Result), rtUniversal.lastInstances,
             packet.BuiltInstances, packet.ResidentMeshes, rtUniversal.lastLights, rtUniversal.lastNewMeshes, packet.DxrGpuUs, rtFlags,
             rtUniversal.returnedMeshes, rtUniversal.unconfirmedMeshes, rtUniversal.textureSlots.size(),
-            blackDiffuse, missingDiffuse, litPanels, cutouts, shadowEligible, rtUniversal.cutoutLampSlot);
+            blackDiffuse, missingDiffuse, litPanels, cutouts, shadowEligible, rtUniversal.cutoutLampSlot, fillCount);
         if (cutoutLamp)
             Log("status stage=dxr-cutout-shadow slot=%u world=%.1f,%.1f,%.1f radius=%.1f",
                 cutoutLamp->slot, cutoutLamp->position[0], cutoutLamp->position[1], cutoutLamp->position[2],
