@@ -4780,7 +4780,8 @@ struct RtLink {
         std::uint64_t lastFrame = 0;
         unsigned missed = 0;
         std::uint64_t movedFrame = 0; // the last frame it was followed to a new place
-        bool nearEye = false; // drawn within 80 units of the eye (the weapon in hand): kept only while drawn
+        bool nearEye = false; // potential first-person attachment
+        std::array<float, 3> eyeAtRest{}, originAtRest{}; // paired samples for cumulative motion
     };
     std::vector<Prop> props;
     std::uint64_t propFrame = 0;

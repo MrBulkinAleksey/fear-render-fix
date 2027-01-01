@@ -1923,7 +1923,15 @@ struct UniversalRtScene {
     std::uint32_t epoch = 1;
     std::uint64_t erasures = 0;
     struct GeomBounds { float center[3]; float extent[3]; };
-    std::unordered_set<std::uint64_t> sentGeometries;
+    // The helper pins a BLAS only while at least one instance references it.
+    // A gap in submissions lets it evict the mesh, even within the same level.
+    struct MeshUse {
+        std::uint32_t lastSerial = 0;
+        bool resident = false;
+    };
+    std::unordered_map<std::uint64_t, MeshUse> meshes;
+    std::unordered_set<std::uint64_t> invalidMeshes;
+    std::uint32_t returnedMeshes = 0, unconfirmedMeshes = 0;
     std::unordered_map<std::uint64_t, GeomBounds> geometryBounds;
     std::unordered_map<std::uint32_t, std::uint32_t> alphaSlots;
     std::unordered_map<std::uint32_t, std::uint32_t> colorSlots;
@@ -2024,7 +2032,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     if (const auto erasures = store.Erasures(); erasures != rtUniversal.erasures) {
         rtUniversal.erasures = erasures;
         ++rtUniversal.epoch;
-        rtUniversal.sentGeometries.clear();
+        rtUniversal.meshes.clear();
+        rtUniversal.invalidMeshes.clear();
         rtUniversal.geometryBounds.clear();
         rtUniversal.alphaSlots.clear();
         rtUniversal.colorSlots.clear();
@@ -2177,6 +2186,27 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     UpdateLevelLights(candidates, eyeFear);
 
     // Serialize new geometries & all instances into RenderScene::Packet
+    // Evaluate has completed for the previous packet. New uploads need an explicit
+    // acknowledgement. Existing placements keep their BLAS across consecutive packets.
+    auto& meshes = rtUniversal.meshes;
+    const auto serial = rtUniversal.serial + 1u;
+    if (packet.SeenSerial == rtUniversal.serial && packet.Result == RenderScene::Status::Ready) {
+        for (std::uint32_t i = 0; i < std::min(packet.MeshResultCount, RenderScene::MaxNewMeshes); ++i) {
+            const auto& result = packet.MeshResults[i];
+            if (auto it = meshes.find(result.Id); it != meshes.end()) {
+                it->second.resident = result.Resident != 0;
+                // UINT32_MAX means the mesh cannot be built even with a free budget.
+                if (!result.Resident && result.RequiredBytes == UINT32_MAX)
+                    rtUniversal.invalidMeshes.insert(result.Id);
+            }
+        }
+    } else {
+        meshes.clear();
+    }
+    std::erase_if(meshes, [&](const auto& entry) {
+        if (!entry.second.resident) ++rtUniversal.unconfirmedMeshes;
+        return !entry.second.resident || entry.second.lastSerial != rtUniversal.serial;
+    });
     std::size_t geomCursor = 0;
     std::uint32_t newMeshes = 0;
     std::uint32_t instCount = 0;
@@ -2255,6 +2285,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
 
         bool extracted = false;
         auto boundsIt = rtUniversal.geometryBounds.find(baseKey);
+        const bool knownGeometry = boundsIt != rtUniversal.geometryBounds.end();
         if (boundsIt == rtUniversal.geometryBounds.end() && !mat.cutout && colorSlot && !mat.emissive) {
             if (rt_scene::Extract(store, instance, rtLink.positions, rtLink.indices)) {
                 extracted = true;
@@ -2292,8 +2323,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         }
 
         if (mat.emissive) key ^= 0x454d495353495645ull;
-        if (rtUniversal.sentGeometries.contains(key)) return true;
-        if (newMeshes >= RenderScene::MaxNewMeshes) return false;
+        if (meshes.contains(key)) return true;
+        if (newMeshes >= RenderScene::MaxNewMeshes || rtUniversal.invalidMeshes.contains(key)) return false;
         if (!extracted && !rt_scene::Extract(store, instance, rtLink.positions, rtLink.indices)) return false;
         const auto vertexCount = static_cast<std::uint32_t>(rtLink.positions.size() / 3);
         const auto indexCount = static_cast<std::uint32_t>(rtLink.indices.size());
@@ -2346,7 +2377,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
             mat.emissive = false;
         }
         if (!RenderScene::AppendGeometry(packet, geomCursor, g, mv)) return false;
-        rtUniversal.sentGeometries.insert(key);
+        if (knownGeometry) ++rtUniversal.returnedMeshes;
         ++newMeshes;
         return true;
     };
@@ -2357,6 +2388,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         auto& dst = packet.Instances[instCount++];
         dst = {};
         dst.Id = key;
+        meshes[key].lastSerial = serial;
         // Transform_helper = R * ObjectToWorld_fear, where R = 0.01 * RotX(+90 deg)
         if (identityWorld) {
             dst.Transform[0][0] =  0.01f;
@@ -2430,6 +2462,11 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
                 match = std::ptrdiff_t(bodies.size() - 1);
             }
             auto& body = bodies[std::size_t(match)];
+            if (rtUniversal.invalidMeshes.contains(body.dynamicKey)) {
+                body.lastFrame = payload;
+                continue;
+            }
+            if (!meshes.contains(body.dynamicKey)) body.lastPose = 0;
             const std::size_t boneValues = std::size_t(instance.boneRegisters) * 4;
             bool same = body.bones.size() == boneValues;
             for (std::size_t v = 0; v < boneValues && same; ++v)
@@ -2534,16 +2571,26 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     const std::array<float, 3> eyeF{float(eyeFear[0]), float(eyeFear[1]), float(eyeFear[2])};
     for (std::size_t m = 0; m < moving.size(); ++m) {
         const auto& [instPtr, key] = moving[m];
-        const bool nearEye = distSq(originOf(*instPtr), eyeF) < 100.0f * 100.0f;
+        const auto at = originOf(*instPtr);
+        const bool nearEye = distSq(at, eyeF) < 100.0f * 100.0f;
         if (propOf[m] < 0) {
-            if (props.size() < 4096) props.push_back({*instPtr, key, propFrame, 0, 0, nearEye});
+            if (props.size() < 4096) props.push_back({*instPtr, key, propFrame, 0, 0, nearEye, eyeF, at});
             continue;
         }
         auto& prop = props[std::size_t(propOf[m])];
-        if (distSq(originOf(prop.instance), originOf(*instPtr)) > 1.0f) prop.movedFrame = propFrame;
+        // A stationary panel stays in the TLAS when the player walks up to its pivot.
+        // For a prop first seen up close, camera travel without matching prop motion
+        // rules out an attachment. Reconsider it when its placement changes.
+        if (distSq(prop.originAtRest, at) > 1.0f) {
+            prop.movedFrame = propFrame;
+            prop.eyeAtRest = eyeF;
+            prop.originAtRest = at;
+            prop.nearEye = nearEye;
+        } else if (!nearEye || distSq(prop.eyeAtRest, eyeF) > 8.0f * 8.0f) {
+            prop.nearEye = false;
+        }
         prop.instance = *instPtr;
         prop.missed = 0;
-        prop.nearEye = nearEye;
     }
     std::erase_if(props, [&](auto& prop) {
         if (prop.lastFrame == propFrame) return false;
@@ -2712,20 +2759,24 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     packet.MotionOnly = 0;
     MemoryBarrier();
     packet.FrameSerial = frame.FrameIndex;
-    packet.Serial = ++rtUniversal.serial;
+    rtUniversal.serial = serial;
+    packet.Serial = serial;
 
     rtUniversal.prevWorldToClipHelper = worldToClipHelper;
     rtUniversal.hasPrevWorldToClip = true;
     rtUniversal.prevJitter[0] = currentJitter[0];
     rtUniversal.prevJitter[1] = currentJitter[1];
+    if (frame.FrameIndex - rtUniversal.lastLoggedFrame >= 300) {
+        rtUniversal.lastLoggedFrame = frame.FrameIndex;
+        // BuiltInstances is the reply to the preceding Evaluate.
+        Log("status stage=dxr-universal frame=%u epoch=%u result=%u instances=%u built=%u resident=%u lights=%u new_meshes=%u dxr_us=%u flags=0x%08X "
+            "resubmitted=%u unconfirmed=%u",
+            frame.FrameIndex, rtUniversal.epoch, static_cast<unsigned>(packet.Result), rtUniversal.lastInstances,
+            packet.BuiltInstances, packet.ResidentMeshes, rtUniversal.lastLights, rtUniversal.lastNewMeshes, packet.DxrGpuUs, rtFlags,
+            rtUniversal.returnedMeshes, rtUniversal.unconfirmedMeshes);
+        rtUniversal.returnedMeshes = rtUniversal.unconfirmedMeshes = 0;
+    }
     rtUniversal.lastInstances = instCount;
     rtUniversal.lastLights = lightCount;
     rtUniversal.lastNewMeshes = newMeshes;
-
-    if (frame.FrameIndex - rtUniversal.lastLoggedFrame >= 300) {
-        rtUniversal.lastLoggedFrame = frame.FrameIndex;
-        Log("status stage=dxr-universal frame=%u epoch=%u result=%u instances=%u built=%u resident=%u lights=%u new_meshes=%u dxr_us=%u flags=0x%08X",
-            frame.FrameIndex, rtUniversal.epoch, static_cast<unsigned>(packet.Result), instCount,
-            packet.BuiltInstances, packet.ResidentMeshes, lightCount, newMeshes, packet.DxrGpuUs, rtFlags);
-    }
 }
