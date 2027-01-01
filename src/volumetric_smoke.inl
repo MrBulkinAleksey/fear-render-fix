@@ -11,12 +11,14 @@ struct Corner {
 struct Cloud {
     Vec center, color;
     float radius, alpha;
+    Vec renderCenter;
 };
 std::vector<Cloud> batch;
 
 void Reflect(const Cloud& cloud, bool additive, const float* lighting)
 {
-    const auto& [center, color, radius, alpha] = cloud;
+    const auto& [nativeCenter, color, radius, alpha, renderCenter] = cloud;
+    const auto& center = lighting ? renderCenter : nativeCenter;
     if (alpha < 0.04f || radius < 3.0f) return;
     auto col = color;
     if (lighting)
@@ -79,6 +81,25 @@ Vec Delta(const Vec& a, const Vec& b)
     return {a[0]-b[0], a[1]-b[1], a[2]-b[2]};
 }
 
+float FlowPhase()
+{
+    return float(cloudFrameTime % 100000u) * 0.00001f;
+}
+
+// A continuous curl field bends neighbouring puffs together. Keep the small
+// particles at the emitter anchored and cap the drift of large clouds (cm).
+Vec Advect(const Vec& p, float radius)
+{
+    const float amplitude = std::clamp((radius - 4.0f) * 0.24f, 0.0f, 12.0f);
+    const float t = FlowPhase() * 6.2831853f;
+    const float x = 0.056f*p[0] + 23.0f*t;
+    const float y = 0.071f*p[1] - 31.0f*t;
+    const float z = 0.049f*p[2] + 17.0f*t;
+    return {p[0] + amplitude * (std::sin(y) + 0.45f*std::cos(z)),
+            p[1] + amplitude * (std::sin(z) + 0.65f*std::cos(x)),
+            p[2] + amplitude * (std::sin(x) + 0.45f*std::cos(y))};
+}
+
 // Accumulate the colour of the current lamp draws. Weight the incident
 // direction by power so crossing between lamps does not flip the shadows.
 struct Illumination {
@@ -118,16 +139,20 @@ Illumination Lighting(const Vec& center)
     return result;
 }
 
-bool Append(const Corner (&corners)[4], const unsigned (&order)[6], const Vec& center, float radius,
-    const fsr_live::Camera& camera, const Illumination& light, const char*& reason)
+bool Append(const Corner (&corners)[4], const unsigned (&order)[6], const Cloud& cloud,
+    const fsr_live::Camera& camera, const char*& reason)
 {
+    const auto light = Lighting(cloud.renderCenter);
+    const auto diagonal = Delta(corners[0].world, cloud.center);
     Vertex quad[4]{};
     for (unsigned k = 0; k < 4; ++k) {
         auto& v = quad[k];
         const auto& c = corners[k];
+        const auto diff = Delta(c.world, cloud.center);
+        for (unsigned j = 0; j < 3; ++j) v.volume[j] = cloud.renderCenter[j] + diff[j];
         const auto project = [&](unsigned r) {
             const auto& row = camera.viewProjection[r];
-            return float(row[0]*c.world[0] + row[1]*c.world[1] + row[2]*c.world[2] + row[3]);
+            return float(row[0]*v.volume[0] + row[1]*v.volume[1] + row[2]*v.volume[2] + row[3]);
         };
         // RecoverCamera reports farPlane == 0 for an infinite projection.
         // D3D9's clip interval works for both finite and infinite cameras.
@@ -149,17 +174,15 @@ bool Append(const Corner (&corners)[4], const unsigned (&order)[6], const Vec& c
         v.atlas[1] = c.uv[1];
         // The two in-plane axes come from the quad itself. Atlas frames may
         // be mirrored, rotated or occupy only a fraction of the source map.
-        const auto diff = Delta(c.world, center);
-        const auto diagonal = Delta(corners[0].world, center);
         const float alignment = Dot(diff,diagonal) / Dot(diagonal,diagonal);
         v.atlas[2] = alignment > 0.5f ? 1.0f : alignment < -0.5f ? -1.0f : 0.0f;
         v.atlas[3] = 0.0f;
         for (unsigned j = 0; j < 3; ++j) {
-            v.volume[j] = c.world[j];
             v.lighting[j] = light.color[j];
             v.source[j] = light.direction[j];
         }
-        v.volume[3] = radius;
+        v.volume[3] = cloud.radius;
+        v.lighting[3] = Dot(diff, light.direction) / cloud.radius;
         v.source[3] = w;
     }
     unsigned across = 0;
@@ -204,7 +227,7 @@ void ShadeNeighbours()
         for (std::size_t k = begin; k < end; ++k) {
             if (k == i) continue;
             const auto& other = batch[k];
-            const auto offset = Delta(other.center,batch[i].center);
+            const auto offset = Delta(other.renderCenter,batch[i].renderCenter);
             const float along = Dot(offset,dir);
             if (along <= 0.0f || along > 4.0f * (batch[i].radius + other.radius)) continue;
             const float extent = other.radius + 0.25f * batch[i].radius;
@@ -250,7 +273,7 @@ bool Render(IDirect3DDevice9* device, const fsr_live::Camera& camera, const Vec&
     DWORD srgb = 0, sampleSrgb = 0;
     IDirect3DDevice9_GetRenderState(device, D3DRS_SRGBWRITEENABLE, &srgb);
     IDirect3DDevice9_GetSamplerState(device, sampler, D3DSAMP_SRGBTEXTURE, &sampleSrgb);
-    const float phase = float(cloudFrameTime % 100000u) * 0.00001f;
+    const float phase = FlowPhase();
     const float constants[3][4] = {
         {1.0f/live.width, 1.0f/live.height, live.clipDepthScale, float(camera.zIntercept)},
         {forward[0], forward[1], forward[2], float(camera.zFromW)},
@@ -540,8 +563,8 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
                 reason = "shape-or-tint";
                 replace = false;
             }
-            if (replace) replace = Append(corners,order,center,radius,camera,Lighting(center),reason);
-            batch.push_back({center,col,radius,alpha});
+            batch.push_back({center,col,radius,alpha,replace ? Advect(center,radius) : center});
+            if (replace) replace = Append(corners,order,batch.back(),camera,reason);
         }
     };
 
@@ -570,9 +593,24 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
         replace = Render(device, camera, camFwd, DWORD(diffuse));
         if (!replace) reason = "render";
     }
-    if (capturedDevice == device)
+    if (capturedDevice == device) {
         Log("status stage=particle-batch quads=%u recognized=%zu prepared=%zu replaced=%d lights=%zu reason=%s", quads,
             batch.size(), triangles.size()/6, int(replace), rtFrameLights.size(), reason);
+        if (replace) {
+            float smallest = batch.front().radius, largest = smallest, peak = 0.0f;
+            unsigned lit = 0;
+            for (std::size_t i = 0; i < batch.size(); ++i) {
+                smallest = std::min(smallest, batch[i].radius);
+                largest = std::max(largest, batch[i].radius);
+                const auto* rgb = triangles[i*6].lighting;
+                const float power = std::max({rgb[0],rgb[1],rgb[2]});
+                if (power > 0.01f) ++lit;
+                peak = std::max(peak, power);
+            }
+            Log("status stage=smoke-lighting radius_min=%.2f radius_max=%.2f lit=%u total=%zu peak=%.3f",
+                smallest, largest, lit, batch.size(), peak);
+        }
+    }
     if (rtReflections)
         for (std::size_t i = 0; i < batch.size(); ++i)
             Reflect(batch[i], additive, replace ? triangles[i*6].lighting : nullptr);
