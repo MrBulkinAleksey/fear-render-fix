@@ -1576,6 +1576,10 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     UINT count)
 {
     if (!buffer_census::copyBuffers || !count || !LiveBackBuffer(device)) return;
+    // Skip compressed-depth viewmodel/overlay passes (first-person weapon) before they enter the RT scene
+    D3DVIEWPORT9 vp{};
+    if (SUCCEEDED(IDirect3DDevice9_GetViewport(device, &vp)) && (vp.MinZ > 0.01f || vp.MaxZ < 0.99f))
+        return;
     const shader_bytecode::Metadata* metadata = nullptr;
     int scaleRegister = -1, depthDiffuseSlot = -1;
     const bool depthPass = DepthPassDraw(device, metadata, scaleRegister, &depthDiffuseSlot);
@@ -2410,7 +2414,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     const std::array<float, 3> eyeF{float(eyeFear[0]), float(eyeFear[1]), float(eyeFear[2])};
     for (std::size_t m = 0; m < moving.size(); ++m) {
         const auto& [instPtr, key] = moving[m];
-        const bool nearEye = distSq(originOf(*instPtr), eyeF) < 80.0f * 80.0f;
+        const bool nearEye = distSq(originOf(*instPtr), eyeF) < 100.0f * 100.0f;
         if (propOf[m] < 0) {
             if (props.size() < 4096) props.push_back({*instPtr, key, propFrame, 0, 0, nearEye});
             continue;
@@ -2424,7 +2428,9 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     std::erase_if(props, [&](auto& prop) {
         if (prop.lastFrame == propFrame) return false;
         if (prop.nearEye) return true;
-        if (prop.movedFrame && propFrame - prop.movedFrame < PropSettleFrames && propFrame - prop.lastFrame > PropFollowFrames)
+        // Drop any prop that has moved once it stops being drawn so first-person weapons or carried/moving
+        // objects never leave frozen 600-frame ghost copies floating in reflections.
+        if (prop.movedFrame && propFrame - prop.lastFrame > PropFollowFrames)
             return true;
         return propFrame - prop.lastFrame > 600;
     });
@@ -2441,12 +2447,18 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         pushInstance(exact, key, RenderScene::InstanceFlags::StaticArchitecture, mat, true, false);
     }
     for (const auto& prop : props) {
+        // Never place first-person weapon/near-eye rigid props in the DXR TLAS: SetCameraVisible(false)
+        // only hides them from primary/shadow rays, leaving disembodied rifles right in front of reflections.
+        if (prop.nearEye) continue;
         auto inst = prop.instance;
         RtUseAmbientCutout(inst);
         auto key = rt_scene::GeometryKey(inst);
         ResolvedMat mat{};
         if (!ensureGeometry(inst, key, mat)) continue;
-        pushInstance(inst, key, RenderScene::InstanceFlags::StaticProp, mat, false, prop.nearEye);
+        const bool movingProp = prop.movedFrame != 0 && propFrame - prop.movedFrame < PropSettleFrames;
+        const std::uint32_t propFlag = movingProp ? RenderScene::InstanceFlags::DynamicRigid
+                                                  : RenderScene::InstanceFlags::StaticProp;
+        pushInstance(inst, key, propFlag, mat, false, false);
     }
 
     // Populate remaining FrameData fields
