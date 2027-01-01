@@ -2310,7 +2310,11 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         }
     };
 
-    const float emissiveStrength = float(live_server::dxrEmissiveScaleMilli.load(std::memory_order_relaxed)) / 1000.0f;
+    // Keep the live DXR override proportional for both kinds of emitters.
+    // BounceEmissive controls maps and display faces independently of fixtures.
+    const int emissionMilli = live_server::dxrEmissiveScaleMilli.load(std::memory_order_relaxed);
+    const float fixtureEmission = float(emissionMilli) / 1000.0f;
+    const float materialEmission = rtBounceEmissive * (float(emissionMilli) / live_server::DefaultDxrEmissiveScaleMilli);
     const auto fixtureGlowStrength = [&](const Bounds& b, const rt_scene::Instance& inst,
                                          bool isLevel, bool& panel) -> float {
         const auto box = worldBounds(b, inst, isLevel);
@@ -2338,7 +2342,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
                 if (dy >= -15.0f && dy <= 120.0f &&
                     std::abs(center[0] - light.position[0]) <= extent[0] + 15.0f &&
                     std::abs(center[2] - light.position[2]) <= extent[2] + 15.0f)
-                    best = std::max(best, emissiveStrength * std::min(1.0f, peak));
+                    best = std::max(best, fixtureEmission * std::min(1.0f, peak));
             } else if (ceilingStrip) {
                 const float dy = center[1] - light.position[1];
                 const float dx = std::max(0.0f, std::abs(center[0] - light.position[0]) - extent[0]);
@@ -2358,15 +2362,16 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         const auto* range = RtMaterialFor(instance);
         const auto material = range ? range->material : RtLink::Material{};
         if (material.ambient) mat.ambientRgb8 = material.ambient & 0x00ffffffu;
-        const auto colorId = material.emissive ? material.emissive : material.diffuse;
+        const bool useEmissiveMap = material.emissive && materialEmission > 0.0f;
+        const auto colorId = useEmissiveMap ? material.emissive : material.diffuse;
         const auto colorSlot = ensureColorSlot(colorId, instance.alphaTexture);
         // Keep a temporary opaque BLAS distinct so a deferred cutout upload
         // can switch to alpha-tested traversal as soon as the mask arrives.
         if (instance.alphaTexture && !colorSlot) key ^= 0x4f50415155454d53ull;
         mat.diffuseSlot = colorSlot;
         mat.cutout = instance.alphaTexture && colorSlot;
-        mat.emissive = material.emissive && colorSlot;
-        if (mat.emissive) mat.emissiveStrength = emissiveStrength;
+        mat.emissive = useEmissiveMap && colorSlot;
+        if (mat.emissive) mat.emissiveStrength = materialEmission;
 
         bool screenGlow = false;
         bool canGlow = false;
@@ -2423,9 +2428,9 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
                     mat.emissiveStrength = fixStr;
                 }
             }
-            if (!mat.emissive && !mat.panelSlot && screenGlow && emissiveStrength > 0.0f) {
+            if (!mat.emissive && !mat.panelSlot && screenGlow && materialEmission > 0.0f) {
                 mat.emissive = true;
-                mat.emissiveStrength = std::clamp(emissiveStrength * 0.4f, 0.5f, 8.0f);
+                mat.emissiveStrength = std::min(materialEmission * 0.4f, 8.0f);
             }
         }
 
@@ -2528,8 +2533,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
                 emitter.DiffuseTextureSlot = mat.panelSlot;
                 ++litPanels;
             }
-            const float str = mat.emissiveStrength > 0.0f ? mat.emissiveStrength : emissiveStrength;
-            std::memcpy(&emitter.Reserved, &str, sizeof(str));
+            std::memcpy(&emitter.Reserved, &mat.emissiveStrength, sizeof(mat.emissiveStrength));
             // Bit 15 (0x8000): additive/bright emissive ceiling (8.0 instead of 1.5);
             // Bit 14 (0x4000): ignore texture alpha in EmitterAlpha so X8R8G8B8/0-alpha glow maps still emit.
             emitter.MaterialSlots = 0xc000u;
