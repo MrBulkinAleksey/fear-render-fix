@@ -99,7 +99,7 @@ float4 FearInputEncode(float2 uv : TEXCOORD0) : COLOR0
 struct RtGbufferOut
 {
     float4 normal   : COLOR0; // D3DFMT_A8R8G8B8 (Z-up world normal * 0.5 + 0.5)
-    float4 specular : COLOR1; // D3DFMT_A8R8G8B8 (R = specular intensity, G = gloss, B = AO = 1, A = 1)
+    float4 specular : COLOR1; // D3DFMT_A8R8G8B8 (R/B = specular intensity, G = gloss, A = 1)
 };
 
 RtGbufferOut FearRtGbufferPack(float2 uv : TEXCOORD0)
@@ -125,6 +125,10 @@ RtGbufferOut FearRtGbufferPack(float2 uv : TEXCOORD0)
     float deviceZ = tex2D(motionOrDepthSampler, uv).r;
     float viewZ = -zParams.y / max(zParams.x - deviceZ, 1e-7);
     bool viewModel = flags.z > 0.5 && IsViewModel(tex2D(albedoSampler, uv).a, viewZ);
-    o.specular = viewModel ? float4(0, 1, 0, 1) : float4(saturate(intensity), saturate(gloss), 1.0, 1.0);
+    // FEAR does not send ScreenAO. The helper uses min(R,B) to budget rays
+    // and max(R,B) to protect reflections from lamp shadows. A constant B=1
+    // would protect the full reflection even on a weakly specular receiver.
+    float specular = saturate(intensity);
+    o.specular = viewModel ? float4(0, 1, 0, 1) : float4(specular, saturate(gloss), specular, 1.0);
     return o;
 }
