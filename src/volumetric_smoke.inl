@@ -119,7 +119,7 @@ Illumination Lighting(const Vec& center)
 }
 
 bool Append(const Corner (&corners)[4], const unsigned (&order)[6], const Vec& center, float radius,
-    const fsr_live::Camera& camera, const Illumination& light)
+    const fsr_live::Camera& camera, const Illumination& light, const char*& reason)
 {
     Vertex quad[4]{};
     for (unsigned k = 0; k < 4; ++k) {
@@ -129,14 +129,22 @@ bool Append(const Corner (&corners)[4], const unsigned (&order)[6], const Vec& c
             const auto& row = camera.viewProjection[r];
             return float(row[0]*c.world[0] + row[1]*c.world[1] + row[2]*c.world[2] + row[3]);
         };
-        const float w = project(3);
-        if (!(w > camera.nearPlane && w < camera.farPlane)) return false;
+        // RecoverCamera reports farPlane == 0 for an infinite projection.
+        // D3D9's clip interval works for both finite and infinite cameras.
+        const float z = project(2), w = project(3);
+        if (!(std::isfinite(w) && w > 0.0f && z >= 0.0f && z <= w)) {
+            reason = "clip-depth";
+            return false;
+        }
         v.rhw = 1.0f / w;
         v.x = (1.0f + project(0)*v.rhw + live.jitterNdc[0]) * (0.5f * live.width);
         v.y = (1.0f - project(1)*v.rhw - live.jitterNdc[1]) * (0.5f * live.height);
-        v.z = project(2)*v.rhw;
+        v.z = z / w;
         v.color = c.color;
-        if (!std::isfinite(c.uv[0]) || !std::isfinite(c.uv[1])) return false;
+        if (!std::isfinite(c.uv[0]) || !std::isfinite(c.uv[1])) {
+            reason = "invalid-uv";
+            return false;
+        }
         v.atlas[0] = c.uv[0];
         v.atlas[1] = c.uv[1];
         // The two in-plane axes come from the quad itself. Atlas frames may
@@ -160,7 +168,10 @@ bool Append(const Corner (&corners)[4], const unsigned (&order)[6], const Vec& c
         v.atlas[2] *= 1.414214f;
         v.atlas[3] *= 1.414214f;
     }
-    if (across != 2) return false;
+    if (across != 2) {
+        reason = "quad-axes";
+        return false;
+    }
     for (auto index : order) triangles.push_back(quad[index]);
     return true;
 }
@@ -407,6 +418,8 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
     UINT invisible = 0;
     bool replace = rtSmoke && !additive && uvOffset >= 0 && live.packedDepth &&
         smokeParticles + quads <= 2048 && rtView == 0;
+    const char* reason = replace ? "none" : !rtSmoke ? "disabled" : additive ? "additive" :
+        uvOffset < 0 ? "no-uv" : !live.packedDepth ? "no-depth" : rtView ? "debug" : "budget";
     if (!replace && (!rtReflections || rtFrameParticles.size() >= 256)) return false;
     triangles.clear();
     batch.clear();
@@ -489,7 +502,10 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
                 ++invisible;
                 continue;
             }
-            if (seam) replace = false;
+            if (replace && seam) {
+                reason = "seam";
+                replace = false;
+            }
             if (unique != 4) continue;
             Vec center{};
             for (const auto& c : corners)
@@ -520,10 +536,11 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
             }
             // Long streaks, shards, coloured FX and decals retain their own draw.
             if (replace && ((quads == 1 && alpha > 0.98f) || area < 1.55f * r2Max ||
-                std::max({col[0],col[1],col[2]}) - std::min({col[0],col[1],col[2]}) > 0.45f))
+                std::max({col[0],col[1],col[2]}) - std::min({col[0],col[1],col[2]}) > 0.45f)) {
+                reason = "shape-or-tint";
                 replace = false;
-            const auto light = replace ? Lighting(center) : Illumination{};
-            if (replace && !Append(corners,order,center,radius,camera,light)) replace = false;
+            }
+            if (replace) replace = Append(corners,order,center,radius,camera,Lighting(center),reason);
             batch.push_back({center,col,radius,alpha});
         }
     };
@@ -544,14 +561,18 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
     }
     // Publish the same lighting to reflections only after the replacement
     // succeeds. A rejected or mixed draw keeps the game's particle colours.
-    replace = replace && !batch.empty() && triangles.size() == batch.size()*6 && batch.size() + invisible == quads;
+    if (replace && (batch.empty() || triangles.size() != batch.size()*6 || batch.size() + invisible != quads)) {
+        reason = "incomplete";
+        replace = false;
+    }
     if (replace) {
         ShadeNeighbours();
         replace = Render(device, camera, camFwd, DWORD(diffuse));
+        if (!replace) reason = "render";
     }
     if (capturedDevice == device)
-        Log("status stage=particle-batch quads=%u recognized=%zu prepared=%zu replaced=%d lights=%zu", quads,
-            batch.size(), triangles.size()/6, int(replace), rtFrameLights.size());
+        Log("status stage=particle-batch quads=%u recognized=%zu prepared=%zu replaced=%d lights=%zu reason=%s", quads,
+            batch.size(), triangles.size()/6, int(replace), rtFrameLights.size(), reason);
     if (rtReflections)
         for (std::size_t i = 0; i < batch.size(); ++i)
             Reflect(batch[i], additive, replace ? triangles[i*6].lighting : nullptr);
