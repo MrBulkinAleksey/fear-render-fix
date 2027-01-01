@@ -198,10 +198,12 @@ bool Append(const Corner (&corners)[4], const unsigned (&order)[6], const Cloud&
     for (auto index : order) triangles.push_back(quad[index]);
     return true;
 }
+#include "smoke_plume.inl"
 } // namespace smoke
 
 void ReleaseSmoke()
 {
+    smoke::plume::Release();
     if (smoke::shader) IDirect3DPixelShader9_Release(smoke::shader);
     if (smoke::noise) IDirect3DVolumeTexture9_Release(smoke::noise);
     if (smoke::state) IDirect3DStateBlock9_Release(smoke::state);
@@ -258,6 +260,7 @@ bool Render(IDirect3DDevice9* device, const fsr_live::Camera& camera, const Vec&
             else hr = volumetric_clouds::CreateDetail(device, &noise);
         }
         if (FAILED(hr)) Log("error stage=volumetric-smoke-init hresult=0x%08X", unsigned(hr));
+        else plume::Create(device);
     }
     if (!shader || !state || !noise) return false;
     IDirect3DBaseTexture9* sprite = nullptr;
@@ -273,6 +276,11 @@ bool Render(IDirect3DDevice9* device, const fsr_live::Camera& camera, const Vec&
     DWORD srgb = 0, sampleSrgb = 0;
     IDirect3DDevice9_GetRenderState(device, D3DRS_SRGBWRITEENABLE, &srgb);
     IDirect3DDevice9_GetSamplerState(device, sampler, D3DSAMP_SRGBTEXTURE, &sampleSrgb);
+    plume::Pass pass{};
+    const bool volume = plume::Prepare(pass, camera);
+    // The volume marches shadows through the unattenuated field. Retain the
+    // neighbour estimate for individual sprites and simplified DXR particles.
+    ShadeNeighbours();
     const float phase = FlowPhase();
     const float constants[3][4] = {
         {1.0f/live.width, 1.0f/live.height, live.clipDepthScale, float(camera.zIntercept)},
@@ -281,15 +289,18 @@ bool Render(IDirect3DDevice9* device, const fsr_live::Camera& camera, const Vec&
     };
     HRESULT hr = IDirect3DDevice9_SetVertexShader(device, nullptr);
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetFVF(device, Format);
-    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetPixelShader(device, shader);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetPixelShader(device, volume ? plume::shader : shader);
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 3);
+    if (SUCCEEDED(hr) && volume) hr = IDirect3DDevice9_SetPixelShaderConstantF(device, 3, pass.constants[0], 7);
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, FALSE);
     if (SUCCEEDED(hr)) hr = original.SetTexture(device, 0, sprite);
     if (SUCCEEDED(hr)) hr = original.SetTexture(device, 1, reinterpret_cast<IDirect3DBaseTexture9*>(SceneDepth()));
     if (SUCCEEDED(hr)) hr = original.SetTexture(device, 2, reinterpret_cast<IDirect3DBaseTexture9*>(noise));
+    if (SUCCEEDED(hr) && volume)
+        hr = original.SetTexture(device, 3, reinterpret_cast<IDirect3DBaseTexture9*>(plume::field));
     IDirect3DBaseTexture9_Release(sprite);
-    for (DWORD slot = 0; slot < 3; ++slot) {
+    for (DWORD slot = 0; slot < (volume ? 4u : 3u); ++slot) {
         const auto set = [&](D3DSAMPLERSTATETYPE key, DWORD value) {
             if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetSamplerState(device, slot, key, value);
         };
@@ -297,13 +308,17 @@ bool Render(IDirect3DDevice9* device, const fsr_live::Camera& camera, const Vec&
         set(D3DSAMP_ADDRESSU, slot == 2 ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP);
         set(D3DSAMP_ADDRESSV, slot == 2 ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP);
         if (slot == 2) set(D3DSAMP_ADDRESSW, D3DTADDRESS_WRAP);
+        if (slot == 3) set(D3DSAMP_ADDRESSW, D3DTADDRESS_CLAMP);
         set(D3DSAMP_MINFILTER, slot == 1 ? D3DTEXF_POINT : D3DTEXF_LINEAR);
         set(D3DSAMP_MAGFILTER, slot == 1 ? D3DTEXF_POINT : D3DTEXF_LINEAR);
         set(D3DSAMP_MIPFILTER, slot == 0 ? D3DTEXF_LINEAR : D3DTEXF_NONE);
         set(D3DSAMP_MAXMIPLEVEL, 0);
     }
-    if (SUCCEEDED(hr)) hr = original.DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, UINT(triangles.size()/3),
-        triangles.data(), sizeof(Vertex));
+    if (SUCCEEDED(hr)) {
+        if (volume) hr = original.DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, pass.quad, sizeof(Vertex));
+        else hr = original.DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, UINT(triangles.size()/3),
+            triangles.data(), sizeof(Vertex));
+    }
     IDirect3DStateBlock9_Apply(state);
     if (FAILED(hr)) {
         static bool warned = false;
@@ -311,6 +326,9 @@ bool Render(IDirect3DDevice9* device, const fsr_live::Camera& camera, const Vec&
         warned = true;
         return false;
     }
+    if (capturedDevice == device)
+        Log("status stage=smoke-plume volume=%d count=%zu size=%.1f,%.1f,%.1f", int(volume), batch.size(),
+            pass.constants[1][0], pass.constants[1][1], pass.constants[1][2]);
     smokeParticles += unsigned(triangles.size()/6);
     return true;
 }
@@ -589,7 +607,6 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
         replace = false;
     }
     if (replace) {
-        ShadeNeighbours();
         replace = Render(device, camera, camFwd, DWORD(diffuse));
         if (!replace) reason = "render";
     }

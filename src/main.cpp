@@ -43,6 +43,7 @@
 #include "vertex_jitter.hpp"
 #include "volumetric_clouds.hpp"
 #include "volumetric_smoke_bytecode.hpp"
+#include "smoke_plume_bytecode.hpp"
 
 namespace {
 

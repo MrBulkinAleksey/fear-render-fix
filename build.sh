@@ -13,8 +13,10 @@ fi
 python3 tools/embed_pixel_shader.py "$indirect_pso" build/indirect_composite_bytecode.hpp IndirectLightPixelShader
 if [ -z "${FEAR_SHADER_DIR:-}" ]; then
     fxc /nologo /T ps_3_0 /E VolumetricSmoke /O3 /Fo build/VolumetricSmoke.pso src/volumetric_smoke.hlsl
+    fxc /nologo /T ps_3_0 /E SmokePlume /O3 /Fo build/SmokePlume.pso src/smoke_plume.hlsl
 fi
 python3 tools/embed_pixel_shader.py "${FEAR_SHADER_DIR:-build}/VolumetricSmoke.pso" build/volumetric_smoke_bytecode.hpp SmokeBytecode
+python3 tools/embed_pixel_shader.py "${FEAR_SHADER_DIR:-build}/SmokePlume.pso" build/smoke_plume_bytecode.hpp PlumeBytecode
 
 # The SSR passes and the contact and lamp shadows, compiled by the same job: their headers in src/ rebuilt from them
 if [ -n "${FEAR_SHADER_DIR:-}" ]; then
