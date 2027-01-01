@@ -1913,7 +1913,7 @@ void RtWritePayload();
 void CaptureAmbientOnly(IDirect3DDevice9* device);
 void PropDepthStep(IDirect3DDevice9* device);
 void PollLightScan();
-std::uint32_t ReadRtTexture(IDirect3DDevice9* device, DWORD sampler);
+std::uint32_t ReadRtTexture(IDirect3DDevice9* device, DWORD sampler, bool legacyOnly = false);
 
 void GatherRtParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT startVertexOrIndex,
     UINT primCount, bool indexed, const void* upVertices = nullptr, UINT upStride = 0);
@@ -3401,7 +3401,7 @@ void GatherRayTracedLight(IDirect3DDevice9* device, const shader_bytecode::Metad
                         for (unsigned i = 0; i < 4; ++i)
                             light.nearPlane[j] += nearCoefficients[i] * static_cast<float>(worldToObject[i][j]);
                 }
-                light.texture = ReadRtTexture(device, type == rt_link::Spot ? shader.spotSampler : shader.cubeSampler);
+                light.texture = ReadRtTexture(device, type == rt_link::Spot ? shader.spotSampler : shader.cubeSampler, true);
             }
         } catch (const std::runtime_error&) {
         }
@@ -4887,7 +4887,15 @@ bool ReadRtTextureImage(IDirect3DBaseTexture9* base, D3DRESOURCETYPE type, RtLin
     auto* flat = reinterpret_cast<IDirect3DTexture9*>(base);
     auto* volume = reinterpret_cast<IDirect3DCubeTexture9*>(base);
     const UINT levels = IDirect3DBaseTexture9_GetLevelCount(base);
-    const UINT limit = cube ? rt_link::MaxCubeSide : rt_link::MaxTextureSide;
+    UINT limit = cube ? rt_link::MaxCubeSide : rt_link::MaxTextureSide;
+    constexpr std::size_t cacheBudget = 64u << 20;
+    // Keep room for textures discovered later in the level. Prefer a smaller
+    // authored mip over permanently losing the diffuse map when the cache fills.
+    if (!cube && !rtLink.view) {
+        const auto remaining = cacheBudget - std::min(cacheBudget, rtLink.textureCacheBytes);
+        while (limit > 1 && std::size_t(limit) * limit * sizeof(std::uint32_t) > remaining / 32u)
+            limit /= 2;
+    }
     const auto describe = [&](UINT level, D3DSURFACE_DESC* desc) {
         return cube ? IDirect3DCubeTexture9_GetLevelDesc(volume, level, desc) : IDirect3DTexture9_GetLevelDesc(flat, level, desc);
     };
@@ -4902,7 +4910,7 @@ bool ReadRtTextureImage(IDirect3DBaseTexture9* base, D3DRESOURCETYPE type, RtLin
     const unsigned faces = cube ? 6 : 1;
     const unsigned width = std::min(desc.Width, limit), height = std::min(desc.Height, limit);
     const std::size_t faceSize = std::size_t(width) * height;
-    if (rtLink.textureCacheBytes + faceSize * faces * 4 > (64u << 20)) return false;
+    if (rtLink.textureCacheBytes + faceSize * faces * 4 > cacheBudget) return false;
     texture.record.width = width;
     texture.record.height = height;
     texture.record.faces |= faces;
@@ -4947,8 +4955,10 @@ bool ReadRtTextureImage(IDirect3DBaseTexture9* base, D3DRESOURCETYPE type, RtLin
     return true;
 }
 
-std::uint32_t ReadRtTexture(IDirect3DDevice9* device, DWORD sampler)
+std::uint32_t ReadRtTexture(IDirect3DDevice9* device, DWORD sampler, bool legacyOnly)
 {
+    // Only the legacy packet consumes projector masks and separate specular maps.
+    if (legacyOnly && !rtLink.view) return 0;
     static constexpr GUID Tag{0x311a8cd4, 0x7d43, 0x474b, {0xa8, 0x04, 0xf1, 0xcb, 0x2d, 0x2f, 0x39, 0x43}};
     IDirect3DBaseTexture9* base = nullptr;
     if (FAILED(IDirect3DDevice9_GetTexture(device, sampler, &base)) || !base) return 0;
