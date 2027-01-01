@@ -2315,6 +2315,23 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     const int emissionMilli = live_server::dxrEmissiveScaleMilli.load(std::memory_order_relaxed);
     const float fixtureEmission = float(emissionMilli) / 1000.0f;
     const float materialEmission = rtBounceEmissive * (float(emissionMilli) / live_server::DefaultDxrEmissiveScaleMilli);
+    // Saturated blue and green diffuse maps also occur on ordinary props.
+    // Measure the draw in its own axes so a tipped vending machine or a
+    // rotated monitor keeps the same dimensions (full lengths in cm).
+    const auto displayShape = [](const Bounds& b, const rt_scene::Instance& inst) {
+        std::array<float, 3> size{};
+        for (unsigned axis = 0; axis < 3; ++axis) {
+            float scaleSq = 0.0f;
+            for (const auto& row : inst.objectToWorld) scaleSq += row[axis] * row[axis];
+            size[axis] = 2.0f * b.extent[axis] * std::sqrt(scaleSq);
+        }
+        std::sort(size.begin(), size.end());
+        const auto& [depth, width, length] = size;
+        if (width < 18.0f || length < 25.0f || length > 350.0f || length > 3.5f * width) return false;
+        // Some vending fronts share a draw with the entire cabinet.
+        return depth <= 0.25f * width ||
+            (length >= 140.0f && length <= 250.0f && width >= 65.0f && width <= 135.0f && depth <= 110.0f);
+    };
     const auto fixtureGlowStrength = [&](const Bounds& b, const rt_scene::Instance& inst,
                                          bool isLevel, bool& panel) -> float {
         const auto box = worldBounds(b, inst, isLevel);
@@ -2428,7 +2445,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
                     mat.emissiveStrength = fixStr;
                 }
             }
-            if (!mat.emissive && !mat.panelSlot && screenGlow && materialEmission > 0.0f) {
+            if (!mat.emissive && !mat.panelSlot && screenGlow && materialEmission > 0.0f &&
+                instance.hasUv && boundsIt != rtUniversal.geometryBounds.end() && displayShape(boundsIt->second, instance)) {
                 mat.emissive = true;
                 mat.emissiveStrength = std::min(materialEmission * 0.4f, 8.0f);
             }
