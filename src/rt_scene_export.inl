@@ -2261,6 +2261,9 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         dst.Surface = mat.cutout ? 0u : RenderScene::SurfaceFlags::Opaque;
         if (mat.emissive) {
             std::memcpy(&dst.Reserved, &emissiveStrength, sizeof(emissiveStrength));
+            // Bit 15 (0x8000): additive/bright emissive ceiling (8.0 instead of 1.5);
+            // Bit 14 (0x4000): ignore texture alpha in EmitterAlpha so X8R8G8B8/0-alpha glow maps still emit.
+            dst.MaterialSlots = 0xc000u;
             hasAnyEmissive = true;
         }
         if (cameraHidden) dst.SetCameraVisible(false);
