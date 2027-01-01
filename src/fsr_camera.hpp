@@ -104,10 +104,17 @@ inline Camera RecoverCamera(const CameraConstants& source)
     return {worldToClip, zFromW, zIntercept, nearPlane, farPlane, 2 * std::atan2(forward, verticalLength)};
 }
 
-inline bool SameProjection(const Camera& a, const Camera& b)
+inline bool CanReproject(const Camera& current, const Camera& previous)
 {
     const auto close = [](double x, double y) { return std::abs(x - y) <= 0.01 * std::max(x, y); };
-    return close(a.nearPlane, b.nearPlane) && close(a.farPlane, b.farPlane) && close(a.verticalFov, b.verticalFov);
+    if (!close(current.nearPlane, previous.nearPlane) || !close(current.farPlane, previous.farPlane)) return false;
+
+    // Both motion vectors and DXR use the previous projection, including its
+    // focal length. Keep them through animated zoom in either direction.
+    // Treat a single step losing over 20% of the wider view height as a cut.
+    const double now = std::tan(0.5 * current.verticalFov);
+    const double before = std::tan(0.5 * previous.verticalFov);
+    return std::min(now, before) >= 0.8 * std::max(now, before);
 }
 
 struct DecodedFrame {

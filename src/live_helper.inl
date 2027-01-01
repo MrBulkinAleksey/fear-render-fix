@@ -376,7 +376,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     const double clipScale = double(live.clipDepthScale) / (256.0 * 65536.0);
     if (!std::isfinite(clipScale) || clipScale <= 0) return;
 
-    const bool reset = live.reset || !live.hasPreviousCamera || !fsr_live::SameProjection(camera, live.previousCamera);
+    const bool reset = live.reset || !live.hasPreviousCamera || !fsr_live::CanReproject(camera, live.previousCamera);
     const fsr_live::Matrix reproject = reset ? fsr_live::Matrix{} :
         fsr_live::Multiply(live.previousCamera.viewProjection, fsr_live::Inverse(camera.viewProjection));
     IDirect3DTexture9* objectMotion = motion.written && motion.texture && motion.width == live.width && motion.height == live.height
@@ -458,6 +458,12 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
         liveHudLessSaved = SUCCEEDED(original.StretchRect(device, target, nullptr, fearInputPass.fgHudLessSurface, nullptr, D3DTEXF_NONE));
     }
     if (scaled) IDirect3DSurface9_Release(target);
+    // Count frames that would have discarded history under the old 1% FOV rule.
+    if (live.hasPreviousCamera && std::abs(camera.verticalFov - live.previousCamera.verticalFov) >
+        0.01 * std::max(camera.verticalFov, live.previousCamera.verticalFov)) {
+        ++live.zoomFrames;
+        if (reset) ++live.zoomResets;
+    }
     live.previousCamera = camera;
     live.hasPreviousCamera = true;
     live.reset = false;
@@ -539,10 +545,11 @@ void LiveEndFrame(bool togglePressed)
         if (live.frames >= 600) {
             Log("status stage=fsr-stats frames=%u evaluated=%u no_scene_copy=%u no_depth=%u no_camera=%u game_cpu_ms=%.3f "
                 "game_cpu_max_ms=%.3f jittered_draws=%u unjittered_draws=%u after_copy_depth_draws=%u "
-                "object_motion_draws=%u object_motion_matched=%u object_motion_skipped=%u",
+                "object_motion_draws=%u object_motion_matched=%u object_motion_skipped=%u zoom_frames=%u zoom_resets=%u",
                 live.frames, live.evaluatedFrames, live.noCopy, live.noDepth, live.noCamera,
                 live.evaluatedFrames ? live.cpuMs / live.evaluatedFrames : 0.0, live.cpuMaxMs, live.jitteredDraws, live.unjitteredDraws,
-                live.afterCopyDraws, motion.draws, motion.matched, motion.skipped);
+                live.afterCopyDraws, motion.draws, motion.matched, motion.skipped, live.zoomFrames, live.zoomResets);
+            live.zoomFrames = live.zoomResets = 0;
             motion.draws = motion.matched = motion.skipped = 0;
             live.frames = live.evaluatedFrames = live.noCopy = live.noDepth = live.noCamera = 0;
             live.jitteredDraws = live.unjitteredDraws = live.afterCopyDraws = 0;

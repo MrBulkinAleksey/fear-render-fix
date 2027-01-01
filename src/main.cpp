@@ -2422,6 +2422,7 @@ struct LiveFsr {
 
     // Since the last statistics line
     unsigned frames = 0, evaluatedFrames = 0, noDepth = 0, noCamera = 0, noCopy = 0;
+    unsigned zoomFrames = 0, zoomResets = 0;
     bool sceneCopied = false;      // the game copied the scene; FSR runs at the first HUD draw after it
     unsigned jitteredDraws = 0, unjitteredDraws = 0, afterCopyDraws = 0;
     bool reportedDecalJitter = false;
