@@ -1934,6 +1934,7 @@ struct UniversalRtScene {
     std::uint32_t returnedMeshes = 0, unconfirmedMeshes = 0;
     std::unordered_map<std::uint64_t, GeomBounds> geometryBounds;
     std::unordered_map<std::uint64_t, std::uint32_t> textureSlots;
+    std::unordered_map<std::uint32_t, std::uint32_t> panelSlots;
     std::array<std::uint32_t, RenderScene::TextureTierCount> nextTierSlot{};
     std::vector<std::uint32_t> packedUvs;
     std::vector<std::uint32_t> rgbaScratch;
@@ -2035,6 +2036,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         rtUniversal.invalidMeshes.clear();
         rtUniversal.geometryBounds.clear();
         rtUniversal.textureSlots.clear();
+        rtUniversal.panelSlots.clear();
         rtUniversal.nextTierSlot = {};
         rtLink.level.clear();
         rtLink.props.clear();
@@ -2174,8 +2176,43 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         return slot;
     };
 
+    // The fluorescent diffuser and the dark metal rim share a diffuse
+    // texture. Build a linear emission mask once, leaving the base map intact.
+    const auto ensurePanelSlot = [&](std::uint32_t texId) -> std::uint32_t {
+        if (const auto it = rtUniversal.panelSlots.find(texId); it != rtUniversal.panelSlots.end()) return it->second;
+        const auto it = rtLink.textures.find(texId);
+        if (it == rtLink.textures.end() || it->second.pixels.empty()) return 0u;
+        const auto& tex = it->second;
+        if (tex.record.width < 4 || tex.record.height < 4) return 0u;
+        auto& mask = rtUniversal.rgbaScratch;
+        mask.resize(tex.pixels.size());
+        std::size_t bright = 0;
+        for (std::size_t i = 0; i < mask.size(); ++i) {
+            const auto rgb = tex.pixels[i];
+            const unsigned r = rgb & 255u, g = (rgb >> 8) & 255u, b = (rgb >> 16) & 255u;
+            // Captured diffuse values are 157-185 on the lit face and
+            // about 115 on adjacent ceiling tiles, in encoded RGB bytes.
+            const float level = float(std::min({r, g, b}));
+            const float weight = detail_texture::Smoothstep(132.0f, 170.0f, level);
+            if (weight > 0.5f) ++bright;
+            const auto channel = [weight](unsigned c) {
+                return unsigned(std::lround(weight * std::min(255.0f, float(c) * 1.4f)));
+            };
+            mask[i] = rt_color::Rgba(channel(r), channel(g), channel(b));
+        }
+        // Reject incidental highlights and vents. Cache classification failures
+        // separately from packet overflow, which should retry on the next frame.
+        if (bright * 5 < mask.size()) {
+            rtUniversal.panelSlots.emplace(texId, 0u);
+            return 0u;
+        }
+        const auto slot = uploadTexture(tex.record.width, tex.record.height, 0u, mask);
+        if (slot) rtUniversal.panelSlots.emplace(texId, slot);
+        return slot;
+    };
+
     struct ResolvedMat {
-        std::uint32_t diffuseSlot = 0;
+        std::uint32_t diffuseSlot = 0, panelSlot = 0;
         std::uint32_t ambientRgb8 = 0x00888888u;
         float emissiveStrength = 0.0f;
         bool cutout = false;
@@ -2213,10 +2250,11 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     std::uint32_t newMeshes = 0;
     std::uint32_t instCount = 0;
     bool hasAnyEmissive = false;
-    std::uint32_t blackDiffuse = 0, missingDiffuse = 0;
+    std::uint32_t blackDiffuse = 0, missingDiffuse = 0, litPanels = 0;
 
     const float emissiveStrength = float(live_server::dxrEmissiveScaleMilli.load(std::memory_order_relaxed)) / 1000.0f;
-    const auto fixtureGlowStrength = [&](const UniversalRtScene::GeomBounds& b, const rt_scene::Instance& inst, bool isLevel) -> float {
+    const auto fixtureGlowStrength = [&](const UniversalRtScene::GeomBounds& b, const rt_scene::Instance& inst,
+                                         bool isLevel, bool& panel) -> float {
         float center[3], extent[3]{};
         for (unsigned a = 0; a < 3; ++a) {
             center[a] = isLevel ? b.center[a] : inst.objectToWorld[a][3];
@@ -2234,14 +2272,26 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         const bool ceilingStrip = extent[along] >= 40.0f && extent[along] <= 180.0f &&
             extent[across] >= 4.0f && extent[across] <= 30.0f && extent[along] >= 2.5f * extent[across] &&
             extent[1] <= 15.0f;
+        // Half-extents in centimetres. The recessed office light is a
+        // two-by-one ceiling panel, wider than the narrow strip fixtures.
+        panel = extent[1] <= 12.0f && extent[along] >= 60.0f && extent[along] <= 130.0f &&
+            extent[across] >= 30.0f && extent[across] <= 65.0f &&
+            extent[along] >= 1.65f * extent[across] && extent[along] <= 2.5f * extent[across];
         const bool compactProp = !isLevel && std::max({extent[0], extent[1], extent[2]}) <= 80.0f;
-        if (!ceilingStrip && !compactProp) return 0.0f;
+        if (!panel && !ceilingStrip && !compactProp) return 0.0f;
         float best = 0.0f;
         for (const auto& light : candidates) {
             if ((light.flags & rt_link::LightFill) || !(light.inverseRadius > 0.0f)) continue;
+            if (panel && (light.flags & rt_link::LightUnstableShadow)) continue;
             const float peak = std::max({light.color[0], light.color[1], light.color[2]});
             if (peak <= 0.05f) continue;
-            if (ceilingStrip) {
+            if (panel) {
+                const float dy = center[1] - light.position[1];
+                if (dy >= -15.0f && dy <= 120.0f &&
+                    std::abs(center[0] - light.position[0]) <= extent[0] + 15.0f &&
+                    std::abs(center[2] - light.position[2]) <= extent[2] + 15.0f)
+                    best = std::max(best, emissiveStrength * std::min(1.0f, peak));
+            } else if (ceilingStrip) {
                 const float dy = center[1] - light.position[1];
                 const float dx = std::max(0.0f, std::abs(center[0] - light.position[0]) - extent[0]);
                 const float dz = std::max(0.0f, std::abs(center[2] - light.position[2]) - extent[2]);
@@ -2320,19 +2370,25 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         }
         if (canGlow) {
             if (boundsIt != rtUniversal.geometryBounds.end()) {
-                const float fixStr = fixtureGlowStrength(boundsIt->second, instance, isLevel);
+                bool panel = false;
+                const float fixStr = fixtureGlowStrength(boundsIt->second, instance, isLevel, panel);
                 if (fixStr > 0.0f) {
-                    mat.emissive = true;
+                    if (panel) {
+                        if (instance.hasUv) mat.panelSlot = ensurePanelSlot(material.diffuse);
+                    } else {
+                        mat.emissive = true;
+                    }
                     mat.emissiveStrength = fixStr;
                 }
             }
-            if (!mat.emissive && screenGlow && emissiveStrength > 0.0f) {
+            if (!mat.emissive && !mat.panelSlot && screenGlow && emissiveStrength > 0.0f) {
                 mat.emissive = true;
                 mat.emissiveStrength = std::clamp(emissiveStrength * 0.4f, 0.5f, 8.0f);
             }
         }
 
-        if (mat.emissive) key ^= 0x454d495353495645ull;
+        const bool emitterGeometry = mat.emissive || mat.panelSlot;
+        if (emitterGeometry) key ^= 0x454d495353495645ull;
         if (meshes.contains(key)) return true;
         if (newMeshes >= RenderScene::MaxNewMeshes || rtUniversal.invalidMeshes.contains(key)) return false;
         if (!extracted && !rt_scene::Extract(store, instance, rtLink.positions, rtLink.indices)) return false;
@@ -2379,10 +2435,10 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
             }
             g.Flags = RenderScene::GeometryFlags::HasUvs |
                 (mat.cutout ? RenderScene::GeometryFlags::Cutout : 0u) |
-                (mat.emissive ? RenderScene::GeometryFlags::Emissive : 0u);
+                (emitterGeometry ? RenderScene::GeometryFlags::Emissive : 0u);
             mv.uv = RenderScene::Raw(rtUniversal.packedUvs);
         } else {
-            mat.diffuseSlot = 0u;
+            mat.diffuseSlot = mat.panelSlot = 0u;
             mat.cutout = false;
             mat.emissive = false;
         }
@@ -2417,15 +2473,25 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         dst.AlbedoRgb8 = mat.ambientRgb8;
         dst.DiffuseTextureSlot = mat.diffuseSlot;
         dst.Surface = mat.cutout ? 0u : RenderScene::SurfaceFlags::Opaque;
-        if (mat.emissive) {
+        if (cameraHidden) dst.SetCameraVisible(false);
+        if (mat.panelSlot && instCount >= RenderScene::MaxInstances) return;
+        if (mat.emissive || mat.panelSlot) {
+            // Share the BLAS. The emitter-only instance contributes light
+            // without replacing the opaque material or casting a second shadow.
+            auto& emitter = mat.panelSlot ? packet.Instances[instCount++] : dst;
+            if (mat.panelSlot) {
+                emitter = dst;
+                emitter.Flags |= RenderScene::InstanceFlags::Emissive | RenderScene::InstanceFlags::EmissiveOnly;
+                emitter.DiffuseTextureSlot = mat.panelSlot;
+                ++litPanels;
+            }
             const float str = mat.emissiveStrength > 0.0f ? mat.emissiveStrength : emissiveStrength;
-            std::memcpy(&dst.Reserved, &str, sizeof(str));
+            std::memcpy(&emitter.Reserved, &str, sizeof(str));
             // Bit 15 (0x8000): additive/bright emissive ceiling (8.0 instead of 1.5);
             // Bit 14 (0x4000): ignore texture alpha in EmitterAlpha so X8R8G8B8/0-alpha glow maps still emit.
-            dst.MaterialSlots = 0xc000u;
+            emitter.MaterialSlots = 0xc000u;
             hasAnyEmissive = true;
         }
-        if (cameraHidden) dst.SetCameraVisible(false);
     };
 
     const auto originOf = [](const rt_scene::Instance& inst) {
@@ -2780,10 +2846,11 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         rtUniversal.lastLoggedFrame = frame.FrameIndex;
         // BuiltInstances is the reply to the preceding Evaluate.
         Log("status stage=dxr-universal frame=%u epoch=%u result=%u instances=%u built=%u resident=%u lights=%u new_meshes=%u dxr_us=%u flags=0x%08X "
-            "resubmitted=%u unconfirmed=%u texture_slots=%zu black_diffuse=%u missing_diffuse=%u",
+            "resubmitted=%u unconfirmed=%u texture_slots=%zu black_diffuse=%u missing_diffuse=%u lit_panels=%u",
             frame.FrameIndex, rtUniversal.epoch, static_cast<unsigned>(packet.Result), rtUniversal.lastInstances,
             packet.BuiltInstances, packet.ResidentMeshes, rtUniversal.lastLights, rtUniversal.lastNewMeshes, packet.DxrGpuUs, rtFlags,
-            rtUniversal.returnedMeshes, rtUniversal.unconfirmedMeshes, rtUniversal.textureSlots.size(), blackDiffuse, missingDiffuse);
+            rtUniversal.returnedMeshes, rtUniversal.unconfirmedMeshes, rtUniversal.textureSlots.size(),
+            blackDiffuse, missingDiffuse, litPanels);
         rtUniversal.returnedMeshes = rtUniversal.unconfirmedMeshes = 0;
     }
     rtUniversal.lastInstances = instCount;
