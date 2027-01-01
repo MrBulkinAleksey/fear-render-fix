@@ -2310,6 +2310,28 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         }
     };
 
+    // A hanging lamp's cube projector sits inside its shade. The shade may
+    // share a single draw with the long stem, so match the bottom of the
+    // bounds to the bulb and derive the clearance from the horizontal span.
+    std::array<float, RenderScene::MaxLights> housingRadius{};
+    const auto considerShade = [&](const Bounds& box) {
+        const auto& [center, extent] = box;
+        const float radius = std::max(extent[0], extent[2]);
+        if (radius < 25.0f || radius > 90.0f || std::min(extent[0], extent[2]) < 0.75f * radius ||
+            extent[1] > 110.0f) return;
+        for (std::size_t i = 0; i < candidates.size() && i < housingRadius.size(); ++i) {
+            const auto& light = candidates[i];
+            if (light.type != rt_link::Cube || (light.flags & rt_link::LightFill)) continue;
+            const float dx = center[0] - light.position[0], dz = center[2] - light.position[2];
+            const float bottom = center[1] - extent[1] - light.position[1];
+            if (dx * dx + dz * dz > 15.0f * 15.0f || bottom < -30.0f || bottom > 15.0f) continue;
+            // Quantize the gap to keep tiny changes in the swinging lamp's
+            // transform from invalidating the lighting history every frame.
+            const float metres = std::clamp(std::ceil(radius / 5.0f) * 0.05f, 0.35f, 0.75f);
+            housingRadius[i] = std::max(housingRadius[i], metres);
+        }
+    };
+
     // Keep the live DXR override proportional for both kinds of emitters.
     // BounceEmissive controls maps and display faces independently of fixtures.
     const int emissionMilli = live_server::dxrEmissiveScaleMilli.load(std::memory_order_relaxed);
@@ -2332,9 +2354,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         return depth <= 0.25f * width ||
             (length >= 140.0f && length <= 250.0f && width >= 65.0f && width <= 135.0f && depth <= 110.0f);
     };
-    const auto fixtureGlowStrength = [&](const Bounds& b, const rt_scene::Instance& inst,
-                                         bool isLevel, bool& panel) -> float {
-        const auto box = worldBounds(b, inst, isLevel);
+    const auto fixtureGlowStrength = [&](const Bounds& box, bool isLevel, bool& panel) -> float {
         const auto& [center, extent] = box;
         const unsigned along = extent[0] > extent[2] ? 0 : 2;
         const unsigned across = 2 - along;
@@ -2432,21 +2452,21 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
                 }
             }
         }
-        if (canGlow) {
-            if (boundsIt != rtUniversal.geometryBounds.end()) {
-                bool panel = false;
-                const float fixStr = fixtureGlowStrength(boundsIt->second, instance, isLevel, panel);
-                if (fixStr > 0.0f) {
-                    if (panel) {
-                        if (instance.hasUv) mat.panelSlot = ensurePanelSlot(material.diffuse);
-                    } else {
-                        mat.emissive = true;
-                    }
-                    mat.emissiveStrength = fixStr;
+        if (boundsIt != rtUniversal.geometryBounds.end() && (canGlow || !instance.alphaTexture)) {
+            const auto box = worldBounds(boundsIt->second, instance, isLevel);
+            if (!instance.alphaTexture) considerShade(box);
+            bool panel = false;
+            const float fixStr = canGlow ? fixtureGlowStrength(box, isLevel, panel) : 0.0f;
+            if (fixStr > 0.0f) {
+                if (panel) {
+                    if (instance.hasUv) mat.panelSlot = ensurePanelSlot(material.diffuse);
+                } else {
+                    mat.emissive = true;
                 }
+                mat.emissiveStrength = fixStr;
             }
-            if (!mat.emissive && !mat.panelSlot && screenGlow && materialEmission > 0.0f &&
-                instance.hasUv && boundsIt != rtUniversal.geometryBounds.end() && displayShape(boundsIt->second, instance)) {
+            if (canGlow && !mat.emissive && !mat.panelSlot && screenGlow && materialEmission > 0.0f &&
+                instance.hasUv && displayShape(boundsIt->second, instance)) {
                 mat.emissive = true;
                 mat.emissiveStrength = std::min(materialEmission * 0.4f, 8.0f);
             }
@@ -2868,8 +2888,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     // Convert F.E.A.R. level lights to RenderScene::Light (Z-up, meters)
     std::uint32_t lightCount = 0, fillCount = 0;
     const float lightScale = float(live_server::dxrLightScaleMilli.load(std::memory_order_relaxed)) / 1000.0f;
-    for (const auto& src : candidates) {
-        if (lightCount >= RenderScene::MaxLights) break;
+    for (std::size_t i = 0; i < candidates.size() && i < housingRadius.size(); ++i) {
+        const auto& src = candidates[i];
         if (!(src.inverseRadius > 0.0f)) continue;
         auto& dst = frame.Lights[lightCount++];
         dst = {};
@@ -2889,6 +2909,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
             continue;
         }
         dst.Flags = RenderScene::LightFlags::FixedSource | RenderScene::LightFlags::OccludeFill;
+        dst.Pad[0] = housingRadius[i];
         // Emergency selects the helper's per-pixel FlashShadow resolve. It
         // excludes this lamp from the filtered pass, avoiding double shadows.
         if (&src == cutoutLamp) dst.Flags |= RenderScene::LightFlags::Emergency;
@@ -2933,9 +2954,9 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
             rtUniversal.returnedMeshes, rtUniversal.unconfirmedMeshes, rtUniversal.textureSlots.size(),
             blackDiffuse, missingDiffuse, litPanels, cutouts, shadowEligible, rtUniversal.cutoutLampSlot, fillCount);
         if (cutoutLamp)
-            Log("status stage=dxr-cutout-shadow slot=%u world=%.1f,%.1f,%.1f radius=%.1f",
+            Log("status stage=dxr-cutout-shadow slot=%u world=%.1f,%.1f,%.1f radius=%.1f housing_m=%.2f",
                 cutoutLamp->slot, cutoutLamp->position[0], cutoutLamp->position[1], cutoutLamp->position[2],
-                1.0f / cutoutLamp->inverseRadius);
+                1.0f / cutoutLamp->inverseRadius, housingRadius[cutoutLamp - candidates.data()]);
         rtUniversal.returnedMeshes = rtUniversal.unconfirmedMeshes = 0;
     }
     rtUniversal.lastInstances = instCount;
