@@ -322,10 +322,10 @@ def create_server(log_path: Path, live_port: int = 5052) -> FastMCP:
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False), structured_output=True)
     def live_set_rt_lighting(
-        effect: Literal["reflections", "lamp_shadows", "lamp_light", "characters"], enabled: bool
+        effect: Literal["reflections", "lamp_shadows", "lamp_light", "characters", "smoke"], enabled: bool
     ) -> dict[str, Any]:
-        """Toggle DXR reflections, shadows on native lamps, off-screen lamp lighting of ray hits, or characters and bodies
-        in the traced scene."""
+        """Toggle DXR reflections, native lamp shadows, off-screen lighting, traced characters or volumetric smoke.
+        rt_smoke_particles counts the particles replaced in the last frame."""
         status = live_state(live_port).get(f"rt_{effect}")
         if status not in (0, 1):
             raise ToolError("Enable ray tracing in a game package that supports this effect")

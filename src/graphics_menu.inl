@@ -21,21 +21,25 @@ void GraphicsMenu(IDirect3DDevice9* device)
     constexpr const wchar_t* presets[] = {L"Performance", L"Balanced", L"Quality", L"Ultra"};
     constexpr const wchar_t* names[] = {L"Preset", L"DXR budget", L"Light grid", L"Adaptive quality",
         L"Probe lighting", L"ReSTIR DI", L"Volumetric light", L"Reflected lamps", L"Reflected clouds",
-        L"Dynamic FSR input", L"Frame generation", L"Layered alpha"};
+        L"Dynamic FSR input", L"Frame generation", L"Layered alpha", L"Volumetric smoke"};
     constexpr unsigned rows = std::size(names);
+    constexpr unsigned smokeRow = rows - 1;
     if (edge & 2) selected = (selected + rows - 1) % rows;
     if (edge & 4) selected = (selected + 1) % rows;
     if (edge & 56) {
         const int change = (edge & 8) ? -1 : 1;
         if (selected == 0) rtQuality = unsigned(int(rtQuality) + change + 4) % 4;
         else if (selected == 1) rtBudget = unsigned(std::clamp(int(rtBudget) + change, 2, 40));
+        else if (selected == smokeRow) rtSmoke = !rtSmoke;
         else rtEffects ^= 1u << (selected - 2);
         live.reset = true;
         wchar_t value[24]{};
-        const unsigned setting = selected == 0 ? rtQuality : selected == 1 ? rtBudget : rtEffects;
+        const unsigned setting = selected == 0 ? rtQuality : selected == 1 ? rtBudget :
+            selected == smokeRow ? unsigned(rtSmoke) : rtEffects;
         std::swprintf(value, std::size(value), L"%u", setting);
-        if (!WritePrivateProfileStringW(L"RayTracing", selected == 0 ? L"Quality" : selected == 1 ? L"BudgetMs" : L"Effects",
-                value, rtSettingsPath)) Log("error stage=graphics-menu-save");
+        const wchar_t* key = selected == 0 ? L"Quality" : selected == 1 ? L"BudgetMs" :
+            selected == smokeRow ? L"VolumetricSmoke" : L"Effects";
+        if (!WritePrivateProfileStringW(L"RayTracing", key, value, rtSettingsPath)) Log("error stage=graphics-menu-save");
     }
 
     IDirect3DSurface9* back = nullptr;
@@ -69,6 +73,7 @@ void GraphicsMenu(IDirect3DDevice9* device)
                 const wchar_t* value = i == 0 ? presets[rtQuality] : i == 1 ? budget :
                     (rtEffects & (1u << (i - 2))) ? L"On" : L"Off";
                 if (i == 10 && (rtEffects & 256) && !scale.active) value = L"Needs upscale";
+                if (i == smokeRow) value = !rtEnabled || !LiveActive() ? L"Needs RT + FSR" : rtSmoke ? L"On" : L"Off";
                 label(218, y, value, RGB(255, 180, 130));
             }
             label(15, height - 31, L"Arrows   Adjust       Esc   Close", RGB(169, 180, 197));

@@ -24,6 +24,10 @@ Install the plugin and FSR helper from the same package. Protocol 21 adds an opt
 
 The default Quality preset starts at the configured ray counts. Balanced halves them and Performance starts at one quarter, with a minimum of one ray per enabled effect. Ultra initially traces every smooth reflection pixel. Adaptive quality can reduce sampling and filtering as the combined DXR passes exceed `BudgetMs` (10 by default). This target excludes rasterization, FSR, presentation and CPU time. The helper logs the filtered pass times and current load.
 
+**Volumetric smoke** has its own `[RayTracing] VolumetricSmoke` switch, enabled by default with ray tracing and the live FSR pipeline. The game still animates its particles. For matching steam, dust and smoke draws, four density samples per pixel integrate light through each puff before upscaling. The pass uses the current lamp draws, approximate self-shadowing and a soft fade against the packed scene depth. Mixed or unsupported batches, additive sparks and flashes keep the game's draw. DXR reflections use a simplified set of up to 64 merged particles.
+
+To compare in place, toggle the last row in **Ctrl+Shift+F4** or send `rt-smoke off` and `rt-smoke on` over the live connection. The menu saves the setting. The live command only changes the current session. In `live_status`, `rt_smoke_particles` counts replaced particles in the last frame. A count of zero means the primary image used the original effects.
+
 `Effects` is the sum of the enabled values. The default is 3. The other options are experimental and can be switched independently.
 
 | Value | Option | Scope |

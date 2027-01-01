@@ -42,6 +42,7 @@
 #include "temporal_noise.hpp"
 #include "vertex_jitter.hpp"
 #include "volumetric_clouds.hpp"
+#include "volumetric_smoke_bytecode.hpp"
 
 namespace {
 
@@ -191,6 +192,9 @@ float rtSkySeconds = 0;
 wchar_t rtSettingsPath[MAX_PATH]{};
 std::uint32_t rtSkip = 0; // live rt-skip: trace parts left out for a cost measurement
 bool rtCharacters = true; // [RayTracing] Characters: characters and bodies in the traced scene
+bool rtSmoke = true;
+unsigned smokeParticles = 0;
+void ReleaseSmoke();
 std::vector<rt_link::Light> rtFrameLights;
 std::vector<rt_link::Particle> rtFrameParticles;
 // [RayTracing] LightRadius: kept level lamps whose reach comes this close to the eye light the rays (game units)
@@ -625,6 +629,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
     lampShadowShaders.Reset();
     ReleaseRtOutputs();
     cloudResources.Reset();
+    ReleaseSmoke();
     vertexJitterShaders.Reset();
     noiseShaders.Reset();
     detailShaders.Reset();
@@ -1914,8 +1919,9 @@ void PropDepthStep(IDirect3DDevice9* device);
 void PollLightScan();
 std::uint32_t ReadRtTexture(IDirect3DDevice9* device, DWORD sampler, bool legacyOnly = false);
 
-void GatherRtParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT startVertexOrIndex,
-    UINT primCount, bool indexed, const void* upVertices = nullptr, UINT upStride = 0);
+bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT start, UINT count,
+    bool indexed, const void* upVertices = nullptr, UINT upStride = 0, const void* upIndices = nullptr,
+    D3DFORMAT format = D3DFMT_UNKNOWN, UINT minIndex = 0, UINT vertices = 0);
 
 HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
 {
@@ -1923,7 +1929,7 @@ HRESULT WINAPI ObserveDrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE t
     ProbeDraw(device);
     CaptureAmbientOnly(device);
     RtSceneSampleDraw(device, count);
-    GatherRtParticles(device, type, 0, start, count, false);
+    if (DrawParticles(device, type, 0, start, count, false)) return S_OK;
     const MotionDraw motionDraw(device, (std::uint64_t(type) << 56) ^ (std::uint64_t(start) << 24) ^ count);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
@@ -1950,7 +1956,8 @@ HRESULT WINAPI ObserveDrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIV
     CaptureAmbientOnly(device);
     // Before MotionDraw puts its own copy of the depth pass's pixel shader in, and before JitterDraw shifts mObjectToClip
     RtSceneDraw(device, type, base, minIndex, vertices, start, count);
-    GatherRtParticles(device, type, base, start, count, true);
+    if (DrawParticles(device, type, base, start, count, true, nullptr, 0, nullptr, D3DFMT_UNKNOWN, minIndex, vertices))
+        return S_OK;
     const MotionDraw motionDraw(device, (std::uint64_t(type) << 56) ^ (std::uint64_t(std::uint32_t(base)) << 40) ^ (std::uint64_t(minIndex) << 28) ^ (std::uint64_t(vertices) << 16) ^ (std::uint64_t(start) * 0x10001) ^ (std::uint64_t(count) << 4) ^ 1);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
@@ -1975,7 +1982,7 @@ HRESULT WINAPI ObserveDrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE
     LiveBeforeDraw(device);
     ProbeDraw(device);
     CaptureAmbientOnly(device);
-    GatherRtParticles(device, type, 0, 0, count, false, vertices, stride);
+    if (DrawParticles(device, type, 0, 0, count, false, vertices, stride)) return S_OK;
     const MotionDraw motionDraw(device, 0);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
@@ -2000,6 +2007,8 @@ HRESULT WINAPI ObserveDrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMIT
     LiveBeforeDraw(device);
     ProbeDraw(device);
     CaptureAmbientOnly(device);
+    if (DrawParticles(device, type, 0, 0, count, true, data, stride, indices, format, minIndex, vertices))
+        return S_OK;
     const MotionDraw motionDraw(device, 0);
     const JitterDraw jitter(device);
     const HudDraw hud(device);
@@ -3377,7 +3386,7 @@ void GatherRayTracedLight(IDirect3DDevice9* device, const shader_bytecode::Metad
         return;
     }
 
-    if ((rtLampLight || (rtEffects & 16)) && type != rt_link::Point) {
+    if ((rtLampLight || (rtEffects & 16) || (rtSmoke && type == rt_link::Spot)) && type != rt_link::Point) {
         const int projector = type == rt_link::Spot ? transform.spotProjection : transform.cubeProjection;
         const unsigned rows = type == rt_link::Spot ? 4 : 3;
         if (projector >= 0) try {
@@ -3417,7 +3426,7 @@ void GatherRayTracedLight(IDirect3DDevice9* device, const shader_bytecode::Metad
 ContactDraw::ContactDraw(IDirect3DDevice9* device)
 {
     auto* depth = live.packedDepth ? live.packedDepth : contactDepthFallback;
-    const bool wantsLamps = rtEnabled && LiveActive() && (rtLampShadows || rtLampLight || rtBounce || rtView == 4 || (rtEffects & 48));
+    const bool wantsLamps = rtEnabled && LiveActive() && (rtLampShadows || rtLampLight || rtBounce || rtSmoke || rtView == 4 || (rtEffects & 48));
     if ((!wantsLamps && ((!contactEnabled && !flashlightShadows) || !depth || live.sceneCopied)) || live.evaluated) return;
     IDirect3DPixelShader9* pixel = nullptr;
     if (FAILED(IDirect3DDevice9_GetPixelShader(device, &pixel)) || !pixel) return;
@@ -4236,6 +4245,9 @@ void FrameBoundary(IDirect3DDevice9* device, bool present)
     setRayTracing(live_server::rtFastReflectionsRequest, live_server::rtFastReflectionsStatus, rtFastReflections,
         "rt-fast-reflections");
     setRayTracing(live_server::rtCharactersRequest, live_server::rtCharactersStatus, rtCharacters, "rt-characters");
+    setRayTracing(live_server::rtSmokeRequest, live_server::rtSmokeStatus, rtSmoke, "rt-smoke");
+    live_server::rtSmokeParticles.store(smokeParticles, std::memory_order_relaxed);
+    smokeParticles = 0;
     PollLightScan();
     const bool keyPressed = keyDown && !keyWasDown;
     const bool replayKeyPressed = replayKeyDown && !replayKeyWasDown;
@@ -4407,11 +4419,14 @@ void Locked(Counters& counters, D3DPOOL pool, DWORD usage, DWORD flags)
 // releases with the buffer, and the copy goes with it.
 bool copyBuffers = false;
 rt_scene::Store store;
+// Releasing a transient index buffer must never flush the static DXR scene.
+rt_scene::Store particleIndices;
 
 struct PendingLock {
     void* data;
     UINT offset, size, total;
     std::uint32_t indexSize;
+    bool transient;
 };
 std::mutex pendingMutex;
 std::unordered_map<const void*, PendingLock> pending;
@@ -4444,6 +4459,7 @@ ULONG WINAPI SentinelRelease(IUnknown* self)
     const LONG references = InterlockedDecrement(&sentinel->references);
     if (!references) {
         store.Erase(sentinel->buffer);
+        particleIndices.Erase(sentinel->buffer);
         {
             std::lock_guard lock(pendingMutex);
             dynamicShadows.erase(sentinel->buffer);
@@ -4462,10 +4478,11 @@ bool Copied(D3DPOOL pool, DWORD usage, DWORD flags)
     return copyBuffers && pool == D3DPOOL_MANAGED && !(usage & D3DUSAGE_DYNAMIC) && !(flags & D3DLOCK_READONLY);
 }
 
-void Remember(const void* buffer, void* data, UINT offset, UINT size, UINT total, std::uint32_t indexSize)
+void Remember(const void* buffer, void* data, UINT offset, UINT size, UINT total, std::uint32_t indexSize,
+    bool transient = false)
 {
     std::lock_guard lock(pendingMutex);
-    pending[buffer] = {data, offset, size, total, indexSize};
+    pending[buffer] = {data, offset, size, total, indexSize, transient};
 }
 
 // The game's writes into the copy; true for a buffer copied for the first time, which then needs its sentinel
@@ -4479,8 +4496,9 @@ bool Take(const void* buffer)
         lock = found->second;
         pending.erase(found);
     }
-    const bool fresh = !store.With(buffer, [](const rt_scene::BufferCopy* copy) { return copy != nullptr; });
-    store.Write(buffer, lock.total, lock.indexSize, lock.offset, lock.size, lock.data);
+    auto& target = lock.transient ? particleIndices : store;
+    const bool fresh = !target.With(buffer, [](const rt_scene::BufferCopy* copy) { return copy != nullptr; });
+    target.Write(buffer, lock.total, lock.indexSize, lock.offset, lock.size, lock.data);
     return fresh;
 }
 
@@ -4564,8 +4582,11 @@ HRESULT WINAPI LockIndex(IDirect3DIndexBuffer9* buffer, UINT offset, UINT size, 
     const bool described = SUCCEEDED(originalIndex.GetDesc(buffer, &desc));
     if (described) Locked(index, desc.Pool, desc.Usage, flags);
     const HRESULT result = originalIndex.Lock(buffer, offset, size, data, flags);
-    if (SUCCEEDED(result) && described && data && *data && Copied(desc.Pool, desc.Usage, flags))
-        Remember(buffer, *data, offset, size, desc.Size, desc.Format == D3DFMT_INDEX32 ? 4 : 2);
+    // Particle batches can use a default-pool quad index buffer with a nonzero start index.
+    const bool smallIndices = described && copyBuffers && !(flags & D3DLOCK_READONLY) &&
+        desc.Pool == D3DPOOL_DEFAULT && desc.Size <= 512u * 1024u;
+    if (SUCCEEDED(result) && described && data && *data && (smallIndices || Copied(desc.Pool, desc.Usage, flags)))
+        Remember(buffer, *data, offset, size, desc.Size, desc.Format == D3DFMT_INDEX32 ? 4 : 2, smallIndices);
     return result;
 }
 
@@ -5083,6 +5104,7 @@ const RtLink::MaterialRange* RtMaterialFor(const rt_scene::Instance& instance)
     return match;
 }
 
+#include "volumetric_smoke.inl"
 #include "rt_scene_export.inl"
 
 HRESULT WINAPI ObserveCreateVertexBuffer(IDirect3DDevice9* device, UINT length, DWORD usage, DWORD fvf, D3DPOOL pool,
@@ -5278,6 +5300,7 @@ DWORD WINAPI Initialize(void* self)
         rtLampShadows = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampShadows", 0, path) != 0;
         rtLampLight = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampLight", 0, path) != 0;
         rtCharacters = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Characters", 1, path) != 0;
+        rtSmoke = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"VolumetricSmoke", 1, path) != 0;
         lstrcpynW(rtSettingsPath, path, MAX_PATH);
         rtQuality = std::min(3u, unsigned(GetPrivateProfileIntW(L"RayTracing", L"Quality", 2, path)));
         rtEffects = GetPrivateProfileIntW(L"RayTracing", L"Effects", 3, path);

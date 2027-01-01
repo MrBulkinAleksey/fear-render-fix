@@ -106,6 +106,8 @@ inline std::array<std::atomic<std::uint64_t>, 8> gbufferProbePoints{};
 inline std::atomic<bool> gbufferProbeRequest = false;
 // rt-characters on|off: characters and bodies in the traced scene (each pose skinned and rebuilt)
 inline std::atomic<int> rtCharactersRequest = -1, rtCharactersStatus = -1;
+inline std::atomic<int> rtSmokeRequest = -1, rtSmokeStatus = -1;
+inline std::atomic<unsigned> rtSmokeParticles = 0;
 // The level lamps the registry keeps (rt-lights in the log), and rt-light-scan's state (light_scan.hpp)
 inline std::atomic<unsigned> rtLightsKept = 0;
 // indirect-ray: length, thickness, feedback; read by the render thread once ready
@@ -361,7 +363,7 @@ inline void SendStatus(SOCKET client, bool accepted, bool includeClouds = false)
         "\"indirect_light\":%s,\"reflection_filter\":%s,\"ambient_occlusion\":%s,\"temporal_noise\":%s,"
         "\"object_motion\":%s,\"detail_textures\":%s,\"screen_reflections\":%s,\"indirect_rays\":%s,\"rt_view\":%d,"
         "\"rt_ao\":%d,\"rt_bounce\":%d,\"rt_reflections\":%d,\"rt_lamp_shadows\":%d,\"rt_lamp_light\":%d,\"rt_characters\":%d,"
-        "\"rt_lights_kept\":%u,\"rt_light_scan\":\"%s\"%s%s}",
+        "\"rt_smoke\":%d,\"rt_smoke_particles\":%u,\"rt_lights_kept\":%u,\"rt_light_scan\":\"%s\"%s%s}",
         unsigned(GetCurrentProcessId()), phase, unsigned(capture >> 32), unsigned(capture), accepted ? "true" : "false",
         tick ? static_cast<long long>(GetTickCount() - tick) : -1ll,
         static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(imageBase)), imageSize,
@@ -373,6 +375,7 @@ inline void SendStatus(SOCKET client, bool accepted, bool includeClouds = false)
         rtAoStatus.load(std::memory_order_relaxed), rtBounceStatus.load(std::memory_order_relaxed),
         rtReflectionsStatus.load(std::memory_order_relaxed), rtLampShadowsStatus.load(std::memory_order_relaxed),
         rtLampLightStatus.load(std::memory_order_relaxed), rtCharactersStatus.load(std::memory_order_relaxed),
+        rtSmokeStatus.load(std::memory_order_relaxed), rtSmokeParticles.load(std::memory_order_relaxed),
         rtLightsKept.load(std::memory_order_relaxed),
         scanStates[std::clamp(light_scan::state.load(std::memory_order_relaxed), 0, 3)], effectFields, cloudFields);
     if (bytes > 0 && bytes < int(sizeof(json)) && SendHeader(client, static_cast<DWORD>(bytes))) {
@@ -645,6 +648,9 @@ inline void Serve(SOCKET client)
                 gbufferProbeRequest.store(true, std::memory_order_release);
                 SendStatus(client, true);
             }
+        } else if (command == "rt-smoke on" || command == "rt-smoke off") {
+            rtSmokeRequest.store(command.ends_with(" on"), std::memory_order_relaxed);
+            SendStatus(client, true);
         } else if (command == "rt-characters on" || command == "rt-characters off") {
             rtCharactersRequest.store(command.ends_with(" on"), std::memory_order_relaxed);
             SendStatus(client, true);
