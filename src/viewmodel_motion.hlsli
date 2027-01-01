@@ -4,9 +4,11 @@ bool IsSkinned(float mark)
     return mark > 0.625 && mark < 0.875; // gbuffer::SkinnedMark
 }
 
+static const float ViewModelRange = 80.0; // centimetres along the view axis
+
 bool IsViewModel(float mark, float viewZ)
 {
-    return IsSkinned(mark) && viewZ > 0.0 && viewZ < 80.0;
+    return IsSkinned(mark) && viewZ > 0.0 && viewZ < ViewModelRange;
 }
 
 // object_motion.hlsl stores two 16-bit offsets at 1/32 pixel, biased by 1024.

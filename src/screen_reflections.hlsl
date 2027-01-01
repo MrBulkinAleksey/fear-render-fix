@@ -47,6 +47,17 @@ bool SkinnedAt(float2 uv)
     return IsSkinned(mark);
 }
 
+// A ray can cross the gun silhouette long before it reaches the floor.
+// Treat these depths as holes during both marching and binary refinement.
+float TraceDepth(float2 uv)
+{
+    float z = ViewZ(uv);
+    [branch] if (z > 0 && z < ViewModelRange) {
+        if (SkinnedAt(uv)) return -1; // distinct from an unwritten scene depth
+    }
+    return z;
+}
+
 float3 HitRadiance(float2 uv, float z, float distance, float roughness, bool skinned)
 {
     float3 sum = LinearScene(uv) * 2;
@@ -59,7 +70,7 @@ float3 HitRadiance(float2 uv, float z, float distance, float roughness, bool ski
     for (int i = 0; i < 4; ++i) {
         float2 axis = i < 2 ? float2(1, 0) : float2(0, 1);
         float2 tap = uv + axis * (i % 2 == 0 ? radius : -radius) * Frame.xy;
-        float tapZ = ViewZ(tap);
+        float tapZ = TraceDepth(tap);
         float tolerance = max(4, z * 0.015);
         if (all(tap > 0) && all(tap < 1) && tapZ > 0) {
             float w = saturate(1 - abs(tapZ - z) / tolerance);
@@ -130,7 +141,7 @@ float4 ReflectionTrace(float2 traceUV : TEXCOORD0) : COLOR0
     float stride = screenEnd / steps;
     float invStart = rcp(start.z), invEnd = rcp(end.z);
     float previous = 0;
-    float previousZ = ViewZ(startUV);
+    float previousZ = TraceDepth(startUV);
     float previousDelta = start.z - previousZ;
 
     // March in projected space, interpolating inverse depth. Refine front-to-back crossings against point depth.
@@ -140,7 +151,8 @@ float4 ReflectionTrace(float2 traceUV : TEXCOORD0) : COLOR0
     for (int i = 1; i <= steps; ++i) {
         float t = i * stride;
         float2 hit = startUV + delta * t;
-        float hitZ = ViewZ(hit);
+        float hitZ = TraceDepth(hit);
+        if (hitZ < 0) continue;
         float rayZ = rcp(lerp(invStart, invEnd, t));
         float separation = rayZ - hitZ;
         if (hitZ > 0 && previousZ > 0 && separation >= 0 && previousDelta < 0) {
@@ -148,12 +160,12 @@ float4 ReflectionTrace(float2 traceUV : TEXCOORD0) : COLOR0
             [loop]
             for (int j = 0; j < 5; ++j) {
                 float mid = (lo + hi) * 0.5;
-                float midZ = ViewZ(startUV + delta * mid);
+                float midZ = TraceDepth(startUV + delta * mid);
                 if (midZ <= 0 || rcp(lerp(invStart, invEnd, mid)) < midZ) lo = mid;
                 else hi = mid;
             }
             float2 refinedUV = startUV + delta * hi;
-            float refinedZ = ViewZ(refinedUV);
+            float refinedZ = TraceDepth(refinedUV);
             float residual = rcp(lerp(invStart, invEnd, hi)) - refinedZ;
             float thickness = clamp(refinedZ * 0.01, 2.0, 14.0);
             if (refinedZ > 0 && residual >= 0 && residual < thickness) {
@@ -179,11 +191,7 @@ float4 ReflectionTrace(float2 traceUV : TEXCOORD0) : COLOR0
         previousDelta = separation;
     }
     if (hitConfidence <= 0) return miss;
-    // The gun and hands cover the scene in the depth buffer. They are not
-    // the world surface behind the mirror ray, even on a thin crossing.
-    const float hitMark = tex2Dlod(GBufferAlbedo, float4(hitUV, 0, 0)).a;
-    if (IsViewModel(hitMark, hitDepth)) return miss;
-    const bool skinned = Reflection.z > 0 && IsSkinned(hitMark);
+    const bool skinned = Reflection.z > 0 && SkinnedAt(hitUV);
     const float3 hitLight = HitRadiance(hitUV, hitDepth, hitDistance, roughness, skinned);
     return float4(hitLight * hitConfidence, hitConfidence + (skinned ? 1 : 0));
 }
@@ -208,6 +216,7 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
     float2 base = floor(q), f = frac(q);
     float3 radiance = 0;
     float total = 0, coverage = 0;
+    float4 character = 0; // current-frame skinned hits, premultiplied by confidence
     const bool smooth = MaterialRoughness(spec.rgb, spec.a) < Reflection.w;
     if (smooth) {
         // Its own ray
@@ -216,6 +225,7 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
             radiance = own.rgb;
             total = 1;
             coverage = own.a > 1 ? own.a - 1 : max(own.a, 0);
+            if (own.a > 1) character = float4(own.rgb, coverage);
         }
     }
     [loop]
@@ -235,23 +245,26 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
         float weight = sample.a != 0 ? w.x * w.y * depthWeight * normalWeight * specWeight : 0;
         radiance += sample.rgb * weight;
         total += weight;
-        coverage += (sample.a > 1 ? sample.a - 1 : max(sample.a, 0)) * weight; // confidence, +1 on a skinned hit
+        const float confidence = sample.a > 1 ? sample.a - 1 : max(sample.a, 0);
+        coverage += confidence * weight;
+        if (sample.a > 1) character += float4(sample.rgb, confidence) * weight;
     }
     const float normalization = max(total, 0.25);
     radiance /= normalization;
     coverage /= normalization;
+    character /= normalization;
     if (Reflection.z > 0) {
         const float2 ndc = (uv - (0.5 + Jitter.zw) * Frame.xy) * float2(2, -2) + float2(-1, 1);
         const float4 clip = float4(ndc * z, Settings.x * z + Frame.w, z);
-        float4 old = float4(dot(PreviousProjection[0], clip), dot(PreviousProjection[1], clip),
+        const float4 old = float4(dot(PreviousProjection[0], clip), dot(PreviousProjection[1], clip),
             dot(PreviousProjection[2], clip), dot(PreviousProjection[3], clip));
         const float2 source = old.xy / max(old.w, 1e-4) * float2(0.5, -0.5) + 0.5 + (0.5 + Jitter.xy) * Frame.xy;
         if (old.w > 0) {
             float3 raySum = 0;
             float rayWeight = 0;
+            float4 sky = 0;
             if (all(source > 0) && all(source < 1)) {
-                // The DXR texture is at the scene's size (a smooth receiver's own ray, a rough one's filled in between
-                // the anchors by rt_trace.hlsl FillReflection): bilinear over its pixels
+                // Gather the previous full-resolution DXR result at the reprojected receiver.
                 const float2 oldQ = max(0, source / Frame.xy - 0.5);
                 const float2 oldBase = floor(oldQ), oldF = frac(oldQ);
                 [unroll]
@@ -263,15 +276,19 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                     // dx12-render-helper stores signed linear viewDepth in meters; old.w is linear view Z in cm
                     const float sampleDepth = abs(sample.a) * 100.0;
                     const float depthWeight = saturate(1 - abs(sampleDepth - old.w) / max(4, old.w * 0.025));
-                    const float weight = sample.a != 0 ? w.x * w.y * depthWeight : 0;
-                    raySum += sample.rgb * weight;
-                    rayWeight += weight;
+                    const float weight = w.x * w.y * depthWeight;
+                    // Negative depth is a sky miss. Its optional glow is additive
+                    // and a black miss must never attenuate a valid surface.
+                    if (sample.a < 0) sky += float4(sample.rgb, 1) * weight;
+                    if (sample.a > 0) {
+                        raySum += sample.rgb * weight;
+                        rayWeight += weight;
+                    }
                 }
             }
-            // For a 1-frame disocclusion seam (up to 4 px wide), borrow only from immediate same-depth neighbours.
-            // Never reach far across the screen or fall back to depth-ignoring averages (which stamp 8-way starburst
-            // copies of bullet holes, weapons, and lights onto scuffed/disoccluded panel pixels).
-            if (rayWeight <= 0) {
+            // Fill small disocclusions from nearby receivers at matching depth.
+            // Preserve a confirmed sky miss instead of copying adjacent geometry.
+            if (rayWeight + sky.a <= 0) {
                 const float2 centre = clamp(source, Frame.xy, 1 - Frame.xy);
                 const float2 directions[8] = {float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
                     float2(0.7, 0.7), float2(-0.7, 0.7), float2(0.7, -0.7), float2(-0.7, -0.7)};
@@ -286,7 +303,7 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                         const float2 tapUV = centre + directions[k] * radius * Frame.xy;
                         if (any(tapUV <= 0) || any(tapUV >= 1)) continue;
                         const float4 sample = tex2Dlod(RayReflections, float4(tapUV, 0, 0));
-                        if (sample.a == 0) continue;
+                        if (sample.a <= 0) continue;
                         const float sampleDepth = abs(sample.a) * 100.0;
                         const float weight = saturate(1 - abs(sampleDepth - old.w) / tolerance);
                         raySum += sample.rgb * weight;
@@ -294,12 +311,16 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                     }
                 }
             }
-            // SSR first: it shows this frame's image exactly where it reaches (characters included); the DXR hit, a
-            // frame old and reprojected, fills only what SSR's confidence leaves (off screen, behind things, misses)
+            // Keep the same lighting on both sides of a screen-space occluder.
+            // Reprojection confidence depends on the receiver alone. Animated
+            // characters keep their current pose over the traced background.
             if (rayWeight > 0) {
-                const float fill = saturate(rayWeight) * (1 - saturate(coverage));
-                radiance += raySum / rayWeight * fill;
-                coverage += fill;
+                const float reliable = smoothstep(0, 0.5, rayWeight);
+                const float3 traced = character.rgb + (1 - saturate(character.a)) * (raySum / rayWeight);
+                radiance = lerp(radiance, traced, reliable);
+                coverage = lerp(coverage, 1, reliable);
+            } else {
+                radiance += sky.rgb * (1 - saturate(coverage));
             }
         }
     }
