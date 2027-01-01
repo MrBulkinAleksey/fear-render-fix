@@ -450,7 +450,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     RtCopied(rtReflOut != nullptr, false);
     IDirect3DSurface9* target = source;
     if (scaled && (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target)) || !target)) return;
-    fearInputPass.Encode(device, target, outputWidth, outputHeight);
+    fearInputPass.Encode(device, target, outputWidth, outputHeight, rtView == 5 ? rtReflOut : nullptr);
     liveHudLessSaved = false;
     if (live.fgEnabled && live.bridge->HasUniversalFg() && fearInputPass.EnsureFgSurfaces(device, outputWidth, outputHeight)) {
         liveHudLessSaved = SUCCEEDED(original.StretchRect(device, target, nullptr, fearInputPass.fgHudLessSurface, nullptr, D3DTEXF_NONE));

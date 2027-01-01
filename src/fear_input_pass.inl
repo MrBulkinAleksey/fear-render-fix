@@ -175,7 +175,8 @@ struct FearInputPass {
         return SUCCEEDED(hr);
     }
 
-    bool Encode(IDirect3DDevice9* dev, IDirect3DSurface9* target, UINT ow, UINT oh)
+    bool Encode(IDirect3DDevice9* dev, IDirect3DSurface9* target, UINT ow, UINT oh,
+        IDirect3DTexture9* reflectionDebug)
     {
         if (!encodeShader || !outputF16 || !state) return false;
         D3DVIEWPORT9 prevVp{};
@@ -194,7 +195,10 @@ struct FearInputPass {
         IDirect3DDevice9_SetFVF(dev, D3DFVF_XYZRHW | D3DFVF_TEX1);
         IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_TEXCOORDINDEX, 0);
         IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
-        original.SetTexture(dev, 0, reinterpret_cast<IDirect3DBaseTexture9*>(outputF16));
+        // Inspect the current helper output after Evaluate, outside the input to FSR and DXR history.
+        original.SetTexture(dev, 0, reinterpret_cast<IDirect3DBaseTexture9*>(reflectionDebug ? reflectionDebug : outputF16));
+        const float encodeFlags[4] = {reflectionDebug ? 1.0f : 0.0f, 0, 0, 0};
+        IDirect3DDevice9_SetPixelShaderConstantF(dev, 6, encodeFlags, 1);
         IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
         IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
         IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);

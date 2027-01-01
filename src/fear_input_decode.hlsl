@@ -13,7 +13,7 @@ float4 reproject3 : register(c3);
 float4 zParams : register(c4);
 // x = width, y = height, z = 1/width, w = 1/height
 float4 sizeParams : register(c5);
-// x = objectMotionEnabled
+// x = objectMotionEnabled (decode), reflection debug view (encode), or specular present (G-buffer)
 float4 flags : register(c6);
 
 float3 SrgbToLinear(float3 c)
@@ -81,6 +81,13 @@ DecodeOut FearInputDecode(float2 uv : TEXCOORD0)
 float4 FearInputEncode(float2 uv : TEXCOORD0) : COLOR0
 {
     float4 lin = tex2D(sceneSampler, uv);
+    if (flags.x > 0.5)
+    {
+        // The helper exports signed receiver depth. Distinguish missing coverage and
+        // sky misses from valid hits on dark materials without changing scene inputs.
+        if (lin.a == 0) return float4(0.35, 0, 0.35, 1);
+        if (lin.a < 0) return float4(0, 0.15, 0.6, 1);
+    }
     return float4(saturate(LinearToSrgb(max(lin.rgb, 0.0))), 1.0);
 }
 
