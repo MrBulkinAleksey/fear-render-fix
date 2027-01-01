@@ -1922,7 +1922,9 @@ struct UniversalRtScene {
     std::uint32_t frameIndex = 0;
     std::uint32_t epoch = 1;
     std::uint64_t erasures = 0;
+    struct GeomBounds { float center[3]; float extent[3]; };
     std::unordered_set<std::uint64_t> sentGeometries;
+    std::unordered_map<std::uint64_t, GeomBounds> geometryBounds;
     std::unordered_map<std::uint32_t, std::uint32_t> alphaSlots;
     std::unordered_map<std::uint32_t, std::uint32_t> colorSlots;
     std::array<std::uint32_t, RenderScene::TextureTierCount> nextTierSlot{};
@@ -2023,6 +2025,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         rtUniversal.erasures = erasures;
         ++rtUniversal.epoch;
         rtUniversal.sentGeometries.clear();
+        rtUniversal.geometryBounds.clear();
         rtUniversal.alphaSlots.clear();
         rtUniversal.colorSlots.clear();
         rtUniversal.nextTierSlot = {};
@@ -2163,9 +2166,15 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     struct ResolvedMat {
         std::uint32_t diffuseSlot = 0;
         std::uint32_t ambientRgb8 = 0x00888888u;
+        float emissiveStrength = 0.0f;
         bool cutout = false;
         bool emissive = false;
     };
+
+    // Gather active F.E.A.R. level lights early so ceiling lamp fixtures can be promoted to emissive emitters
+    auto& candidates = rtLink.lightCandidates;
+    candidates.clear();
+    UpdateLevelLights(candidates, eyeFear);
 
     // Serialize new geometries & all instances into RenderScene::Packet
     std::size_t geomCursor = 0;
@@ -2174,30 +2183,137 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     bool hasAnyEmissive = false;
 
     const float emissiveStrength = float(live_server::dxrEmissiveScaleMilli.load(std::memory_order_relaxed)) / 1000.0f;
-    const auto ensureGeometry = [&](const rt_scene::Instance& instance, std::uint64_t& key, ResolvedMat& mat) -> bool {
+    const auto fixtureGlowStrength = [&](const UniversalRtScene::GeomBounds& b, const rt_scene::Instance& inst, bool isLevel) -> float {
+        float center[3], extent[3]{};
+        for (unsigned a = 0; a < 3; ++a) {
+            center[a] = isLevel ? b.center[a] : inst.objectToWorld[a][3];
+            if (isLevel) {
+                extent[a] = b.extent[a];
+            } else {
+                for (unsigned k = 0; k < 3; ++k) {
+                    center[a] += inst.objectToWorld[a][k] * b.center[k];
+                    extent[a] += std::abs(inst.objectToWorld[a][k]) * b.extent[k];
+                }
+            }
+        }
+        const unsigned along = extent[0] > extent[2] ? 0 : 2;
+        const unsigned across = 2 - along;
+        const bool ceilingStrip = extent[along] >= 40.0f && extent[along] <= 180.0f &&
+            extent[across] >= 4.0f && extent[across] <= 30.0f && extent[along] >= 2.5f * extent[across] &&
+            extent[1] <= 15.0f;
+        const bool compactProp = !isLevel && std::max({extent[0], extent[1], extent[2]}) <= 80.0f;
+        if (!ceilingStrip && !compactProp) return 0.0f;
+        float best = 0.0f;
+        for (const auto& light : candidates) {
+            if ((light.flags & rt_link::LightFill) || !(light.inverseRadius > 0.0f)) continue;
+            const float peak = std::max({light.color[0], light.color[1], light.color[2]});
+            if (peak <= 0.05f) continue;
+            if (ceilingStrip) {
+                const float dy = center[1] - light.position[1];
+                const float dx = std::max(0.0f, std::abs(center[0] - light.position[0]) - extent[0]);
+                const float dz = std::max(0.0f, std::abs(center[2] - light.position[2]) - extent[2]);
+                if (dy >= -15.0f && dy <= 90.0f && dx <= 35.0f && dz <= 35.0f)
+                    best = std::max(best, std::clamp(peak * 4.5f, 2.5f, 8.0f));
+            } else {
+                float d2 = 0.0f;
+                for (unsigned a = 0; a < 3; ++a) {
+                    const float out = std::max(0.0f, std::abs(center[a] - light.position[a]) - extent[a]);
+                    d2 += out * out;
+                }
+                if (d2 <= 40.0f * 40.0f)
+                    best = std::max(best, std::clamp(peak * 4.0f, 2.0f, 8.0f));
+            }
+        }
+        return best;
+    };
+
+    const auto ensureGeometry = [&](const rt_scene::Instance& instance, std::uint64_t& key, ResolvedMat& mat, bool isLevel) -> bool {
         mat = {};
+        const std::uint64_t baseKey = key;
         const auto* range = RtMaterialFor(instance);
         std::uint32_t alphaSlot = instance.alphaTexture ? ensureAlphaSlot(instance.alphaTexture) : 0u;
         std::uint32_t colorSlot = 0u;
+        bool screenGlow = false;
         if (range) {
             if (range->material.emissive) {
                 colorSlot = ensureColorSlot(range->material.emissive);
-                if (colorSlot) mat.emissive = true;
+                if (colorSlot) {
+                    mat.emissive = true;
+                    mat.emissiveStrength = emissiveStrength;
+                }
             }
-            if (!colorSlot && range->material.diffuse)
+            if (!colorSlot && range->material.diffuse) {
                 colorSlot = ensureColorSlot(range->material.diffuse);
+                if (const auto texIt = rtLink.textures.find(range->material.diffuse); texIt != rtLink.textures.end())
+                    screenGlow = texIt->second.screenGlow;
+            }
             if (range->material.ambient)
                 mat.ambientRgb8 = range->material.ambient & 0x00ffffffu;
         }
         mat.diffuseSlot = alphaSlot ? alphaSlot : colorSlot;
         mat.cutout = alphaSlot != 0u;
+
+        bool extracted = false;
+        auto boundsIt = rtUniversal.geometryBounds.find(baseKey);
+        if (boundsIt == rtUniversal.geometryBounds.end() && !mat.cutout && colorSlot && !mat.emissive) {
+            if (rt_scene::Extract(store, instance, rtLink.positions, rtLink.indices)) {
+                extracted = true;
+                const std::size_t n = rtLink.positions.size() / 3;
+                if (n > 0) {
+                    float lo[3]{rtLink.positions[0], rtLink.positions[1], rtLink.positions[2]};
+                    float hi[3]{lo[0], lo[1], lo[2]};
+                    for (std::size_t v = 1; v < n; ++v) {
+                        for (unsigned a = 0; a < 3; ++a) {
+                            lo[a] = std::min(lo[a], rtLink.positions[v * 3 + a]);
+                            hi[a] = std::max(hi[a], rtLink.positions[v * 3 + a]);
+                        }
+                    }
+                    UniversalRtScene::GeomBounds gb{};
+                    for (unsigned a = 0; a < 3; ++a) {
+                        gb.center[a] = 0.5f * (lo[a] + hi[a]);
+                        gb.extent[a] = 0.5f * (hi[a] - lo[a]);
+                    }
+                    boundsIt = rtUniversal.geometryBounds.emplace(baseKey, gb).first;
+                }
+            }
+        }
+        if (!mat.emissive && !mat.cutout && colorSlot) {
+            if (boundsIt != rtUniversal.geometryBounds.end()) {
+                const float fixStr = fixtureGlowStrength(boundsIt->second, instance, isLevel);
+                if (fixStr > 0.0f) {
+                    mat.emissive = true;
+                    mat.emissiveStrength = fixStr;
+                }
+            }
+            if (!mat.emissive && screenGlow && emissiveStrength > 0.0f) {
+                mat.emissive = true;
+                mat.emissiveStrength = std::clamp(emissiveStrength * 0.4f, 0.5f, 8.0f);
+            }
+        }
+
         if (mat.emissive) key ^= 0x454d495353495645ull;
         if (rtUniversal.sentGeometries.contains(key)) return true;
         if (newMeshes >= RenderScene::MaxNewMeshes) return false;
-        if (!rt_scene::Extract(store, instance, rtLink.positions, rtLink.indices)) return false;
+        if (!extracted && !rt_scene::Extract(store, instance, rtLink.positions, rtLink.indices)) return false;
         const auto vertexCount = static_cast<std::uint32_t>(rtLink.positions.size() / 3);
         const auto indexCount = static_cast<std::uint32_t>(rtLink.indices.size());
         if (!vertexCount || !indexCount || (indexCount % 3) != 0) return false;
+        if (boundsIt == rtUniversal.geometryBounds.end()) {
+            float lo[3]{rtLink.positions[0], rtLink.positions[1], rtLink.positions[2]};
+            float hi[3]{lo[0], lo[1], lo[2]};
+            for (std::uint32_t v = 1; v < vertexCount; ++v) {
+                for (unsigned a = 0; a < 3; ++a) {
+                    lo[a] = std::min(lo[a], rtLink.positions[v * 3 + a]);
+                    hi[a] = std::max(hi[a], rtLink.positions[v * 3 + a]);
+                }
+            }
+            UniversalRtScene::GeomBounds gb{};
+            for (unsigned a = 0; a < 3; ++a) {
+                gb.center[a] = 0.5f * (lo[a] + hi[a]);
+                gb.extent[a] = 0.5f * (hi[a] - lo[a]);
+            }
+            rtUniversal.geometryBounds.emplace(baseKey, gb);
+        }
 
         RenderScene::Geometry g{};
         g.Id = key;
@@ -2260,7 +2376,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         dst.DiffuseTextureSlot = mat.diffuseSlot;
         dst.Surface = mat.cutout ? 0u : RenderScene::SurfaceFlags::Opaque;
         if (mat.emissive) {
-            std::memcpy(&dst.Reserved, &emissiveStrength, sizeof(emissiveStrength));
+            const float str = mat.emissiveStrength > 0.0f ? mat.emissiveStrength : emissiveStrength;
+            std::memcpy(&dst.Reserved, &str, sizeof(str));
             // Bit 15 (0x8000): additive/bright emissive ceiling (8.0 instead of 1.5);
             // Bit 14 (0x4000): ignore texture alpha in EmitterAlpha so X8R8G8B8/0-alpha glow maps still emit.
             dst.MaterialSlots = 0xc000u;
@@ -2446,7 +2563,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         auto key = rt_scene::GeometryKey(exact);
         if (key != sourceKey && rtLink.level.contains(key)) continue;
         ResolvedMat mat{};
-        if (!ensureGeometry(exact, key, mat)) continue;
+        if (!ensureGeometry(exact, key, mat, true)) continue;
         pushInstance(exact, key, RenderScene::InstanceFlags::StaticArchitecture, mat, true, false);
     }
     for (const auto& prop : props) {
@@ -2457,7 +2574,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         RtUseAmbientCutout(inst);
         auto key = rt_scene::GeometryKey(inst);
         ResolvedMat mat{};
-        if (!ensureGeometry(inst, key, mat)) continue;
+        if (!ensureGeometry(inst, key, mat, false)) continue;
         const bool movingProp = prop.movedFrame != 0 && propFrame - prop.movedFrame < PropSettleFrames;
         const std::uint32_t propFlag = movingProp ? RenderScene::InstanceFlags::DynamicRigid
                                                   : RenderScene::InstanceFlags::StaticProp;
@@ -2558,9 +2675,6 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     }
 
     // Convert F.E.A.R. level lights to RenderScene::Light (Z-up, meters)
-    auto& candidates = rtLink.lightCandidates;
-    candidates.clear();
-    UpdateLevelLights(candidates, eyeFear);
     std::uint32_t lightCount = 0;
     const float lightScale = float(live_server::dxrLightScaleMilli.load(std::memory_order_relaxed)) / 1000.0f;
     for (const auto& src : candidates) {

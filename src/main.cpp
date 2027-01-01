@@ -4728,8 +4728,9 @@ struct RtLink {
         rt_link::TextureRecord record{};
         std::vector<std::uint32_t> pixels;
         bool hasColor = false;
-        bool emits = false;   // some texel brighter than 24 of 255 in a channel: worth an emissive map
-        bool read = false;    // its image was read; the pixels go once sent, unless it emits (CacheRtEmitters reads them)
+        bool emits = false;      // some texel brighter than 24 of 255 in a channel: worth an emissive map
+        bool screenGlow = false; // saturated cool/screen diffuse texture (monitors, Armacham panels, vending fronts)
+        bool read = false;       // its image was read; the pixels go once sent, unless it emits (CacheRtEmitters reads them)
     };
     struct Material {
         std::uint32_t diffuse = 0, emissive = 0;
@@ -4931,6 +4932,14 @@ bool ReadRtTextureImage(IDirect3DBaseTexture9* base, D3DRESOURCETYPE type, RtLin
     texture.emits = std::any_of(texture.pixels.begin(), texture.pixels.end(), [](std::uint32_t pixel) {
         return (pixel & 0xff) > 24 || ((pixel >> 8) & 0xff) > 24 || ((pixel >> 16) & 0xff) > 24;
     });
+    std::size_t vividScreenPixels = 0;
+    for (std::uint32_t pixel : texture.pixels) {
+        const unsigned r = pixel & 0xffu, g = (pixel >> 8) & 0xffu, b = (pixel >> 16) & 0xffu;
+        const unsigned hi = std::max({r, g, b}), lo = std::min({r, g, b});
+        if (hi >= 90u && (hi - lo) * 100u >= hi * 42u && (b >= r + 25u || g >= r + 25u))
+            ++vividScreenPixels;
+    }
+    texture.screenGlow = !texture.pixels.empty() && vividScreenPixels * 5u >= texture.pixels.size();
     rtLink.textureCacheBytes += texture.pixels.size() * sizeof(std::uint32_t);
     texture.read = true;
     return true;
