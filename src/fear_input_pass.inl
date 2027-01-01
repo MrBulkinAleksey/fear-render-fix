@@ -96,7 +96,8 @@ struct FearInputPass {
     }
 
     bool Decode(IDirect3DDevice9* dev, IDirect3DSurface9* source, IDirect3DTexture9* packedDepth,
-        IDirect3DTexture9* objectMotion, const fsr_live::Matrix& reproject, float zFromW, float zIntercept,
+        IDirect3DTexture9* objectMotion, IDirect3DTexture9* albedo,
+        const fsr_live::Matrix& reproject, float zFromW, float zIntercept,
         float clipScale, bool hasPrevious, UINT w, UINT h, UINT ow, UINT oh)
     {
         if (!Ensure(dev, w, h, ow, oh)) return false;
@@ -122,8 +123,9 @@ struct FearInputPass {
         original.SetTexture(dev, 0, reinterpret_cast<IDirect3DBaseTexture9*>(sceneCopy));
         original.SetTexture(dev, 1, reinterpret_cast<IDirect3DBaseTexture9*>(packedDepth));
         original.SetTexture(dev, 2, reinterpret_cast<IDirect3DBaseTexture9*>(objectMotion));
+        original.SetTexture(dev, 3, reinterpret_cast<IDirect3DBaseTexture9*>(albedo));
 
-        for (DWORD s = 0; s < 3; ++s) {
+        for (DWORD s = 0; s < 4; ++s) {
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_MINFILTER, D3DTEXF_POINT);
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
@@ -160,6 +162,7 @@ struct FearInputPass {
         constants[22] = 1.0f / static_cast<float>(w);
         constants[23] = 1.0f / static_cast<float>(h);
         constants[24] = objectMotion ? 1.0f : 0.0f;
+        constants[25] = albedo ? 1.0f : 0.0f;
         IDirect3DDevice9_SetPixelShaderConstantF(dev, 0, constants, 7);
 
         const HRESULT hr = DrawFullscreenQuad(dev, w, h);

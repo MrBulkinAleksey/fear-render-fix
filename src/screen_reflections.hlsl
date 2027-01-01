@@ -5,6 +5,7 @@
 sampler2D Scene : register(s0);
 sampler2D Depth : register(s1);
 sampler2D Reflections : register(s2); // premultiplied hit radiance, confidence + 1 for a skinned hit (-1 for a miss)
+sampler2D ObjectMotion : register(s3);
 sampler2D GBufferNormal : register(s6);
 sampler2D GBufferAlbedo : register(s7); // alpha is the receiver coverage mask
 sampler2D GBufferSpecular : register(s8); // specular colour (material encoding), gloss in alpha
@@ -16,11 +17,12 @@ float4 Temporal : register(c3); // inverse half size in zw
 float4 PreviousProjection[4] : register(c4);
 float4 Jitter : register(c8);    // previous and current frame shifts in pixels
 float4 WorldToView[3] : register(c10);
-float4 GBuffer : register(c13); // x: the G-buffer's normals are there; y: how much roughness blurs a hit (0 sharp)
+float4 GBuffer : register(c13); // x: normals available, y: roughness blur, z: object motion available
 float4 Reflection : register(c15); // strength, max ray length, DXR result from the previous frame, roughness below which a pixel traces its own ray
 
 #include "scene_view.hlsli"
 #include "scene_radiance.hlsli"
+#include "viewmodel_motion.hlsli"
 
 float2 ReceiverUV(float2 halfPixel)
 {
@@ -186,7 +188,8 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
 {
     float4 scene = tex2Dlod(Scene, float4(uv, 0, 0));
     float4 spec = tex2Dlod(GBufferSpecular, float4(uv, 0, 0));
-    if (max(spec.r, max(spec.g, spec.b)) < 0.02 || tex2Dlod(GBufferAlbedo, float4(uv, 0, 0)).a <= 0.5)
+    const float mark = tex2Dlod(GBufferAlbedo, float4(uv, 0, 0)).a;
+    if (max(spec.r, max(spec.g, spec.b)) < 0.02 || mark <= 0.5)
         return scene;
     float z = ViewZ(uv);
     if (z <= 0 || z > Settings.w) return scene;
@@ -234,8 +237,18 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
     if (Reflection.z > 0) {
         const float2 ndc = (uv - (0.5 + Jitter.zw) * Frame.xy) * float2(2, -2) + float2(-1, 1);
         const float4 clip = float4(ndc * z, Settings.x * z + Frame.w, z);
-        const float4 old = float4(dot(PreviousProjection[0], clip), dot(PreviousProjection[1], clip),
+        float4 old = float4(dot(PreviousProjection[0], clip), dot(PreviousProjection[1], clip),
             dot(PreviousProjection[2], clip), dot(PreviousProjection[3], clip));
+        if (IsViewModel(mark, z))
+        {
+            bool present;
+            const float4 moved = GBuffer.z > 0 ? tex2Dlod(ObjectMotion, float4(uv, 0, 0)) : 0;
+            const float2 objectPixels = DecodeObjectMotion(moved, present);
+            const float2 cameraPixels = (old.xy / max(old.w, 1e-4) - ndc) * float2(0.5, -0.5) / Frame.xy;
+            const float2 motion = ViewModelMotion(objectPixels, present, cameraPixels);
+            old.xy = (ndc + motion * Frame.xy * float2(2, -2)) * z;
+            old.w = z;
+        }
         const float2 source = old.xy / max(old.w, 1e-4) * float2(0.5, -0.5) + 0.5 + (0.5 + Jitter.xy) * Frame.xy;
         if (old.w > 0) {
             float3 raySum = 0;
@@ -266,7 +279,8 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                 const float2 centre = clamp(source, Frame.xy, 1 - Frame.xy);
                 const float2 directions[8] = {float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
                     float2(0.7, 0.7), float2(-0.7, 0.7), float2(0.7, -0.7), float2(-0.7, -0.7)};
-                [unroll]
+                // Keep one copy of the eight taps within the ps_3_0 instruction budget.
+                [loop]
                 for (int ring = 1; ring <= 2; ++ring) {
                     if (rayWeight > 0) break;
                     const float radius = ring * 2.0; // 2 px and 4 px only

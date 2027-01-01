@@ -873,7 +873,7 @@ bool PrepareScreenReflections(IDirect3DDevice9* device, const D3DSURFACE_DESC& d
 }
 
 void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* depth,
-    const float (&constants)[14][4])
+    const float (&constants)[14][4], IDirect3DTexture9* objectMotion)
 {
     cas.reflectionHealthy = false;
     if (!gbufferTargets.specularWritten) return;
@@ -900,10 +900,11 @@ void ApplyScreenReflections(IDirect3DDevice9* device, IDirect3DSurface9* source,
     bind(0, cas.input, D3DTEXF_LINEAR);
     bind(1, depth, D3DTEXF_POINT);
     bind(2, nullptr, D3DTEXF_POINT);
+    bind(3, objectMotion, D3DTEXF_POINT);
     bind(6, gbufferTargets.textures[0], D3DTEXF_POINT, gbufferTargets.specularSrgb);
     bind(7, gbufferTargets.textures[1], D3DTEXF_POINT, gbufferTargets.specularSrgb);
     bind(8, gbufferTargets.textures[2], D3DTEXF_POINT, gbufferTargets.specularSrgb);
-    const float gbuffer[4] = {1, screenReflectionBlur, 0, 0};
+    const float gbuffer[4] = {1, screenReflectionBlur, objectMotion ? 1.0f : 0.0f, 0};
     bind(9, traced, D3DTEXF_POINT);
     // Both passes must agree on the radiance encoding. The trace stores HDR hits when the composite blends in DXR.
     // A ray up to 4000 units (its confidence fading over the last 30 %): at 850, fading from 600, a partition missed the
@@ -3289,7 +3290,7 @@ void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source, con
                 constants[8][2] = live.jitterPixels[0];
                 constants[8][3] = live.jitterPixels[1];
             }
-            ApplyScreenReflections(device, source, depth, constants);
+            ApplyScreenReflections(device, source, depth, constants, objectMotion);
         }
     } catch (const std::runtime_error&) {
         return;

@@ -1,9 +1,12 @@
 // D3D9 ps_3_0 input/output adapter between F.E.A.R. (BGRA8 + 24-bit PackedDepth + ObjectMotion)
 // and the universal dx12-render-helper (linear RGBA16F Color, R32F Depth [0..1], RG16F Motion prevUV - currUV).
 
+#include "viewmodel_motion.hlsli"
+
 sampler2D sceneSampler : register(s0);
 sampler2D packedDepthSampler : register(s1);
 sampler2D objectMotionSampler : register(s2);
+sampler2D albedoSampler : register(s3);
 
 float4 reproject0 : register(c0);
 float4 reproject1 : register(c1);
@@ -14,6 +17,7 @@ float4 zParams : register(c4);
 // x = width, y = height, z = 1/width, w = 1/height
 float4 sizeParams : register(c5);
 // x = objectMotionEnabled (decode), reflection debug view (encode), or specular present (G-buffer)
+// y = albedo with skinned surface marks available (decode), or specular sRGB (G-buffer)
 float4 flags : register(c6);
 
 float3 SrgbToLinear(float3 c)
@@ -53,15 +57,15 @@ DecodeOut FearInputDecode(float2 uv : TEXCOORD0)
     bool valid = (code > 0.5) && (clipW > 0.0) && (z >= 0.0) && (z <= 1.0);
     o.depth = float4(valid ? z : 1.0, 0.0, 0.0, 1.0);
 
-    float2 mvPixels = float2(0.0, 0.0);
-    float4 moved = flags.x > 0.5 ? floor(saturate(tex2D(objectMotionSampler, uv)) * 255.0 + 0.5) : float4(0.0, 0.0, 0.0, 0.0);
-    bool hasObjMv = (moved.r + moved.g + moved.b + moved.a) > 0.5;
-    if (zParams.w > 0.5 && hasObjMv)
-    {
-        // object_motion.hlsl wrote (x high, x low, y high, y low) in (R, G, B, A) of 1/32 px from -1024
-        mvPixels = float2(moved.r * 256.0 + moved.g, moved.b * 256.0 + moved.a) / 32.0 - 1024.0;
-    }
-    else if (zParams.w > 0.5 && (!valid || clipW >= 18.0))
+    bool hasObjMv;
+    float4 moved = flags.x > 0.5 ? tex2D(objectMotionSampler, uv) : 0;
+    float2 objectPixels = DecodeObjectMotion(moved, hasObjMv);
+    float2 mvPixels = zParams.w > 0.5 && hasObjMv ? objectPixels : float2(0, 0);
+    float mark = flags.y > 0.5 ? tex2D(albedoSampler, uv).a : 0.0;
+    bool viewModel = valid && IsViewModel(mark, clipW);
+    // Keep the old 18 cm fallback only where the material mask is missing.
+    bool cameraFallback = !hasObjMv && !viewModel && (mark > 0.5 || !valid || clipW >= 18.0);
+    if (zParams.w > 0.5 && (cameraFallback || (viewModel && hasObjMv)))
     {
         float2 px = floor(uv * sizeParams.xy);
         float2 ndc = float2(px.x * (2.0 * sizeParams.z) - 1.0, 1.0 - px.y * (2.0 * sizeParams.w));
@@ -70,7 +74,8 @@ DecodeOut FearInputDecode(float2 uv : TEXCOORD0)
         if (old.w > 1e-6)
         {
             float2 oldPx = float2((old.x / old.w + 1.0) * (sizeParams.x * 0.5), (1.0 - old.y / old.w) * (sizeParams.y * 0.5));
-            mvPixels = clamp(oldPx - px, -sizeParams.xy, sizeParams.xy);
+            float2 cameraMotion = clamp(oldPx - px, -sizeParams.xy, sizeParams.xy);
+            mvPixels = cameraFallback ? cameraMotion : ViewModelMotion(objectPixels, hasObjMv, cameraMotion);
         }
     }
     // UpscalerProtocol convention: motion stores prevUV - currUV, MotionScaleX/Y = +width/+height

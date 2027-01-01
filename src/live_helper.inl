@@ -382,7 +382,10 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     IDirect3DTexture9* objectMotion = motion.written && motion.texture && motion.width == live.width && motion.height == live.height
         ? motion.texture : nullptr;
 
-    if (!fearInputPass.Decode(device, source, SceneDepth(), objectMotion, reproject,
+    const bool haveGBuffer = gbufferTargets.device == device && gbufferTargets.written &&
+        gbufferTargets.width == live.width && gbufferTargets.height == live.height;
+    auto* albedo = haveGBuffer ? gbufferTargets.textures[1] : nullptr;
+    if (!fearInputPass.Decode(device, source, SceneDepth(), objectMotion, albedo, reproject,
             static_cast<float>(camera.zFromW), static_cast<float>(camera.zIntercept), static_cast<float>(clipScale),
             !reset, live.width, live.height, outputWidth, outputHeight))
         return;
@@ -391,15 +394,13 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     IDirect3DTexture9* rtSpecTex = nullptr;
     IDirect3DTexture9* rtDiffTex = nullptr;
     IDirect3DTexture9* rtReflOut = nullptr;
-    if (live.bridge->HasUniversalRt() && gbufferTargets.written && gbufferTargets.textures[0] &&
-        gbufferTargets.width == live.width && gbufferTargets.height == live.height) {
+    if (live.bridge->HasUniversalRt() && haveGBuffer && gbufferTargets.textures[0]) {
         if (fearInputPass.PackRtGbuffer(device, gbufferTargets.textures[0], gbufferTargets.srgb,
                 gbufferTargets.specularWritten ? gbufferTargets.textures[2] : nullptr,
                 gbufferTargets.specularSrgb, live.width, live.height)) {
             rtNormTex = fearInputPass.rtNormalBGRA;
             rtSpecTex = fearInputPass.rtSpecularBGRA;
-            if (live.bridge->HasUniversalRtDiffuse() && gbufferTargets.textures[1])
-                rtDiffTex = gbufferTargets.textures[1];
+            if (live.bridge->HasUniversalRtDiffuse()) rtDiffTex = albedo;
             if (rtReflections && live.bridge->HasUniversalRtReflection())
                 rtReflOut = RtReflectionTargetForFrame(device, true, live.width, live.height);
             RtWriteUniversalPacket(camera, reset, rtDiffTex != nullptr, rtReflOut != nullptr);
