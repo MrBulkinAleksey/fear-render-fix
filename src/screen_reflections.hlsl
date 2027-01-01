@@ -259,22 +259,18 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                     rayWeight += weight;
                 }
             }
-            // Just come into view (off the last frame's edge, or behind what stood in front of it there): the last
-            // trace has nothing here and the surface showed black until this frame's trace arrived. The nearest of
-            // its texels at this depth, mostly the same surface further on, stand in meanwhile. At a low frame rate a
-            // quick step uncovers a wide band, and a surface seen at a slant changes depth across it: the rings reach
-            // 128 texels and the depth allowed grows with them. Failing that, whatever the rings found, dimmer: a
-            // rough colour for a frame reads better than black
+            // For a 1-frame disocclusion seam (up to 4 px wide), borrow only from immediate same-depth neighbours.
+            // Never reach far across the screen or fall back to depth-ignoring averages (which stamp 8-way starburst
+            // copies of bullet holes, weapons, and lights onto scuffed/disoccluded panel pixels).
             if (rayWeight <= 0) {
                 const float2 centre = clamp(source, Frame.xy, 1 - Frame.xy);
                 const float2 directions[8] = {float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
                     float2(0.7, 0.7), float2(-0.7, 0.7), float2(0.7, -0.7), float2(-0.7, -0.7)};
-                float3 anySum = 0;
-                float anyCount = 0;
-                [loop]
-                for (int ring = 1; ring <= 7 && rayWeight <= 0; ++ring) {
-                    const float radius = exp2(ring + 1); // 4 to 256 pixels, as 2 to 128 texels at half size
-                    const float tolerance = max(8, old.w * 0.04 * ring);
+                [unroll]
+                for (int ring = 1; ring <= 2; ++ring) {
+                    if (rayWeight > 0) break;
+                    const float radius = ring * 2.0; // 2 px and 4 px only
+                    const float tolerance = max(6, old.w * 0.04 * ring);
                     [unroll]
                     for (int k = 0; k < 8; ++k) {
                         const float2 tapUV = centre + directions[k] * radius * Frame.xy;
@@ -285,16 +281,7 @@ float4 ReflectionComposite(float2 uv : TEXCOORD0) : COLOR0
                         const float weight = saturate(1 - abs(sampleDepth - old.w) / tolerance);
                         raySum += sample.rgb * weight;
                         rayWeight += weight;
-                        anySum += sample.rgb;
-                        anyCount += 1;
                     }
-                }
-                if (rayWeight > 0) {
-                    raySum /= rayWeight;
-                    rayWeight = 1;
-                } else if (anyCount > 0) {
-                    raySum = anySum / anyCount * 0.6;
-                    rayWeight = 1;
                 }
             }
             // SSR first: it shows this frame's image exactly where it reaches (characters included); the DXR hit, a
