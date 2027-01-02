@@ -25,6 +25,7 @@ struct DynamicScene {
     };
     Timer timers[4]{};
     unsigned cursor{};
+    IDirect3DDevice9* timerOwner{};
     bool measuring{}, available{}, failed{};
     double rasterMs{}, dxrMs{};
     UINT width{},height{};
@@ -42,7 +43,10 @@ struct DynamicScene {
     }
 
     void Begin(IDirect3DDevice9* device) {
-        if (measuring || !available || !scale.active || scale.device!=device || !(rtEffects&128u)) return;
+        if (measuring || !available || (scale.active && scale.device!=device) || !(rtEffects&128u)) return;
+        if (timerOwner && timerOwner!=device) return;
+        timerOwner=device;
+        rasterMs=0;
         auto& t=timers[cursor];
         if (!t.start) {
             if (FAILED(IDirect3DDevice9_CreateQuery(device,D3DQUERYTYPE_TIMESTAMP,&t.start)) ||
@@ -117,6 +121,19 @@ struct DynamicScene {
         a.source=s;
         IDirect3DSurface9_AddRef(s);
         return a.small;
+    }
+    // Cached full-size surfaces can arrive with explicit copy rectangles.
+    // Keep null (whole-surface) and already scaled calls untouched.
+    const RECT* MappedRect(IDirect3DDevice9* d,IDirect3DSurface9* before,IDirect3DSurface9* after,
+                           const RECT* rect,RECT& out) const {
+        if (!rect || before==after || !Active(d) || rect->left<0 || rect->top<0 ||
+            rect->right<=rect->left || rect->bottom<=rect->top ||
+            UINT(rect->right)>scale.renderWidth || UINT(rect->bottom)>scale.renderHeight) return rect;
+        out={MulDiv(rect->left,width,scale.renderWidth),MulDiv(rect->top,height,scale.renderHeight),
+             MulDiv(rect->right,width,scale.renderWidth),MulDiv(rect->bottom,height,scale.renderHeight)};
+        if (out.left==out.right) { if (out.right<LONG(width)) ++out.right; else --out.left; }
+        if (out.top==out.bottom) { if (out.bottom<LONG(height)) ++out.bottom; else --out.top; }
+        return &out;
     }
     IDirect3DBaseTexture9* Sample(IDirect3DDevice9* d,IDirect3DBaseTexture9* t) const {
         if (t && d==scale.device && reduced)

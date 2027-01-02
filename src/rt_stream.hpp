@@ -8,6 +8,7 @@ struct InputScale {
     double total = 0;
     void Update(bool enabled, bool reset, double ms, unsigned fps) {
         if (!enabled || reset || !fps) { *this = {}; return; }
+        if (!(ms>0 && ms<200)) return;
         total += ms*fps;
         if (++samples < 24) return;
         if (total > 1100.*samples && level<3) ++level;

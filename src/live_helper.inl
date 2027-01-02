@@ -17,6 +17,7 @@ void LiveFail(const char* stage, const char* reason, long code, const char* mess
 bool helperConfiguredNr = false;
 bool helperDynamicInput = false, dynamicAvailable = false, requestedDynamic = false;
 rt_scene::SceneBudget sceneBudget;
+rt_scene::InputScale inputScale;
 bool helperAttemptedNr = false;
 bool helperConfiguredFg = false;
 bool helperAttemptedFg = false;
@@ -101,7 +102,7 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
     }
     const UINT capacityW=scale.active ? scale.renderWidth : live.width;
     const UINT capacityH=scale.active ? scale.renderHeight : live.height;
-    const bool wantDynamic=(rtEffects & 128u)!=0 && scale.active;
+    const bool wantDynamic=(rtEffects & 128u)!=0;
     const bool needNrReconfigure = (live.nrEnabled != helperConfiguredNr) && !helperAttemptedNr;
     const bool needFgReconfigure = (live.fgEnabled != helperConfiguredFg) && !helperAttemptedFg;
     if (live.bridge->Width() != capacityW || live.bridge->Height() != capacityH ||
@@ -117,8 +118,8 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
 
         const bool wantDxr = shared.DXRAvailable != 0 && UniversalRtRequested() && EnsureUniversalRtScene();
         const bool wantFg = live.fgEnabled && shared.FrameGenerationAvailable != 0;
-        dynamicAvailable=backend==P::Backend::FSR && scale.active && dynamicScene.available &&
-            !dynamicScene.failed && scale.device==device;
+        dynamicAvailable=backend==P::Backend::FSR && dynamicScene.available &&
+            !dynamicScene.failed && (scale.active ? scale.device==device : !wantDxr);
         requestedDynamic = wantDynamic;
         helperDynamicInput = wantDynamic && dynamicAvailable;
         shared.ConfigureBackend = backend;
@@ -385,7 +386,16 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
         ? double(start.QuadPart - live.lastEvaluate.QuadPart) * 1000.0 / double(live.frequency.QuadPart) : 0.0;
     const auto timing = RenderScene::ResolveTemporalTiming(float(sinceLast),
         pendingReset || !live.hasPreviousCamera || !fsr_live::CanReproject(camera, live.previousCamera));
-    const UINT activeWidth=live.width, activeHeight=live.height;
+    // With no larger swap chain the legacy path can only shrink FSR's
+    // input. Never repack DXR guides or lower quality on CPU time alone.
+    const bool packOnly=helperDynamicInput && !scale.active && !live.bridge->HasUniversalRt() &&
+        dynamicScene.available && (rtEffects&128u);
+    const auto previousScale=inputScale.level;
+    inputScale.Update(packOnly,timing.reset,dynamicScene.rasterMs,rtTargetFps);
+    const UINT activeWidth=inputScale.Size(live.width),activeHeight=inputScale.Size(live.height);
+    if (previousScale!=inputScale.level)
+        Log("status stage=fsr-active input=%ux%u allocation=%ux%u raster_ms=%.3f",
+            activeWidth,activeHeight,live.width,live.height,dynamicScene.rasterMs);
     const bool reset = timing.reset;
     const fsr_live::Matrix reproject = reset ? fsr_live::Matrix{} :
         fsr_live::Multiply(live.previousCamera.viewProjection, fsr_live::Inverse(camera.viewProjection));

@@ -639,6 +639,7 @@ HRESULT WINAPI ObserveReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* par
 {
     // Reset fails while a default pool resource or a state block of the device lives
     if (device == scale.device) EndScale();
+    else if (dynamicScene.timerOwner==device) dynamicScene.Release();
     if (device == cas.device) ReleaseCas();
     ReleaseIndirect();
     ReleaseLiveDepth();
@@ -1360,9 +1361,14 @@ HRESULT WINAPI ObserveCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, 
     IDirect3DSurface9* destination, const RECT* destinationRect, D3DTEXTUREFILTERTYPE filter)
 {
     UnbindMotion(device);
+    RECT from{},to{};
     if (dynamicScene.reduced) {
-        source=dynamicScene.Map(device,source,false);
-        destination=dynamicScene.Map(device,destination,true);
+        auto* mappedSource=dynamicScene.Map(device,source,false);
+        auto* mappedDestination=dynamicScene.Map(device,destination,true);
+        sourceRect=dynamicScene.MappedRect(device,source,mappedSource,sourceRect,from);
+        destinationRect=dynamicScene.MappedRect(device,destination,mappedDestination,destinationRect,to);
+        source=mappedSource;
+        destination=mappedDestination;
     }
     LiveBeforeCopy(device, source, sourceRect, destination);
     const HRESULT result = original.StretchRect(device, source, sourceRect, destination, destinationRect, filter);

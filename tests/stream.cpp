@@ -73,6 +73,8 @@ int main() {
     rt_scene::InputScale scale;
     for (unsigned i=0;i<120;++i) scale.Update(true,false,20,60);
     assert(scale.Size(1920)==1560 && scale.Size(1080)==876);
+    for (unsigned i=0;i<96;++i) scale.Update(true,false,0,60);
+    assert(scale.Size(1920)==1560);
     for (unsigned i=0;i<24;++i) scale.Update(true,false,12,60);
     assert(scale.Size(1920)==1680);
     scale.Update(false,false,20,60);
