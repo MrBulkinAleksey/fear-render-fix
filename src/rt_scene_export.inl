@@ -2456,9 +2456,9 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
                     else mv.skin = RenderScene::Raw(cache.influences);
                 }
                 // Only a possible camera attachment needs a CPU distance check.
-                const bool near = distance <= 250.0*250.0;
-                const bool checkEye = near && (!update || payload % 6 == std::size_t(match) % 6);
-                if (!near) body.eyeAnchor = false;
+                const bool nearCamera = distance <= 250.0*250.0;
+                const bool checkEye = nearCamera && (!update || payload % 6 == std::size_t(match) % 6);
+                if (!nearCamera) body.eyeAnchor = false;
                 if ((!gpu || checkEye) && !rt_scene::PoseSkinned(mesh,bones,instance.boneRegisters,rtLink.positions)) continue;
                 if (checkEye) {
                     body.eyeAnchor = false;
