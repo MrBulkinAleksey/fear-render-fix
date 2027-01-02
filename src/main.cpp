@@ -4771,6 +4771,7 @@ struct RtLink {
         std::uint32_t diffuse = 0, emissive = 0;
         std::uint32_t ambient = 0;
         std::uint32_t specular = 0; // for the lamps' highlights at reflection hits
+        bool glass = false;
         bool operator==(const Material&) const = default;
     };
     struct MaterialRange {

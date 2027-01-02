@@ -3,6 +3,22 @@
 #include "renderer/residency.hpp"
 
 namespace rt_scene {
+struct InputScale {
+    unsigned level = 0, samples = 0;
+    double total = 0;
+    void Update(bool enabled, bool reset, double ms, unsigned fps) {
+        if (!enabled || reset || !fps) { *this = {}; return; }
+        total += ms*fps;
+        if (++samples < 24) return;
+        if (total > 1100.*samples && level<3) ++level;
+        else if (total < 930.*samples && level) --level;
+        samples = 0;
+        total = 0;
+    }
+    unsigned Size(unsigned full) const {
+        return !level || full<256 ? full : ((full*(16-level)/16) & ~1u);
+    }
+};
 struct StreamBudget {
     using Budget = RenderScene::UploadBudget;
     Budget units{}, data{};

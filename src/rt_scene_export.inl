@@ -1289,9 +1289,11 @@ const shader_bytecode::Metadata* RtAmbientMaterial(IDirect3DDevice9* device)
     const auto& metadata = LookupShader(shader);
     if ((metadata.diffuseSampler < 0 && metadata.emissiveSampler < 0) || !metadata.hash || metadata.depthEncodeRG ||
         metadata.inverseLightRadius >= 0 || metadata.fillLight ||
-        detail_texture::Glass(metadata.hash) || shader_bytecode::IsSkyMaterial(metadata)) return nullptr;
+        shader_bytecode::IsSkyMaterial(metadata)) return nullptr;
+    const bool glass = detail_texture::Glass(metadata.hash);
+    if (glass && (!(rtEffects & 512u) || !rtReflections)) return nullptr;
     DWORD blend = TRUE;
-    if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || blend) return nullptr;
+    if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || (blend && !glass)) return nullptr;
     IDirect3DSurface9* target = nullptr;
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return nullptr;
     const bool mainScene = target == live.backBuffer;
@@ -1407,6 +1409,7 @@ void RtSceneDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT
     if (!depthPass) {
         const auto [alphaTexture, alphaRef] = ReadRtCutout(device, materialShader->diffuseSampler);
         RtLink::Material material;
+        material.glass = detail_texture::Glass(materialShader->hash);
         if (rtBounce || rtReflections || rtLampLight || rtView == 4 || rtView == 5) {
             if (materialShader->diffuseSampler >= 0) material.diffuse = ReadRtTexture(device, materialShader->diffuseSampler);
             if (materialShader->emissiveSampler >= 0) material.emissive = ReadRtTexture(device, materialShader->emissiveSampler);
@@ -1992,7 +1995,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         std::uint32_t diffuseSlot = 0, panelSlot = 0;
         std::uint32_t ambientRgb8 = 0x00888888u;
         float emissiveStrength = 0.0f;
-        bool cutout = false;
+        bool cutout = false, glass = false;
         bool emissive = false;
     };
 
@@ -2183,6 +2186,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         mat.diffuseSlot = colorSlot;
         mat.cutout = instance.alphaTexture && colorSlot;
         mat.emissive = useEmissiveMap && colorSlot;
+        mat.glass = (rtEffects & 512u) && material.glass && !mat.emissive && !mat.cutout;
         if (mat.emissive) mat.emissiveStrength = materialEmission;
 
         bool screenGlow = false;
@@ -2333,7 +2337,10 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
             (mat.emissive ? RenderScene::InstanceFlags::Emissive : 0u);
         dst.AlbedoRgb8 = mat.ambientRgb8;
         dst.DiffuseTextureSlot = mat.diffuseSlot;
-        dst.Surface = mat.cutout ? 0u : RenderScene::SurfaceFlags::Opaque;
+        dst.Surface = mat.cutout || mat.glass ? 0u : RenderScene::SurfaceFlags::Opaque;
+        // Only a known glass shader matched to actual depth geometry
+        // may transmit. Fences and foliage retain binary coverage.
+        if (mat.glass) dst.Flags |= RenderScene::InstanceFlags::ThinGlass;
         if (mat.cutout) considerCutout(instance, identityWorld);
         if (cameraHidden) dst.SetCameraVisible(false);
         if (mat.panelSlot && instCount >= RenderScene::MaxInstances) return;
@@ -2693,6 +2700,11 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     // DisableLampRadius (bit 3) + DisableSsrCoverage (bit 8): crisp point-lamp shadows for thin grates,
     // and skip the helper's coarse 8-step StaticScreenContact so foreground walls/weapons never bleed into DXR reflections.
     frame.Fx.Paint.DisabledQuality = 8u | 256u;
+    if (!(rtEffects & 512u)) frame.Fx.Paint.DisabledQuality |= 1u << 15;
+    if ((rtEffects & 64u) && cloudsEnabled && skyCloudsDrawnThisFrame) {
+        frame.CloudCover = -std::clamp(cloudCoverage*cloudOpacity,0.f,1.f);
+        frame.WaterTimeMs = static_cast<unsigned>(cloudFrameTime);
+    }
 
     namespace F = RenderScene::ReflectionFlags;
     // Keep the host preset as a floor. The helper allocates the remaining

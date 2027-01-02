@@ -98,7 +98,7 @@ struct FearInputPass {
     bool Decode(IDirect3DDevice9* dev, IDirect3DSurface9* source, IDirect3DTexture9* packedDepth,
         IDirect3DTexture9* objectMotion, IDirect3DTexture9* albedo,
         IDirect3DTexture9* spec, bool specSrgb, const fsr_live::Matrix& reproject, float zFromW, float zIntercept,
-        float clipScale, bool hasPrevious, UINT w, UINT h, UINT ow, UINT oh)
+        float clipScale, bool hasPrevious, UINT w, UINT h, UINT ow, UINT oh, UINT activeWidth, UINT activeHeight)
     {
         if (!Ensure(dev, w, h, ow, oh)) return false;
         D3DVIEWPORT9 prevVp{};
@@ -110,7 +110,7 @@ struct FearInputPass {
         IDirect3DSurface9* prevRt0 = nullptr;
         IDirect3DDevice9_GetRenderTarget(dev, 0, &prevRt0);
 
-        const D3DVIEWPORT9 vp{0, 0, w, h, 0, 1};
+        const D3DVIEWPORT9 vp{0, 0, activeWidth, activeHeight, 0, 1};
         original.SetRenderTarget(dev, 0, colorF16Surface);
         original.SetRenderTarget(dev, 1, depthR32Surface);
         original.SetRenderTarget(dev, 2, motionRG16Surface);
@@ -168,7 +168,10 @@ struct FearInputPass {
         constants[27] = specSrgb ? 1.f : 0.f;
         IDirect3DDevice9_SetPixelShaderConstantF(dev, 0, constants, 7);
 
-        const HRESULT hr = DrawFullscreenQuad(dev, w, h);
+        // The quad covers the active rectangle while UVs and object motion
+        // still describe the entire source. Never interpolate packed depth.
+        if (activeWidth < w) IDirect3DDevice9_SetSamplerState(dev,0,D3DSAMP_MINFILTER,D3DTEXF_LINEAR);
+        const HRESULT hr = DrawFullscreenQuad(dev, activeWidth, activeHeight);
 
         original.SetRenderTarget(dev, 1, nullptr);
         original.SetRenderTarget(dev, 2, nullptr);

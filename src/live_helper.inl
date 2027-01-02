@@ -15,6 +15,8 @@ void LiveFail(const char* stage, const char* reason, long code, const char* mess
 }
 
 bool helperConfiguredNr = false;
+bool helperDynamicInput = false;
+rt_scene::InputScale inputScale;
 bool helperAttemptedNr = false;
 bool helperConfiguredFg = false;
 bool helperAttemptedFg = false;
@@ -112,6 +114,9 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
 
         const bool wantDxr = shared.DXRAvailable != 0 && UniversalRtRequested() && EnsureUniversalRtScene();
         const bool wantFg = live.fgEnabled && shared.FrameGenerationAvailable != 0;
+        // DXR reflection copies are sampled by the host at the original
+        // resolution. Never expose a smaller rectangle to those consumers.
+        helperDynamicInput = backend == P::Backend::FSR && !wantDxr;
         shared.ConfigureBackend = backend;
         shared.Width = live.width;
         shared.Height = live.height;
@@ -120,6 +125,7 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         shared.MaxWidth = live.width;
         shared.MaxHeight = live.height;
         shared.Flags = P::ConfigureFlags::HighDynamicRange |
+            (helperDynamicInput ? P::ConfigureFlags::DynamicResolution : 0u) |
             P::ConfigureFlags::OptionalReactive | P::ConfigureFlags::PackedSurfaceGuides |
             (rtEnhancedInputs ? P::ConfigureFlags::EnhancedInputs | P::ConfigureFlags::ColorReactivity : 0u) |
             (rtEnhancedInputs && rtMotionRepair ? P::ConfigureFlags::MotionRepair : 0u) |
@@ -148,6 +154,7 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         }
         live.reset = true;
         live.hasPreviousCamera = false;
+        helperDynamicInput = helperDynamicInput && (shared.Flags & P::ConfigureFlags::DynamicResolution);
         helperConfiguredNr = (shared.Flags & P::ConfigureFlags::NeuralRendering) != 0;
         helperAttemptedNr = true;
         helperConfiguredFg = (shared.Flags & P::ConfigureFlags::FrameGeneration) != 0;
@@ -373,6 +380,11 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
         ? double(start.QuadPart - live.lastEvaluate.QuadPart) * 1000.0 / double(live.frequency.QuadPart) : 0.0;
     const auto timing = RenderScene::ResolveTemporalTiming(float(sinceLast),
         pendingReset || !live.hasPreviousCamera || !fsr_live::CanReproject(camera, live.previousCamera));
+    const unsigned previousScale = inputScale.level;
+    inputScale.Update(helperDynamicInput && (rtEffects & 128u),timing.reset,sinceLast,rtTargetFps);
+    const UINT activeWidth = inputScale.Size(live.width), activeHeight = inputScale.Size(live.height);
+    if (previousScale != inputScale.level)
+        Log("status stage=fsr-active input=%ux%u allocation=%ux%u",activeWidth,activeHeight,live.width,live.height);
     const bool reset = timing.reset;
     const fsr_live::Matrix reproject = reset ? fsr_live::Matrix{} :
         fsr_live::Multiply(live.previousCamera.viewProjection, fsr_live::Inverse(camera.viewProjection));
@@ -387,7 +399,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
     if (!fearInputPass.Decode(device, source, SceneDepth(), objectMotion, albedo, spec,
             gbufferTargets.specularSrgb, reproject,
             static_cast<float>(camera.zFromW), static_cast<float>(camera.zIntercept), static_cast<float>(clipScale),
-            !reset, live.width, live.height, outputWidth, outputHeight))
+            !reset, live.width, live.height, outputWidth, outputHeight, activeWidth, activeHeight))
         return;
 
     IDirect3DTexture9* rtNormTex = nullptr;
@@ -421,12 +433,12 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
     live.lastEvaluate = start;
     shared.WaitValue = value;
     shared.SignalValue = value;
-    shared.RenderWidth = live.width;
-    shared.RenderHeight = live.height;
-    shared.JitterX = live.jitterPixels[0];
-    shared.JitterY = live.jitterPixels[1];
-    shared.MotionScaleX = static_cast<float>(live.width);
-    shared.MotionScaleY = static_cast<float>(live.height);
+    shared.RenderWidth = activeWidth;
+    shared.RenderHeight = activeHeight;
+    shared.JitterX = live.jitterPixels[0] * float(activeWidth)/float(live.width);
+    shared.JitterY = live.jitterPixels[1] * float(activeHeight)/float(live.height);
+    shared.MotionScaleX = float(activeWidth);
+    shared.MotionScaleY = float(activeHeight);
     shared.CameraNear = static_cast<float>(camera.nearPlane * 0.01);
     shared.CameraFar = static_cast<float>((camera.farPlane > 0 ? camera.farPlane : 10000.0) * 0.01);
     shared.CameraFovY = static_cast<float>(camera.verticalFov);

@@ -6,6 +6,13 @@ int main() {
         assert(ResolveTemporalTiming(t,false).reset);
     assert(!ResolveTemporalTiming(249.f,false).reset);
     assert(ResolveTemporalTiming(16.f,true).reset);
+    rt_scene::InputScale scale;
+    for (unsigned i=0;i<120;++i) scale.Update(true,false,20,60);
+    assert(scale.Size(1920)==1560 && scale.Size(1080)==876);
+    for (unsigned i=0;i<24;++i) scale.Update(true,false,12,60);
+    assert(scale.Size(1920)==1680);
+    scale.Update(false,false,20,60);
+    assert(scale.Size(1920)==1920);
     rt_scene::StreamBudget b;
     b.Begin(16,60,false);
     Geometry g{1,1000,3000,0,0};
