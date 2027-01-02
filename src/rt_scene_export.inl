@@ -2025,7 +2025,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     });
     auto& uploads = rtUniversal.uploads;
     using Lane = RenderScene::UploadBudget;
-    uploads.Begin(frameMs, rtTargetFps, historyValid);
+    const auto blasUs = packet.SeenSerial == rtUniversal.serial ? packet.BlasGpuUs : 0u;
+    uploads.Begin(frameMs, rtTargetFps, historyValid, blasUs);
     std::size_t geomCursor = 0;
     std::uint32_t newMeshes = 0;
     std::uint32_t instCount = 0;
@@ -2825,8 +2826,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     rtUniversal.prevJitter[1] = currentJitter[1];
     if (frame.FrameIndex - rtUniversal.lastLoggedFrame >= 300) {
         rtUniversal.lastLoggedFrame = frame.FrameIndex;
-        Log("status stage=dxr-stream capacity=%u mesh_bytes=%u deferred=%u packet_bytes=%u",
-            unsigned(uploads.capacity),unsigned(uploads.bytes),uploads.deferred,unsigned(geomCursor));
+        Log("status stage=dxr-stream capacity=%u mesh_bytes=%u deferred=%u packet_bytes=%u blas_us=%u",
+            unsigned(uploads.capacity),unsigned(uploads.bytes),uploads.deferred,unsigned(geomCursor),blasUs);
         // BuiltInstances is the reply to the preceding Evaluate.
         Log("status stage=dxr-universal frame=%u epoch=%u result=%u instances=%u built=%u resident=%u lights=%u new_meshes=%u dxr_us=%u flags=0x%08X "
             "resubmitted=%u unconfirmed=%u texture_slots=%zu black_diffuse=%u missing_diffuse=%u lit_panels=%u "

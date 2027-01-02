@@ -11,10 +11,13 @@ struct StreamBudget {
 
     // Reserve room for actors, props and world geometry in both dimensions.
     // Palette updates bypass admission and still obey the hard packet limit.
-    void Begin(double ms, unsigned fps, bool continuous) {
+    void Begin(double ms, unsigned fps, bool continuous, unsigned blasUs=0) {
+        // Last retired sample may trail submission by several frames.
+        // Leave headroom for rasterization and screen effects.
+        const double load = double(blasUs)*fps/1.e6;
         if (!continuous) capacity = 64;
-        else if (bytes && ms*fps > 1150.) capacity = std::max<size_t>(32,capacity*3/4);
-        else if (deferred && ms*fps < 1050.) capacity = std::min<size_t>(128,capacity+4);
+        else if (bytes && (ms*fps > 1150. || load > 0.18)) capacity = std::max<size_t>(32,capacity*3/4);
+        else if (deferred && ms*fps < 1050. && load < 0.10) capacity = std::min<size_t>(128,capacity+4);
         bytes = deferred = 0;
         units.Begin(capacity);
         data.Begin(std::min<size_t>(RenderScene::GeometryCapacity,capacity*49152));

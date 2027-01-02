@@ -14,6 +14,12 @@ int main() {
     assert(b.Admit(UploadBudget::World,g));
     b.Begin(33,60,true);
     assert(b.capacity==48);
+    assert(b.Admit(UploadBudget::Actor,g));
+    b.Begin(12,60,true,3500);
+    assert(b.capacity==36);
+    b.deferred=1;
+    b.Begin(12,60,true,500);
+    assert(b.capacity==40);
     g.Vertices=300000;
     assert(b.Admit(UploadBudget::World,g));
     assert(!b.Admit(UploadBudget::World,g));
