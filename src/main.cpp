@@ -206,7 +206,7 @@ bool rtGpuSkinning = true, rtAdaptiveGI = true;
 float rtVolumeDensity = 0.001f;
 bool rtCharacters = true; // [RayTracing] Characters: characters and bodies in the traced scene
 rt_scene::StaticMarks rtMarks;
-bool rtSurfaceMarks=false;
+bool rtSurfaceMarks=false, rtSmokeTiming=false;
 bool rtSmoke = true, rtSmokeGpu = false, rtFlashParticles = false;
 std::array<rt_scene::ScatteringArea,16> scatteringAreas{};
 unsigned smokeParticles = 0;
@@ -5374,6 +5374,7 @@ DWORD WINAPI Initialize(void* self)
                 std::swscanf(spec,L"%f %f %f %f %f %f",&area.x,&area.y,&area.z,&area.radius,&area.gain,&area.limit)!=6)
                 area={};
         }
+        rtSmokeTiming = GetPrivateProfileIntW(L"RayTracing", L"SmokeTiming", 0, path) != 0;
         rtSmokeGpu = GetPrivateProfileIntW(L"RayTracing", L"SmokeGpu", 0, path) != 0;
         rtSmoke = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"VolumetricSmoke", 1, path) != 0;
         lstrcpynW(rtSettingsPath, path, MAX_PATH);

@@ -1,5 +1,68 @@
 // Included inside smoke::plume. Render slices into an 8x4 atlas. No volume
 // readback or locking, and no new resources on the ordinary sprite path.
+// One outstanding sample. Poll only on a later plume, without a flush.
+// Segment intervals include the associated target and sampler changes.
+struct SmokeTiming {
+    IDirect3DQuery9* stamps[5]{};
+    IDirect3DQuery9 *frequency{}, *disjoint{};
+    unsigned cooldown{};
+    bool pending{},recording{},invalid{},disabled{};
+    double cpuUs{};
+    void Release() {
+        for (auto* q:stamps) if (q) IDirect3DQuery9_Release(q);
+        if (frequency) IDirect3DQuery9_Release(frequency);
+        if (disjoint) IDirect3DQuery9_Release(disjoint);
+        *this={};
+    }
+    void Poll() {
+        UINT64 t[5]{},hz=0;
+        BOOL bad=TRUE;
+        if (IDirect3DQuery9_GetData(disjoint,&bad,sizeof(bad),0)!=S_OK ||
+            IDirect3DQuery9_GetData(frequency,&hz,sizeof(hz),0)!=S_OK) return;
+        for (unsigned i=0;i<5;i++)
+            if (IDirect3DQuery9_GetData(stamps[i],&t[i],sizeof(t[i]),0)!=S_OK) return;
+        pending=false;
+        if (bad || !hz) return;
+        double us[4]{};
+        for (int i=0;i<4;i++) {
+            if (t[i+1]<t[i]) return;
+            us[i]=1.e6*double(t[i+1]-t[i])/double(hz);
+        }
+        Log("status stage=smoke-time prepare_cpu_us=%.2f deposit_us=%.2f light_us=%.2f half_us=%.2f resolve_us=%.2f",
+            cpuUs,us[0],us[1],us[2],us[3]);
+    }
+    void Stamp(unsigned i) {
+        if (recording && FAILED(IDirect3DQuery9_Issue(stamps[i],D3DISSUE_END))) invalid=true;
+    }
+    void Begin(LARGE_INTEGER start) {
+        if (!rtSmokeTiming || disabled || !live.frequency.QuadPart) return;
+        LARGE_INTEGER end{};
+        QueryPerformanceCounter(&end);
+        if (pending) Poll();
+        if (pending || dynamicScene.measuring) return;
+        if (cooldown) { --cooldown; return; }
+        cooldown=59;
+        if (!frequency) {
+            bool ok=SUCCEEDED(IDirect3DDevice9_CreateQuery(owner,D3DQUERYTYPE_TIMESTAMPFREQ,&frequency)) &&
+                    SUCCEEDED(IDirect3DDevice9_CreateQuery(owner,D3DQUERYTYPE_TIMESTAMPDISJOINT,&disjoint));
+            for (auto& q:stamps) ok=ok && SUCCEEDED(IDirect3DDevice9_CreateQuery(owner,D3DQUERYTYPE_TIMESTAMP,&q));
+            if (!ok) { Release(); disabled=true; return; }
+        }
+        cpuUs=1.e6*double(end.QuadPart-start.QuadPart)/double(live.frequency.QuadPart);
+        recording=SUCCEEDED(IDirect3DQuery9_Issue(disjoint,D3DISSUE_BEGIN));
+        invalid=false;
+        Stamp(0);
+    }
+    void End(bool ok) {
+        if (!recording) return;
+        Stamp(4);
+        const auto freq=IDirect3DQuery9_Issue(frequency,D3DISSUE_END);
+        const auto end=IDirect3DQuery9_Issue(disjoint,D3DISSUE_END);
+        recording=false;
+        pending=ok && !invalid && SUCCEEDED(freq) && SUCCEEDED(end);
+    }
+} timings;
+
 struct GpuVolume {
     IDirect3DTexture9* image[4]{};
     IDirect3DSurface9* target[4]{};
@@ -13,6 +76,7 @@ struct GpuVolume {
     std::vector<SliceVertex> slices;
     std::vector<WORD> indices;
     void Release() {
+        timings.Release();
         for (auto& p : program) { if (p) IDirect3DPixelShader9_Release(p); p=nullptr; }
         for (auto& p : target) { if (p) IDirect3DSurface9_Release(p); p=nullptr; }
         for (auto& p : image) { if (p) IDirect3DTexture9_Release(p); p=nullptr; }
@@ -115,12 +179,14 @@ struct GpuVolume {
         if (SUCCEEDED(hr)) hr=IDirect3DDevice9_SetFVF(d,sliceFormat);
         if (SUCCEEDED(hr)) hr=original.DrawIndexedPrimitiveUP(d,D3DPT_TRIANGLELIST,0,UINT(slices.size()),
             UINT(slices.size()/2),indices.data(),D3DFMT_INDEX16,slices.data(),sizeof(SliceVertex));
+        timings.Stamp(1);
         set(D3DRS_ALPHABLENDENABLE,FALSE);
         begin(1,false);
         bind(3,0);
         if (SUCCEEDED(hr)) hr=IDirect3DDevice9_SetFVF(d,D3DFVF_XYZRHW|D3DFVF_TEX1);
         if (SUCCEEDED(hr)) hr=DrawFullscreenQuad(d,256,128);
         if (SUCCEEDED(hr)) hr=IDirect3DDevice9_SetFVF(d,Format);
+        timings.Stamp(2);
         begin(2,true);
         bind(3,1);
         Vertex quad[4];
@@ -128,6 +194,7 @@ struct GpuVolume {
         for (auto& v : quad) { v.x*=0.5f; v.y*=0.5f; }
         if (SUCCEEDED(hr)) hr=original.DrawPrimitiveUP(d,D3DPT_TRIANGLESTRIP,2,quad,sizeof(Vertex));
 
+        timings.Stamp(3);
         // D3D9 state blocks do not save render targets or depth surfaces.
         const HRESULT detach=original.SetRenderTarget(d,1,nullptr);
         const HRESULT restore=original.SetRenderTarget(d,0,scene);

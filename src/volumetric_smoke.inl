@@ -276,6 +276,8 @@ bool Render(IDirect3DDevice9* device, const fsr_live::Camera& camera, const Vec&
     DWORD srgb = 0, sampleSrgb = 0;
     IDirect3DDevice9_GetRenderState(device, D3DRS_SRGBWRITEENABLE, &srgb);
     IDirect3DDevice9_GetSamplerState(device, sampler, D3DSAMP_SRGBTEXTURE, &sampleSrgb);
+    LARGE_INTEGER prepareStart{};
+    if (rtSmokeTiming) QueryPerformanceCounter(&prepareStart);
     plume::Pass pass{};
     const bool volume = plume::Prepare(pass, camera);
     // The volume marches shadows through the unattenuated field. Retain the
@@ -304,6 +306,7 @@ bool Render(IDirect3DDevice9* device, const fsr_live::Camera& camera, const Vec&
         mass+=puff.alpha;
     }
     for (float& channel : profile) channel/=std::max(0.001f,mass);
+    if (volume && pass.useGpu) plume::timings.Begin(prepareStart);
     HRESULT hr = IDirect3DDevice9_SetVertexShader(device, nullptr);
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetFVF(device, Format);
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetPixelShader(device, volume ? plume::shader : shader);
@@ -343,6 +346,7 @@ bool Render(IDirect3DDevice9* device, const fsr_live::Camera& camera, const Vec&
         else hr = original.DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, UINT(triangles.size()/3),
             triangles.data(), sizeof(Vertex));
     }
+    if (volume && pass.useGpu) plume::timings.End(SUCCEEDED(hr));
     IDirect3DStateBlock9_Apply(state);
     if (FAILED(hr)) {
         static bool warned = false;
