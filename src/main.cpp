@@ -36,6 +36,7 @@
 #include "rt_link.hpp"
 #include "rt_color.hpp"
 #include "rt_scene.hpp"
+#include "rt_skin.hpp"
 #include "screen_reflections_bytecode.hpp"
 #include "shader_bytecode.hpp"
 #include "skin_scatter_bytecode.hpp"
@@ -194,6 +195,7 @@ bool rtTiles = true, rtEnhancedInputs = true;
 float rtSkySeconds = 0;
 wchar_t rtSettingsPath[MAX_PATH]{};
 std::uint32_t rtSkip = 0; // live rt-skip: trace parts left out for a cost measurement
+bool rtGpuSkinning = true;
 bool rtCharacters = true; // [RayTracing] Characters: characters and bodies in the traced scene
 bool rtSmoke = true;
 unsigned smokeParticles = 0;
@@ -4823,6 +4825,7 @@ struct RtLink {
         std::uint64_t lastDepthFrame = 0;          // the prop frame it was last drawn in (PropDepth's numbering)
         std::vector<float> bones;                  // its last bones, to see it at rest
         unsigned still = 0, missed = 0;
+        bool gpuPose = false, skinUv = false;
         bool posedStill = false;                   // the pose sent last was a resting one
         bool eyeAnchor = false;                    // the latest vertices reached the eye
         bool own = false;                          // this piece belongs to the player
@@ -4832,6 +4835,9 @@ struct RtLink {
     unsigned skinKept = 0;
     struct SkinMesh {
         rt_scene::SkinnedMesh mesh;
+        std::vector<std::uint32_t> influences;
+        std::uint32_t boneCount = 0;
+        bool compatible = false;
         std::vector<std::uint64_t> idlePoseKeys;
     };
     std::unordered_map<std::uint64_t, SkinMesh> skinMeshes; // by geometry key
@@ -5302,6 +5308,7 @@ DWORD WINAPI Initialize(void* self)
         rtReflections = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Reflections", 0, path) != 0;
         rtLampShadows = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampShadows", 0, path) != 0;
         rtLampLight = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampLight", 0, path) != 0;
+        rtGpuSkinning = GetPrivateProfileIntW(L"RayTracing", L"GpuSkinning", 1, path) != 0;
         rtCharacters = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Characters", 1, path) != 0;
         rtSmoke = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"VolumetricSmoke", 1, path) != 0;
         lstrcpynW(rtSettingsPath, path, MAX_PATH);
