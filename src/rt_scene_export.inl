@@ -2804,6 +2804,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         }
         dst.Flags = RenderScene::LightFlags::FixedSource | RenderScene::LightFlags::OccludeFill;
         dst.Pad[0] = housingRadius[i];
+        if ((rtEffects & 32u) && rtReflections && (housingRadius[i]>0.f || src.type==rt_link::Spot))
+            dst.Flags |= RenderScene::LightFlags::Lamp;
         // Emergency selects the helper's per-pixel FlashShadow resolve. It
         // excludes this lamp from the filtered pass, avoiding double shadows.
         if (&src == cutoutLamp) dst.Flags |= RenderScene::LightFlags::Emergency;

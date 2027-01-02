@@ -80,8 +80,9 @@ void GraphicsMenu(IDirect3DDevice9* device)
                 label(15, y, names[i], RGB(235, 239, 248));
                 const wchar_t* value = i == 0 ? presets[rtQuality] : i == 1 ? budget :
                     (rtEffects & (1u << (i - 2))) ? L"On" : L"Off";
-                if (i == 9 && (!LiveActive() || !helperDynamicInput)) value = L"FSR, no DXR";
-                if ((i == 8 || i == 11) && (!LiveActive() || !rtReflections)) value = L"Needs RT refl.";
+                if (i == 9 && (!LiveActive() || !dynamicAvailable)) value = L"FSR, no DXR";
+                else if (i == 9 && (rtEffects & 128u) && !helperDynamicInput) value = L"Unavailable";
+                if ((i == 7 || i == 8 || i == 11) && (!LiveActive() || !rtReflections)) value = L"Needs RT refl.";
                 if (i == 8 && !cloudsEnabled) value = L"Needs clouds";
                 if (i == generationRow) value = !live.fgEnabled ? L"Off" :
                     helperConfiguredFg ? L"On" : helperAttemptedFg ? L"Unavailable" : L"Requested";

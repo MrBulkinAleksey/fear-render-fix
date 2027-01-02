@@ -15,7 +15,7 @@ void LiveFail(const char* stage, const char* reason, long code, const char* mess
 }
 
 bool helperConfiguredNr = false;
-bool helperDynamicInput = false;
+bool helperDynamicInput = false, dynamicAvailable = false, requestedDynamic = false;
 rt_scene::InputScale inputScale;
 bool helperAttemptedNr = false;
 bool helperConfiguredFg = false;
@@ -99,11 +99,12 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
             live.universalHelper.shared->DXRAvailable, live.universalHelper.shared->FrameGenerationAvailable,
             live.universalHelper.Message());
     }
+    const bool wantDynamic = (rtEffects & 128u)!=0;
     const bool needNrReconfigure = (live.nrEnabled != helperConfiguredNr) && !helperAttemptedNr;
     const bool needFgReconfigure = (live.fgEnabled != helperConfiguredFg) && !helperAttemptedFg;
     if (live.bridge->Width() != live.width || live.bridge->Height() != live.height ||
         live.bridge->OutputWidth() != outputWidth || live.bridge->OutputHeight() != outputHeight ||
-        needNrReconfigure || needFgReconfigure) {
+        needNrReconfigure || needFgReconfigure || requestedDynamic!=wantDynamic) {
         auto& shared = *live.universalHelper.shared;
         namespace P = UpscalerProtocol;
         P::Backend backend = P::Backend::FSR;
@@ -116,7 +117,9 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         const bool wantFg = live.fgEnabled && shared.FrameGenerationAvailable != 0;
         // DXR reflection copies are sampled by the host at the original
         // resolution. Never expose a smaller rectangle to those consumers.
-        helperDynamicInput = backend == P::Backend::FSR && !wantDxr;
+        dynamicAvailable = backend == P::Backend::FSR && !wantDxr;
+        requestedDynamic = wantDynamic;
+        helperDynamicInput = wantDynamic && dynamicAvailable;
         shared.ConfigureBackend = backend;
         shared.Width = live.width;
         shared.Height = live.height;
@@ -445,6 +448,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
     shared.FrameTimeMs = timing.milliseconds;
     shared.Sharpness = live.sharpness;
     shared.Reset = reset ? 1u : 0u;
+    shared.GenerateReset = shared.Reset;
     shared.FrameId = ++live.frameId;
     shared.HasReactive = 0;
     shared.HasRtMaterial = 0;
@@ -462,7 +466,11 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
     RtCopied(rtReflOut != nullptr, false);
     IDirect3DSurface9* target = source;
     if (scaled && (FAILED(original.GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target)) || !target)) return;
-    fearInputPass.Encode(device, target, outputWidth, outputHeight, rtView == 5 ? rtReflOut : nullptr);
+    if (!fearInputPass.Encode(device,target,outputWidth,outputHeight,rtView==5 ? rtReflOut : nullptr)) {
+        if (scaled) IDirect3DSurface9_Release(target);
+        RtCopied(false,false);
+        return;
+    }
     liveHudLessSaved = false;
     if (live.fgEnabled && live.bridge->HasUniversalFg() && fearInputPass.EnsureFgSurfaces(device, outputWidth, outputHeight)) {
         liveHudLessSaved = SUCCEEDED(original.StretchRect(device, target, nullptr, fearInputPass.fgHudLessSurface, nullptr, D3DTEXF_NONE));
@@ -506,7 +514,9 @@ void LiveGenerateFrame(IDirect3DDevice9* device, const RECT* source, const RECT*
         shared.WaitValue = value;
         shared.SignalValue = value;
         shared.FrameId = live.frameId;
-        shared.GenerateReset = live.reset ? 1u : 0u;
+        // Preserve the reset acknowledged by Evaluate, including a helper
+        // timeout or camera cut. live.reset now belongs to the next frame.
+        shared.GenerateReset = (shared.GenerateReset || shared.Reset || live.reset) ? 1u : 0u;
         shared.MaxLuminance = 1000.0f;
         if (live.universalHelper.Call(UpscalerProtocol::Command::Generate, 5000)) {
             if (!live.bridge->WaitOnCpu() || live.bridge->FinishOutput()) {
