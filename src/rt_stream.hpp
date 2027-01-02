@@ -1,0 +1,41 @@
+#pragma once
+#include "renderer/frame_pacing.hpp"
+#include "renderer/residency.hpp"
+
+namespace rt_scene {
+struct StreamBudget {
+    using Budget = RenderScene::UploadBudget;
+    Budget units{}, data{};
+    size_t capacity = 64, bytes = 0;
+    unsigned deferred = 0;
+
+    // Reserve room for actors, props and world geometry in both dimensions.
+    // Palette updates bypass admission and still obey the hard packet limit.
+    void Begin(double ms, unsigned fps, bool continuous) {
+        if (!continuous) capacity = 64;
+        else if (bytes && ms*fps > 1150.) capacity = std::max<size_t>(32,capacity*3/4);
+        else if (deferred && ms*fps < 1050.) capacity = std::min<size_t>(128,capacity+4);
+        bytes = deferred = 0;
+        units.Begin(capacity);
+        data.Begin(std::min<size_t>(RenderScene::GeometryCapacity,capacity*49152));
+        units.remaining.fill(capacity);
+        data.remaining.fill(data.free);
+    }
+    void Release(Budget::Lane lane) {
+        units.remaining[lane] = data.remaining[lane] = 0;
+    }
+    bool Admit(Budget::Lane lane,const RenderScene::Geometry& g) {
+        const auto cost = Budget::MeshCost(lane==Budget::Actor,capacity,g.Indices);
+        const auto payload = size_t(sizeof(g)+RenderScene::GeometryPayload(g));
+        auto u=units, d=data;
+        if (!u.Admit(lane,cost) || !d.Admit(lane,payload)) {
+            // A legal mesh larger than a lane must eventually be sent alone.
+            if (bytes || payload>RenderScene::GeometryCapacity) { ++deferred; return false; }
+            d.free=0;
+        }
+        units=u; data=d;
+        bytes+=payload;
+        return true;
+    }
+};
+}

@@ -22,6 +22,7 @@
 #include "raytracing_scene_protocol.hpp"
 #include "renderer/writer.hpp"
 #include "renderer/ray_budget.hpp"
+#include "rt_stream.hpp"
 #include "fsr_camera.hpp"
 #include "gbuffer.hpp"
 #include "fsr_live_input.hpp"

@@ -21,6 +21,9 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      - name: Check stream budgets and frame gaps
+        run: g++ -std=c++20 -Wall -Wextra -Werror -Isrc -Iexternal/dx12-render-helper/include tests/stream.cpp -o /tmp/stream && /tmp/stream
+
       - name: Check GPU skinning data against CPU poses
         run: g++ -std=c++20 -Wall -Wextra -Werror -Isrc tests/rt_skin_test.cpp -o /tmp/skin && /tmp/skin
 

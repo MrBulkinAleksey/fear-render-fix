@@ -1703,6 +1703,7 @@ struct UniversalRtScene {
     std::unordered_map<std::uint64_t, MeshUse> meshes;
     std::unordered_set<std::uint64_t> invalidMeshes;
     std::uint32_t returnedMeshes = 0, unconfirmedMeshes = 0;
+    rt_scene::StreamBudget uploads;
     std::unordered_map<std::uint64_t, GeomBounds> geometryBounds;
     std::unordered_map<std::uint64_t, std::uint32_t> textureSlots;
     std::unordered_map<std::uint32_t, std::uint32_t> panelSlots;
@@ -1804,6 +1805,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     auto& store = buffer_census::store;
     if (const auto erasures = store.Erasures(); erasures != rtUniversal.erasures) {
         rtUniversal.erasures = erasures;
+        rtUniversal.hasPrevWorldToClip = false;
+        rtUniversal.uploads = {};
         ++rtUniversal.epoch;
         rtUniversal.meshes.clear();
         rtUniversal.invalidMeshes.clear();
@@ -2020,6 +2023,9 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         if (!entry.second.resident) ++rtUniversal.unconfirmedMeshes;
         return !entry.second.resident || entry.second.lastSerial != rtUniversal.serial;
     });
+    auto& uploads = rtUniversal.uploads;
+    using Lane = RenderScene::UploadBudget;
+    uploads.Begin(frameMs, rtTargetFps, historyValid);
     std::size_t geomCursor = 0;
     std::uint32_t newMeshes = 0;
     std::uint32_t instCount = 0;
@@ -2295,7 +2301,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
             mat.cutout = false;
             mat.emissive = false;
         }
-        if (!RenderScene::AppendGeometry(packet, geomCursor, g, mv)) return false;
+        if (!uploads.Admit(isLevel ? Lane::World : Lane::Rigid, g) ||
+            !RenderScene::AppendGeometry(packet, geomCursor, g, mv)) return false;
         if (knownGeometry) ++rtUniversal.returnedMeshes;
         ++newMeshes;
         return true;
@@ -2469,7 +2476,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
                         mv.uv = RenderScene::Raw(rtUniversal.packedUvs);
                     }
                 }
-                if (RenderScene::AppendGeometry(packet, geomCursor, g, mv)) {
+                if ((update || uploads.Admit(Lane::Actor,g)) &&
+                    RenderScene::AppendGeometry(packet, geomCursor, g, mv)) {
                     if (!update) {
                         ++newMeshes;
                         body.skinUv = (g.Flags & GF::HasUvs) != 0;
@@ -2592,19 +2600,31 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
             pushInstance(inst, key, propFlag, mat, false, false);
         }
     };
+    uploads.Release(Lane::Actor);
     placeProps(true);
     packet.DynamicCount = instCount;
-    for (const auto& [sourceKey, instance] : rtLink.level) {
-        auto exact = instance;
-        std::memset(exact.objectToWorld, 0, sizeof(exact.objectToWorld));
-        exact.objectToWorld[0][0] = exact.objectToWorld[1][1] = exact.objectToWorld[2][2] = 1.0f;
-        RtUseAmbientCutout(exact);
-        auto key = rt_scene::GeometryKey(exact);
-        if (key != sourceKey && rtLink.level.contains(key)) continue;
-        ResolvedMat mat{};
-        if (!ensureGeometry(exact, key, mat, true)) continue;
-        pushInstance(exact, key, RenderScene::InstanceFlags::StaticArchitecture, mat, true, false);
-    }
+    // Keep stable placement order within each band. Near walls get first
+    // claim on the world lane while a room streams in.
+    const auto placeWorld = [&](bool nearBand) {
+        for (const auto& [sourceKey, instance] : rtLink.level) {
+            const auto bounds = rtUniversal.geometryBounds.find(sourceKey);
+            const bool nearby = bounds != rtUniversal.geometryBounds.end() &&
+                distanceToBoxSq(bounds->second,eyeFear) < 1200.f*1200.f;
+            if (nearby != nearBand) continue;
+            auto exact = instance;
+            std::memset(exact.objectToWorld, 0, sizeof(exact.objectToWorld));
+            exact.objectToWorld[0][0] = exact.objectToWorld[1][1] = exact.objectToWorld[2][2] = 1.0f;
+            RtUseAmbientCutout(exact);
+            auto key = rt_scene::GeometryKey(exact);
+            if (key != sourceKey && rtLink.level.contains(key)) continue;
+            ResolvedMat mat{};
+            if (!ensureGeometry(exact, key, mat, true)) continue;
+            pushInstance(exact, key, RenderScene::InstanceFlags::StaticArchitecture, mat, true, false);
+        }
+    };
+    placeWorld(true);
+    placeWorld(false);
+    uploads.Release(Lane::World);
     placeProps(false);
 
     // Populate remaining FrameData fields
@@ -2805,6 +2825,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     rtUniversal.prevJitter[1] = currentJitter[1];
     if (frame.FrameIndex - rtUniversal.lastLoggedFrame >= 300) {
         rtUniversal.lastLoggedFrame = frame.FrameIndex;
+        Log("status stage=dxr-stream capacity=%u mesh_bytes=%u deferred=%u packet_bytes=%u",
+            unsigned(uploads.capacity),unsigned(uploads.bytes),uploads.deferred,unsigned(geomCursor));
         // BuiltInstances is the reply to the preceding Evaluate.
         Log("status stage=dxr-universal frame=%u epoch=%u result=%u instances=%u built=%u resident=%u lights=%u new_meshes=%u dxr_us=%u flags=0x%08X "
             "resubmitted=%u unconfirmed=%u texture_slots=%zu black_diffuse=%u missing_diffuse=%u lit_panels=%u "

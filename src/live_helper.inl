@@ -341,6 +341,10 @@ void ProbeGBuffer(IDirect3DDevice9* device)
 void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
 {
     live.evaluated = true;
+    // Keep a discontinuity pending on every early return, including failed
+    // camera recovery, decoding, submission or acquisition of the output.
+    const bool pendingReset = live.reset;
+    live.reset = true;
     ProbeGBuffer(device);
     if (!live.packedDepth || !live.cameraSeen) {
         ++(live.packedDepth ? live.noCamera : live.noDepth);
@@ -365,7 +369,11 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
     const double clipScale = double(live.clipDepthScale) / (256.0 * 65536.0);
     if (!std::isfinite(clipScale) || clipScale <= 0) return;
 
-    const bool reset = live.reset || !live.hasPreviousCamera || !fsr_live::CanReproject(camera, live.previousCamera);
+    const double sinceLast = live.lastEvaluate.QuadPart && live.frequency.QuadPart
+        ? double(start.QuadPart - live.lastEvaluate.QuadPart) * 1000.0 / double(live.frequency.QuadPart) : 0.0;
+    const auto timing = RenderScene::ResolveTemporalTiming(float(sinceLast),
+        pendingReset || !live.hasPreviousCamera || !fsr_live::CanReproject(camera, live.previousCamera));
+    const bool reset = timing.reset;
     const fsr_live::Matrix reproject = reset ? fsr_live::Matrix{} :
         fsr_live::Multiply(live.previousCamera.viewProjection, fsr_live::Inverse(camera.viewProjection));
     IDirect3DTexture9* objectMotion = motion.written && motion.texture && motion.width == live.width && motion.height == live.height
@@ -382,8 +390,6 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
             !reset, live.width, live.height, outputWidth, outputHeight))
         return;
 
-    const double sinceLast = live.lastEvaluate.QuadPart && live.frequency.QuadPart
-        ? double(start.QuadPart - live.lastEvaluate.QuadPart) * 1000.0 / double(live.frequency.QuadPart) : 0.0;
     IDirect3DTexture9* rtNormTex = nullptr;
     IDirect3DTexture9* rtSpecTex = nullptr;
     IDirect3DTexture9* rtDiffTex = nullptr;
@@ -424,7 +430,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
     shared.CameraNear = static_cast<float>(camera.nearPlane * 0.01);
     shared.CameraFar = static_cast<float>((camera.farPlane > 0 ? camera.farPlane : 10000.0) * 0.01);
     shared.CameraFovY = static_cast<float>(camera.verticalFov);
-    shared.FrameTimeMs = (sinceLast > 0 && sinceLast <= 250) ? static_cast<float>(sinceLast) : (1000.0f / 60.0f);
+    shared.FrameTimeMs = timing.milliseconds;
     shared.Sharpness = live.sharpness;
     shared.Reset = reset ? 1u : 0u;
     shared.FrameId = ++live.frameId;
