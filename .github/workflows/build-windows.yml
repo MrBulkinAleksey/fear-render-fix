@@ -41,6 +41,12 @@ jobs:
           key: build-${{ runner.os }}-zig-0.17.1-${{ hashFiles('build.sh') }}
           restore-keys: build-${{ runner.os }}-zig-0.17.1-
 
+      - name: Download this run's helper and shaders
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-inputs
+          path: ${{ runner.temp }}
+
       - name: Build and check the package
         env:
           GH_TOKEN: ${{ github.token }}
@@ -70,21 +76,26 @@ jobs:
           echo "$FEAR_INPUT_DECODE_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/FearInputDecode.pso"
           echo "$FEAR_INPUT_ENCODE_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/FearInputEncode.pso"
           echo "$FEAR_RT_GBUFFER_PACK_PSO_BASE64" | base64 --decode > "$RUNNER_TEMP/shaders/FearRtGbufferPack.pso"
-          gh release download latest -p fear-shaders.zip -p FEAR.Helper.zip -D "$RUNNER_TEMP"
+
           python3 -m zipfile -e "$RUNNER_TEMP/fear-shaders.zip" "$RUNNER_TEMP/fear-shaders"
           python3 -m zipfile -e "$RUNNER_TEMP/FEAR.Helper.zip" "$RUNNER_TEMP/fsr-replay"
           FEAR_INDIRECT_PSO="$RUNNER_TEMP/IndirectLight.pso" FEAR_SHADER_DIR="$RUNNER_TEMP/shaders" FEAR_GAME_SHADERS_DIR="$RUNNER_TEMP/fear-shaders" FEAR_FSR_REPLAY_DIR="$RUNNER_TEMP/fsr-replay" sh build.sh
           python3 -m zipfile -t dist/FEAR.RenderFix.zip
 
+      - name: Save playable package for this commit
+        uses: actions/upload-artifact@v4
+        with:
+          name: FEAR.RenderFix
+          path: dist/FEAR.RenderFix.zip
+          if-no-files-found: error
+
       - name: Publish the all-in-one Windows package to rolling latest release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view latest >/dev/null 2>&1 || gh release create latest --title "Latest CI build" --notes "Rolling build from main" --prerelease
           gh release upload latest dist/FEAR.RenderFix.zip --clobber
-          gh release delete-asset latest FEAR.Helper.zip -y || true
-          gh release delete-asset latest FEAR.FsrReplay.zip -y || true
-          gh release delete-asset latest fear-shaders.zip -y || true
 
   fsr-replay:
     outputs:
@@ -156,13 +167,15 @@ jobs:
           $fxZip = Join-Path $env:RUNNER_TEMP 'fear-shaders.zip'
           Compress-Archive -Path $fxOutRoot -DestinationPath $fxZip -CompressionLevel Optimal -Force
 
-      - name: Publish the FSR replay and shaders to rolling latest release
+      - name: Stage per-run Windows artifacts
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release view latest 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create latest --title "Latest CI build" --notes "Rolling build from main" --prerelease
-          }
-          gh release upload latest dist/FEAR.Helper.zip "$env:RUNNER_TEMP/fear-shaders.zip" --clobber
+        run: Copy-Item "$env:RUNNER_TEMP/fear-shaders.zip" dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-inputs
+          path: |
+            dist/FEAR.Helper.zip
+            dist/fear-shaders.zip
+          if-no-files-found: error
+          retention-days: 1

@@ -1705,6 +1705,9 @@ void RtSceneEndFrame()
 // via the pure right-handed rotation + uniform scale R = 0.01 * RotX(+90 deg):
 //   (x, y, z)_FEAR -> (0.01 * x, -0.01 * z, 0.01 * y)_helper
 struct UniversalRtScene {
+    RenderScene::RayBudget budget{};
+    RenderScene::TimingWindow intervals{};
+    bool autoBudget = false;
     HANDLE mapping = nullptr;
     RayTracingSceneProtocol::Shared* packet = nullptr;
     std::uint32_t serial = 0;
@@ -1801,7 +1804,7 @@ IDirect3DTexture9* RtReflectionTargetForFrame(IDirect3DDevice9* device, bool wan
     return copy.texture;
 }
 
-void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool hasDiffuseGuide, bool hasReflectionTarget)
+void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool hasDiffuseGuide, bool hasReflectionTarget, double frameMs)
 {
     if (!EnsureUniversalRtScene()) return;
     auto& packet = *rtUniversal.packet;
@@ -2617,17 +2620,40 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     frame.BlasBudgetMiB = 512u;
     frame.SceneEpoch = rtUniversal.epoch;
     frame.NightEmission = 1.0f;
-    frame.TargetMs = 10.0f;
+    // Use rendered frame intervals, never the number of generated presents.
+    // The completed DXR interval belongs to an earlier submission.
+    auto& budget = rtUniversal.budget;
+    auto& intervals = rtUniversal.intervals;
+    if (rtBudget || !rtUniversal.autoBudget || !historyValid || frameMs >= 150.0 || rtView) {
+        intervals = {};
+        budget.Reset(int(rtTargetFps));
+    } else if (packet.Result == RenderScene::Status::Ready && packet.SeenSerial == rtUniversal.serial &&
+               intervals.Add(frameMs)) {
+        budget.gpu.Add(packet.DxrGpuUs * 0.001);
+        if (intervals.samples >= 30) {
+            if (budget.gpu.samples >= 15) budget.Update(int(rtTargetFps), intervals.Trimmed(), true);
+            else budget.ClearWindow();
+            intervals = {};
+        }
+    }
+    rtUniversal.autoBudget = !rtBudget;
+    frame.TargetMs = rtBudget ? float(rtBudget) : budget.targetMs;
     frame.InteriorFactor = 1.0f;
     // DisableLampRadius (bit 3) + DisableSsrCoverage (bit 8): crisp point-lamp shadows for thin grates,
     // and skip the helper's coarse 8-step StaticScreenContact so foreground walls/weapons never bleed into DXR reflections.
     frame.Fx.Paint.DisabledQuality = 8u | 256u;
 
     namespace F = RenderScene::ReflectionFlags;
-    std::uint32_t rtFlags = F::Enabled | F::Filter | F::Adaptive | F::Budget;
+    std::uint32_t rtFlags = F::Enabled | F::Filter | F::Budget;
+    if (rtEffects & 2u) rtFlags |= F::Adaptive;
     if (historyValid) rtFlags |= F::HistoryValid;
     if (hasDiffuseGuide) rtFlags |= F::HasDiffuse;
-    if (rtReflections && hasReflectionTarget) rtFlags |= F::Reflections;
+    if (rtReflections && hasReflectionTarget) {
+        rtFlags |= F::Reflections;
+        if (rtTiles) rtFlags |= F::Tiles;
+        if (rtFastReflections) rtFlags |= F::FastChecker;
+        if (rtEnhancedInputs) rtFlags |= F::EnhancedInputs;
+    }
     if (rtBounce) {
         rtFlags |= F::DiffuseGI;
         if (live_server::dxrNrdEnabled.load(std::memory_order_relaxed)) rtFlags |= F::NrdDiffuse;

@@ -1,7 +1,7 @@
 // Live helper lifecycle (FSR / DXR / Frame Generation / Neural Rendering IPC).
 bool EnsureUniversalRtScene();
 bool UniversalRtRequested();
-void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool hasDiffuseGuide, bool hasReflectionTarget);
+void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool hasDiffuseGuide, bool hasReflectionTarget, double frameMs);
 IDirect3DTexture9* RtReflectionTargetForFrame(IDirect3DDevice9* device, bool wanted, UINT width, UINT height);
 
 void LiveFail(const char* stage, const char* reason, long code, const char* message = "")
@@ -390,6 +390,8 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
             !reset, live.width, live.height, outputWidth, outputHeight))
         return;
 
+    const double sinceLast = live.lastEvaluate.QuadPart && live.frequency.QuadPart
+        ? double(start.QuadPart - live.lastEvaluate.QuadPart) * 1000.0 / double(live.frequency.QuadPart) : 0.0;
     IDirect3DTexture9* rtNormTex = nullptr;
     IDirect3DTexture9* rtSpecTex = nullptr;
     IDirect3DTexture9* rtDiffTex = nullptr;
@@ -404,7 +406,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
             if (live.bridge->HasUniversalRtDiffuse()) rtDiffTex = albedo;
             if (rtReflections && live.bridge->HasUniversalRtReflection())
                 rtReflOut = RtReflectionTargetForFrame(device, true, live.width, live.height);
-            RtWriteUniversalPacket(camera, reset, rtDiffTex != nullptr, rtReflOut != nullptr);
+            RtWriteUniversalPacket(camera, reset, rtDiffTex != nullptr, rtReflOut != nullptr, sinceLast);
         }
     }
 
@@ -418,8 +420,6 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     live.value = value;
 
     auto& shared = *live.universalHelper.shared;
-    const double sinceLast = live.lastEvaluate.QuadPart && live.frequency.QuadPart
-        ? double(start.QuadPart - live.lastEvaluate.QuadPart) * 1000.0 / double(live.frequency.QuadPart) : 0.0;
     live.lastEvaluate = start;
     shared.WaitValue = value;
     shared.SignalValue = value;

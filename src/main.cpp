@@ -21,6 +21,7 @@
 #include "dxvk_bridge.hpp"
 #include "raytracing_scene_protocol.hpp"
 #include "renderer/writer.hpp"
+#include "renderer/ray_budget.hpp"
 #include "fsr_camera.hpp"
 #include "gbuffer.hpp"
 #include "fsr_live_input.hpp"
@@ -188,7 +189,8 @@ bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
 // [RayTracing] FastReflections: on the reflections' full grid smooth receivers trace in a checkerboard, half of them a
 // frame, and with ScreenReflectionsBlur 0 those of roughness 0.75 and over (half faded out) one ray a 2x2 block
 bool rtFastReflections = true;
-unsigned rtQuality = 2, rtEffects = 3, rtBudget = 10;
+unsigned rtQuality = 2, rtEffects = 3, rtBudget = 10, rtTargetFps = 60;
+bool rtTiles = true, rtEnhancedInputs = true;
 float rtSkySeconds = 0;
 wchar_t rtSettingsPath[MAX_PATH]{};
 std::uint32_t rtSkip = 0; // live rt-skip: trace parts left out for a cost measurement
@@ -5304,8 +5306,14 @@ DWORD WINAPI Initialize(void* self)
         rtSmoke = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"VolumetricSmoke", 1, path) != 0;
         lstrcpynW(rtSettingsPath, path, MAX_PATH);
         rtQuality = std::min(3u, unsigned(GetPrivateProfileIntW(L"RayTracing", L"Quality", 2, path)));
-        rtEffects = GetPrivateProfileIntW(L"RayTracing", L"Effects", 3, path);
-        rtBudget = std::clamp(unsigned(GetPrivateProfileIntW(L"RayTracing", L"BudgetMs", 10, path)), 2u, 40u);
+        rtEffects = GetPrivateProfileIntW(L"RayTracing", L"Effects", 11, path);
+        live_server::dxrReservoirsEnabled.store((rtEffects & 8u) != 0, std::memory_order_relaxed);
+        rtBudget = std::min(unsigned(GetPrivateProfileIntW(L"RayTracing", L"BudgetMs", 10, path)), 40u);
+        if (rtBudget == 1) rtBudget = 2;
+        rtTargetFps = std::clamp(unsigned(GetPrivateProfileIntW(L"RayTracing", L"TargetFPS", 60, path)), 30u, 240u);
+        rtTiles = GetPrivateProfileIntW(L"RayTracing", L"ReflectionTiles", 1, path) != 0;
+        rtEnhancedInputs = GetPrivateProfileIntW(L"RayTracing", L"EnhancedInputs", 1, path) != 0;
+        live_server::dxrProbesEnabled.store((rtEffects & 4u) != 0, std::memory_order_relaxed);
         rtFastReflections = GetPrivateProfileIntW(L"RayTracing", L"FastReflections", 1, path) != 0;
         {
             wchar_t radius[32]{};

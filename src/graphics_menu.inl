@@ -29,9 +29,12 @@ void GraphicsMenu(IDirect3DDevice9* device)
     if (edge & 56) {
         const int change = (edge & 8) ? -1 : 1;
         if (selected == 0) rtQuality = unsigned(int(rtQuality) + change + 4) % 4;
-        else if (selected == 1) rtBudget = unsigned(std::clamp(int(rtBudget) + change, 2, 40));
+        else if (selected == 1) rtBudget = change < 0 && rtBudget <= 2 ? 0u :
+            unsigned(std::clamp(int(rtBudget) + change, 2, 40));
         else if (selected == smokeRow) rtSmoke = !rtSmoke;
         else rtEffects ^= 1u << (selected - 2);
+        if (selected == 4) live_server::dxrProbesEnabled.store((rtEffects & 4u) != 0, std::memory_order_relaxed);
+        if (selected == 5) live_server::dxrReservoirsEnabled.store((rtEffects & 8u) != 0, std::memory_order_relaxed);
         live.reset = true;
         wchar_t value[24]{};
         const unsigned setting = selected == 0 ? rtQuality : selected == 1 ? rtBudget :
@@ -66,7 +69,8 @@ void GraphicsMenu(IDirect3DDevice9* device)
             bar(41 + int(selected) * 24, 65 + int(selected) * 24, RGB(71, 48, 47));
             label(15, 13, L"F.E.A.R.   /   GRAPHICS", RGB(255, 133, 100));
             wchar_t budget[16]{};
-            std::swprintf(budget, std::size(budget), L"%u ms", rtBudget);
+            if (rtBudget) std::swprintf(budget, std::size(budget), L"%u ms", rtBudget);
+            else std::swprintf(budget, std::size(budget), L"Auto %u FPS", rtTargetFps);
             for (unsigned i = 0; i < rows; ++i) {
                 int y = 45 + int(i) * 24;
                 label(15, y, names[i], RGB(235, 239, 248));
