@@ -20,9 +20,13 @@ Each BMP is top-down and stores unmodified BGRA bytes. Shader variants can omit 
 
 ## Graphics menu and experimental rendering
 
-Install the plugin and FSR helper from the same package. Protocol 21 adds an optional interpolated frame and new settings. Press **Ctrl+Shift+F4** in the game. Use Up and Down to select a row, Left and Right to adjust it, and Esc to close. Changes are saved under `[RayTracing]` in the plugin INI. The menu does not pause gameplay.
+Install the plugin and FSR helper from the same package. Press **Ctrl+Shift+F4** in the game. Use Up and Down to select a row, Left and Right to adjust it, and Esc to close. Changes are saved under `[RayTracing]` in the plugin INI, except `[Helper] FrameGeneration`. The menu does not pause gameplay.
 
-The default Quality preset starts at the configured ray counts. Balanced halves them and Performance starts at one quarter, with a minimum of one ray per enabled effect. Ultra initially traces every smooth reflection pixel. Adaptive quality can reduce sampling and filtering as the combined DXR passes exceed `BudgetMs` (10 by default). This target excludes rasterization, FSR, presentation and CPU time. The helper logs the filtered pass times and current load.
+Quality starts at zero host pressure. Balanced and Performance set minimum pressure to 0.32 and 0.65 respectively. Ultra also disables the fast checkerboard request. Adaptive quality can reduce sampling and filtering as the combined DXR passes exceed `BudgetMs` (10 by default). This target excludes rasterization, FSR, presentation and CPU time. The helper logs the filtered pass times and current load. Use `BudgetMs = 0` for feedback from rendered frame intervals and retired DXR measurements at `TargetFPS` (30–240, default 60). Keep the adaptive quality bit enabled for feedback.
+
+`GpuSkinning = 1` sends bind geometry and quantized influences once per resident character mesh, then updates changed bone palettes. Unsupported weights fall back to CPU poses. Set it to 0 to compare the CPU path. On Linux, run `DXC=/path/to/dxc tests/test_gpu_skin.sh` with C++20 and Vulkan development files to check two poses on each compute device.
+
+`EnhancedInputs = 1` supplies reactivity in HDR alpha. `MotionRepair = 1` enables short-range image matching on marked skinned surfaces with missing motion. For a diagnostic view, disable frame generation, run FSR or DLSS and set `DX12_HELPER_MOTION_DEBUG=1` before launch. The [helper guide](https://github.com/MrBulkinAleksey/dx12-render-helper/blob/89da235/README.md) explains the colours and the log comparison tool.
 
 **Volumetric smoke** has its own `[RayTracing] VolumetricSmoke` switch, enabled by default with ray tracing and the live FSR pipeline. The game still animates its particles. For expanding streams of steam or smoke, each draw contributes its particles to a 32³ density and lighting grid. A ray through the grid integrates up to 32 samples before reaching the scene surface. Additional samples towards the dominant lamp and overhead estimate self-shadowing. Each stream has its own grid, so separate streams do not cast shadows on each other.
 
@@ -30,28 +34,27 @@ Other matching smoke and dust draws retain the four-sample pass per puff. Mixed 
 
 To compare in place, toggle the last row in **Ctrl+Shift+F4** or send `rt-smoke off` and `rt-smoke on` over the live connection. The menu saves the setting. The live command only changes the current session. In `live_status`, `rt_smoke_particles` counts replaced particles in the last frame. A count of zero means the primary image used the original effects.
 
-`Effects` is the sum of the enabled values. The default is 3. The other options are experimental and can be switched independently.
+`Effects` is the sum of the enabled values. The default is 11. Use 15 to include probes and 31 to include probes and lamp scattering. The other options are experimental and can be switched independently.
 
 | Value | Option | Scope |
 | ---: | --- | --- |
 | 1 | Light grid | Spatial lamp lists near the camera, with a full search outside the grid |
 | 2 | Adaptive quality | GPU timing feedback for AO, bounce, reflections and filtering |
-| 4 | Probe lighting | Blends the traced bounce with a moving grid of directional samples and depth moments |
+| 4 | Probe lighting | Uses three moving grids with directional samples and depth moments. Set AdaptiveGI to 0 for one grid and fixed GI sampling |
 | 8 | ReSTIR DI | Reuses extra lamps in nearby cells from the previous frame. The two strongest candidates retain their own shadow rays |
 | 16 | Volumetric light | Quarter-size scattering for local lights, including projected spots. Requires DXR reflections or lamp shadows |
 | 32 | Reflected lamps | Small analytic cores at light positions, clipped by scene geometry |
 | 64 | Reflected clouds | Approximate clouds on upward ray misses when the sky pass ran. Uses its coverage, wind and opacity with simpler noise |
 | 128 | Dynamic FSR input | Repacks the FSR input at 87.5% or 75% per axis under DXR load. Game targets stay fixed. The extra pass can cost more than it saves |
-| 256 | Frame generation | AMD interpolation in the helper. Requires active FSR upscaling with separate HUD, a larger output than the game resolution and no debug view |
 | 512 | Layered alpha | Up to three accepted alpha-masked surfaces per reflection ray. Glass absent from the traced scene keeps the original game path |
 
-Frame generation requires `[FSR] Upscale = 1` at startup. The plugin presents the intermediate image before the real frame and draws the current HUD on both. It skips the extra present on history resets, while the panel is open or when generation fails. This path uses the game's Present calls without a separate pacing thread. Compare frame intervals as well as FPS.
+Frame generation uses `[Helper] FrameGeneration` with a supported backend. The plugin presents the intermediate image before the real frame and draws the current HUD on both. It skips the extra present on history resets, while the panel is open or when generation fails. This path uses the game's Present calls without a separate pacing thread. Compare frame intervals as well as FPS.
 
 For visual comparisons, hold the camera still in a lamp-lit corridor, turn past a reflective floor, then walk between rooms. Look for changes in lamp brightness, old silhouettes and light bleeding through walls. Check a level transition and a resolution change with the same options. Motion correction follows skinned instance translation, so individual limbs can still leave trails.
 
 ## Build and package
 
-The **Build Windows package** GitHub Actions workflow runs `sh build.sh` on branch pushes, pull requests and manual runs. The Windows SDK runner compiles the DX9 lighting composite with fxc and passes its bytecode to the ASI build. For a cross-build, set `FEAR_INDIRECT_PSO` to that compiled `IndirectLight` ps_3_0 binary, or supply `fxc` on PATH. Download `FEAR.RenderDiagnostics.zip` from the run's **Artifacts** section.
+The **Build Windows package** GitHub Actions workflow runs `sh build.sh` on branch pushes, pull requests and manual runs. The Windows SDK runner compiles the DX9 lighting composite with fxc and passes its bytecode to the ASI build. For a cross-build, set `FEAR_INDIRECT_PSO` to that compiled `IndirectLight` ps_3_0 binary, or supply `fxc` on PATH. Download the `FEAR.RenderFix` artifact and extract the enclosed `FEAR.RenderFix.zip`.
 
 ## MCP tools
 

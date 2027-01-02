@@ -2396,6 +2396,10 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
             const std::size_t boneValues = std::size_t(instance.boneRegisters) * 4;
             const auto count = instance.boneRegisters / 3u;
             auto& cache = rtLink.skinMeshes[key];
+            // A permanent rejection of the CPU mesh survives a fresh pose ID.
+            // Stop retrying its topology until the level cache is reset.
+            if (rejected && !body.gpuPose) cache.cpuRejected = true;
+            if (cache.cpuRejected) continue;
             auto& mesh = cache.mesh;
             if (!mesh.valid && !mesh.indices.empty()) continue;
             if (!mesh.valid && !rt_scene::BuildSkinnedMesh(store, instance, mesh)) {
@@ -2670,14 +2674,19 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     frame.Fx.Paint.DisabledQuality = 8u | 256u;
 
     namespace F = RenderScene::ReflectionFlags;
-    std::uint32_t rtFlags = F::Enabled | F::Filter | F::Budget;
-    if (rtEffects & 2u) rtFlags |= F::Adaptive;
+    // Keep the host preset as a floor. The helper allocates the remaining
+    // budget across passes from completed GPU timings.
+    frame.EffectPressure = rtQuality == 0 ? 0.65f : rtQuality == 1 ? 0.32f : 0.f;
+    if (!(rtEffects & 1u)) frame.Fx.DisabledOptimizations |= RenderScene::PerfDisable::LightGrid;
+    if (!rtAdaptiveGI) frame.Fx.Paint.DisabledQuality |= 1u << 21;
+    std::uint32_t rtFlags = F::Enabled | F::Filter;
+    if (rtEffects & 2u) rtFlags |= F::Adaptive | F::Budget;
     if (historyValid) rtFlags |= F::HistoryValid;
     if (hasDiffuseGuide) rtFlags |= F::HasDiffuse;
     if (rtReflections && hasReflectionTarget) {
         rtFlags |= F::Reflections;
         if (rtTiles) rtFlags |= F::Tiles;
-        if (rtFastReflections) rtFlags |= F::FastChecker;
+        if (rtFastReflections && rtQuality < 3) rtFlags |= F::FastChecker;
         if (rtEnhancedInputs) rtFlags |= F::EnhancedInputs;
     }
     if (rtBounce) {

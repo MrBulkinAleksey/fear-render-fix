@@ -190,12 +190,12 @@ bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
 // [RayTracing] FastReflections: on the reflections' full grid smooth receivers trace in a checkerboard, half of them a
 // frame, and with ScreenReflectionsBlur 0 those of roughness 0.75 and over (half faded out) one ray a 2x2 block
 bool rtFastReflections = true;
-unsigned rtQuality = 2, rtEffects = 3, rtBudget = 10, rtTargetFps = 60;
+unsigned rtQuality = 2, rtEffects = 11, rtBudget = 10, rtTargetFps = 60;
 bool rtTiles = true, rtEnhancedInputs = true, rtMotionRepair = true;
 float rtSkySeconds = 0;
 wchar_t rtSettingsPath[MAX_PATH]{};
 std::uint32_t rtSkip = 0; // live rt-skip: trace parts left out for a cost measurement
-bool rtGpuSkinning = true;
+bool rtGpuSkinning = true, rtAdaptiveGI = true;
 float rtVolumeDensity = 0.001f;
 bool rtCharacters = true; // [RayTracing] Characters: characters and bodies in the traced scene
 bool rtSmoke = true;
@@ -4844,7 +4844,7 @@ struct RtLink {
         rt_scene::SkinnedMesh mesh;
         std::vector<std::uint32_t> influences;
         std::uint32_t boneCount = 0;
-        bool compatible = false;
+        bool compatible = false, cpuRejected = false;
         std::vector<std::uint64_t> idlePoseKeys;
     };
     std::unordered_map<std::uint64_t, SkinMesh> skinMeshes; // by geometry key
@@ -5316,6 +5316,7 @@ DWORD WINAPI Initialize(void* self)
         rtLampShadows = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampShadows", 0, path) != 0;
         rtLampLight = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampLight", 0, path) != 0;
         rtVolumeDensity = std::min(unsigned(GetPrivateProfileIntW(L"RayTracing", L"VolumeDensity", 1000, path)), 20000u)*0.000001f;
+        rtAdaptiveGI = GetPrivateProfileIntW(L"RayTracing", L"AdaptiveGI", 1, path) != 0;
         rtGpuSkinning = GetPrivateProfileIntW(L"RayTracing", L"GpuSkinning", 1, path) != 0;
         rtCharacters = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Characters", 1, path) != 0;
         rtSmoke = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"VolumetricSmoke", 1, path) != 0;
