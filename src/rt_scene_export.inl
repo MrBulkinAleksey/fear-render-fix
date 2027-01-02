@@ -1792,6 +1792,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
 {
     if (!EnsureUniversalRtScene()) return;
     auto& packet = *rtUniversal.packet;
+    dynamicScene.dxrMs=packet.DxrGpuUs*0.001;
     if (packet.Result == RenderScene::Status::Unsupported || packet.Result == RenderScene::Status::Failed) {
         if (!rtUniversal.loggedStatus) {
             rtUniversal.loggedStatus = true;

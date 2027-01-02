@@ -21,7 +21,7 @@ void GraphicsMenu(IDirect3DDevice9* device)
     constexpr const wchar_t* presets[] = {L"Performance", L"Balanced", L"Quality", L"Ultra"};
     constexpr const wchar_t* names[] = {L"Preset", L"DXR budget", L"Light grid", L"Adaptive quality",
         L"Probe lighting", L"ReSTIR DI", L"Volumetric light", L"Reflected lamps", L"Reflected clouds",
-        L"Dynamic FSR input", L"Frame generation", L"Layered alpha", L"Volumetric smoke"};
+        L"Dynamic FSR scene", L"Frame generation", L"Layered alpha", L"Volumetric smoke"};
     constexpr unsigned rows = std::size(names);
     constexpr unsigned smokeRow = rows - 1, generationRow = 10;
     if (edge & 2) selected = (selected + rows - 1) % rows;
@@ -80,7 +80,7 @@ void GraphicsMenu(IDirect3DDevice9* device)
                 label(15, y, names[i], RGB(235, 239, 248));
                 const wchar_t* value = i == 0 ? presets[rtQuality] : i == 1 ? budget :
                     (rtEffects & (1u << (i - 2))) ? L"On" : L"Off";
-                if (i == 9 && (!LiveActive() || !dynamicAvailable)) value = L"FSR, no DXR";
+                if (i == 9 && (!LiveActive() || !dynamicAvailable)) value = L"FSR + Upscale";
                 else if (i == 9 && (rtEffects & 128u) && !helperDynamicInput) value = L"Unavailable";
                 if ((i == 7 || i == 8 || i == 11) && (!LiveActive() || !rtReflections)) value = L"Needs RT refl.";
                 if (i == 8 && !cloudsEnabled) value = L"Needs clouds";

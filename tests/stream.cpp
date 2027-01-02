@@ -60,6 +60,17 @@ int main() {
     assert(scale.Size(1920)==1680);
     scale.Update(false,false,20,60);
     assert(scale.Size(1920)==1920);
+    rt_scene::SceneBudget scene;
+    for (int i=0;i<64;i++) scene.Observe(true,true,6,2,60);
+    assert(!scene.low);
+    for (int i=0;i<32;i++) scene.Observe(true,true,12,8,60);
+    assert(scene.low);
+    for (int i=0;i<96;i++) scene.Observe(true,true,4,0,60);
+    assert(scene.low);
+    for (int i=0;i<32;i++) scene.Observe(true,true,5,3,60);
+    assert(!scene.low);
+    for (int i=0;i<48;i++) scene.Observe(true,false,30,30,60);
+    assert(!scene.low);
     rt_scene::StreamBudget b;
     b.Begin(16,60,false);
     Geometry g{1,1000,3000,0,0};

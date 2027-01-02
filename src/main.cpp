@@ -539,8 +539,10 @@ bool ScaledParameters(IDirect3D9* d3d, UINT adapter, HWND focus, const D3DPRESEN
     return true;
 }
 
+#include "dynamic_scene.inl"
 void EndScale()
 {
+    dynamicScene.Release();
     for (auto** surface : {&scale.standIn, &scale.standInDepth, &scale.hudSurface, &scale.generated, &scale.savedFrame}) {
         if (*surface) IDirect3DSurface9_Release(*surface);
         *surface = nullptr;
@@ -712,6 +714,7 @@ void ScaleAfterCopy(IDirect3DDevice9* device, IDirect3DSurface9* source)
     IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, scissor);
     // When the game has another target bound, the layer takes the back buffer's place once the game binds it
     if (!bound) original.SetRenderTarget(device, 0, current);
+    else if (dynamicScene.reduced) { viewport.Width=scale.renderWidth; viewport.Height=scale.renderHeight; }
     IDirect3DSurface9_Release(current);
     IDirect3DDevice9_SetViewport(device, &viewport);
 }
@@ -1295,7 +1298,8 @@ HRESULT WINAPI ObserveRenderTarget(IDirect3DDevice9* device, DWORD slot, IDirect
 {
     UnbindMotion(device);
     // After the scene the game's back buffer is the HUD layer
-    if (slot == 0 && scale.hudPhase && device == scale.device && surface == scale.standIn) surface = scale.hudSurface;
+    if (dynamicScene.reduced) surface=dynamicScene.Map(device,surface,true);
+    else if (slot == 0 && scale.hudPhase && device == scale.device && surface == scale.standIn) surface = scale.hudSurface;
     const HRESULT result = original.SetRenderTarget(device, slot, surface);
     if (SUCCEEDED(result) && BeginObservation(device)) {
         RecordSurface(EventKind::RenderTarget, surface, slot);
@@ -1325,6 +1329,7 @@ IDirect3DSurface9* TextureSurface(IDirect3DBaseTexture9* texture)
 
 HRESULT WINAPI ObserveTexture(IDirect3DDevice9* device, DWORD slot, IDirect3DBaseTexture9* texture)
 {
+    texture=dynamicScene.Sample(device,texture);
     const HRESULT result = original.SetTexture(device, slot, texture);
     if (FAILED(result) || !texture || !BeginObservation(device)) return result;
 
@@ -1352,6 +1357,10 @@ HRESULT WINAPI ObserveCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, 
     IDirect3DSurface9* destination, const RECT* destinationRect, D3DTEXTUREFILTERTYPE filter)
 {
     UnbindMotion(device);
+    if (dynamicScene.reduced) {
+        source=dynamicScene.Map(device,source,false);
+        destination=dynamicScene.Map(device,destination,true);
+    }
     LiveBeforeCopy(device, source, sourceRect, destination);
     const HRESULT result = original.StretchRect(device, source, sourceRect, destination, destinationRect, filter);
     if (SUCCEEDED(result)) reflectionScene.Invalidate(destination);
@@ -2554,6 +2563,7 @@ bool LiveBackBuffer(IDirect3DDevice9* device)
     if (live.width) return true;
     if (live.backBufferChecked) return false;
     live.backBufferChecked = true;
+    if (LiveActive()) dynamicScene.Begin(device);
     UseShaderTable(device);
     IDirect3DSurface9* surface = nullptr;
     if (FAILED(IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &surface)) || !surface) return false;
@@ -4338,8 +4348,25 @@ HRESULT WINAPI ObservePresent(IDirect3DDevice9* device, const RECT* source, cons
     scale.intermediateReady = false;
     ScalePresent(device);
     GraphicsMenu(device);
+    dynamicScene.Finish();
+    const bool reliable=live.wroteOutput && !live.failed && !graphicsMenuOpen;
     FrameBoundary(device, true);
-    return original.Present(device, source, destination, window, dirtyRegion);
+    const HRESULT result=original.Present(device, source, destination, window, dirtyRegion);
+    if (SUCCEEDED(result) && scale.active && device==scale.device) {
+        const bool automatic=helperDynamicInput && (rtEffects&128u) && dynamicScene.available &&
+            !dynamicScene.failed && LiveActive();
+        sceneBudget.Observe(automatic,reliable,dynamicScene.rasterMs,dynamicScene.dxrMs,rtTargetFps);
+        if (dynamicScene.Select(device,sceneBudget.low)) {
+            live.reset=true;
+            live.hasPreviousCamera=false;
+            live.previousWroteOutput=false;
+            RtCopied(false,false);
+            ReleaseGBuffer();
+            ReleaseMotion();
+        }
+        dynamicScene.rasterMs=dynamicScene.dxrMs=0;
+    }
+    return result;
 }
 
 // Clear writes every bound render target: the motion target must not be one of them
@@ -5475,6 +5502,8 @@ DWORD WINAPI Initialize(void* self)
     const bool indexBuffers = InstallHook(table->CreateIndexBuffer, original.CreateIndexBuffer, ObserveCreateIndexBuffer);
     Log("status stage=buffer-census-hooks vertex=%d index=%d", vertexBuffers, indexBuffers);
     const bool present = InstallHook(table->Present, original.Present, ObservePresent);
+    dynamicScene.available=present && rt && texture && copy && backBuffer && reset &&
+        InstallHook(table->SetViewport,original.SetViewport,ObserveViewport);
     Log("status stage=hooks render_target=%d depth=%d texture=%d copy=%d present=%d endscene=%d",
         rt, depth, texture, copy, present, end);
     Log("status stage=draw-hooks draw=%d indexed=%d up=%d indexed_up=%d", draw, indexed, up, indexedUp);

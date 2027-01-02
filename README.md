@@ -45,7 +45,7 @@ To compare in place, toggle the last row in **Ctrl+Shift+F4** or send `rt-smoke 
 | 16 | Volumetric light | Quarter-size scattering for local lights, including projected spots. Requires DXR reflections or lamp shadows |
 | 32 | Reflected lamps | Small analytic cores at light positions, clipped by scene geometry |
 | 64 | Reflected clouds | Approximate clouds on upward ray misses when the sky pass ran. Uses its coverage, wind and opacity with simpler noise |
-| 128 | Dynamic FSR input | Repacks the FSR input at 87.5% or 75% per axis under DXR load. Game targets stay fixed. The extra pass can cost more than it saves |
+| 128 | Dynamic FSR scene | Experimental. With Upscale enabled and a larger output, switches scene targets between full and 87.5% per axis based on GPU timestamps and DXR time. Keeps HUD and output size. Check the log for dynamic-scene and verify post effects on your game version |
 | 512 | Layered alpha | Up to three accepted alpha-masked surfaces per reflection ray. Glass absent from the traced scene keeps the original game path |
 
 Frame generation uses `[Helper] FrameGeneration` with a supported backend. The plugin presents the intermediate image before the real frame and draws the current HUD on both. It skips the extra present on history resets, while the panel is open or when generation fails. This path uses the game's Present calls without a separate pacing thread. Compare frame intervals as well as FPS.

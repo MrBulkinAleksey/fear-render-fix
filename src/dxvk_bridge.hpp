@@ -389,6 +389,14 @@ public:
         const bool copyRtSpec = rtSpecularTex && uRtSpecular_.image && GetGameImage(rtSpecularTex, rtSpec);
         const bool copyRtDiff = rtDiffuseTex && uRtDiffuse_.image && GetGameImage(rtDiffuseTex, rtDiff);
         const bool copyRtRefl = rtReflectionOutTex && uRtReflection_.image && GetGameImage(rtReflectionOutTex, rtReflOut);
+        const auto activeW=color.info.extent.width, activeH=color.info.extent.height;
+        const auto compatible=[&](const GameImage& image) {
+            return image.info.extent.width==activeW && image.info.extent.height==activeH;
+        };
+        if (!activeW || !activeH || activeW>width_ || activeH>height_ || !compatible(depth) ||
+            !compatible(motion) || (copyRtNorm && !compatible(rtNorm)) || (copyRtSpec && !compatible(rtSpec)) ||
+            (copyRtDiff && !compatible(rtDiff)) || (copyRtRefl && !compatible(rtReflOut)))
+            return Fail("universal-render-extent");
 
         auto& slot = NextSlot();
         VkCommandBuffer inputs = slot.inputs;
@@ -413,7 +421,9 @@ public:
         if (copyRtDiff) shareIn(rtDiff, uRtDiffuse_);
         vk_.vkCmdPipelineBarrier(inputs, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
             0, nullptr, count, before);
-        const VkImageCopy inCopy = FullCopy(width_, height_);
+        // Each game image is exactly the active render extent. Shared
+        // allocations stay at capacity, including DXR reflection output.
+        const VkImageCopy inCopy = FullCopy(activeW,activeH);
         vk_.vkCmdCopyImage(inputs, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, uColor_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inCopy);
         vk_.vkCmdCopyImage(inputs, depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, uDepth_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inCopy);
         vk_.vkCmdCopyImage(inputs, motion.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, uMotion_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inCopy);

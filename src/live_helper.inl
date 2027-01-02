@@ -16,7 +16,7 @@ void LiveFail(const char* stage, const char* reason, long code, const char* mess
 
 bool helperConfiguredNr = false;
 bool helperDynamicInput = false, dynamicAvailable = false, requestedDynamic = false;
-rt_scene::InputScale inputScale;
+rt_scene::SceneBudget sceneBudget;
 bool helperAttemptedNr = false;
 bool helperConfiguredFg = false;
 bool helperAttemptedFg = false;
@@ -99,10 +99,12 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
             live.universalHelper.shared->DXRAvailable, live.universalHelper.shared->FrameGenerationAvailable,
             live.universalHelper.Message());
     }
-    const bool wantDynamic = (rtEffects & 128u)!=0;
+    const UINT capacityW=scale.active ? scale.renderWidth : live.width;
+    const UINT capacityH=scale.active ? scale.renderHeight : live.height;
+    const bool wantDynamic=(rtEffects & 128u)!=0 && scale.active;
     const bool needNrReconfigure = (live.nrEnabled != helperConfiguredNr) && !helperAttemptedNr;
     const bool needFgReconfigure = (live.fgEnabled != helperConfiguredFg) && !helperAttemptedFg;
-    if (live.bridge->Width() != live.width || live.bridge->Height() != live.height ||
+    if (live.bridge->Width() != capacityW || live.bridge->Height() != capacityH ||
         live.bridge->OutputWidth() != outputWidth || live.bridge->OutputHeight() != outputHeight ||
         needNrReconfigure || needFgReconfigure || requestedDynamic!=wantDynamic) {
         auto& shared = *live.universalHelper.shared;
@@ -115,18 +117,17 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
 
         const bool wantDxr = shared.DXRAvailable != 0 && UniversalRtRequested() && EnsureUniversalRtScene();
         const bool wantFg = live.fgEnabled && shared.FrameGenerationAvailable != 0;
-        // DXR reflection copies are sampled by the host at the original
-        // resolution. Never expose a smaller rectangle to those consumers.
-        dynamicAvailable = backend == P::Backend::FSR && !wantDxr;
+        dynamicAvailable=backend==P::Backend::FSR && scale.active && dynamicScene.available &&
+            !dynamicScene.failed && scale.device==device;
         requestedDynamic = wantDynamic;
         helperDynamicInput = wantDynamic && dynamicAvailable;
         shared.ConfigureBackend = backend;
-        shared.Width = live.width;
-        shared.Height = live.height;
+        shared.Width = capacityW;
+        shared.Height = capacityH;
         shared.OutputWidth = outputWidth;
         shared.OutputHeight = outputHeight;
-        shared.MaxWidth = live.width;
-        shared.MaxHeight = live.height;
+        shared.MaxWidth = capacityW;
+        shared.MaxHeight = capacityH;
         shared.Flags = P::ConfigureFlags::HighDynamicRange |
             (helperDynamicInput ? P::ConfigureFlags::DynamicResolution : 0u) |
             P::ConfigureFlags::OptionalReactive | P::ConfigureFlags::PackedSurfaceGuides |
@@ -151,7 +152,7 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
                 live.universalHelper.Message());
             return false;
         }
-        if (!live.bridge->ImportUniversal(shared, live.width, live.height, outputWidth, outputHeight)) {
+        if (!live.bridge->ImportUniversal(shared, capacityW, capacityH, outputWidth, outputHeight)) {
             LiveFail("import", live.bridge->failure, live.bridge->result);
             return false;
         }
@@ -163,7 +164,7 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         helperConfiguredFg = (shared.Flags & P::ConfigureFlags::FrameGeneration) != 0;
         helperAttemptedFg = true;
         Log("status stage=universal-configured backend=%u width=%u height=%u output=%ux%u nr=%d nr_active=%d fg=%d fg_active=%d dxr=%d rt_imported=%d wine=%d cpu_sync=%d",
-            static_cast<unsigned>(backend), live.width, live.height, outputWidth, outputHeight,
+            static_cast<unsigned>(backend), capacityW, capacityH, outputWidth, outputHeight,
             live.nrEnabled ? 1 : 0, helperConfiguredNr ? 1 : 0, live.fgEnabled ? 1 : 0, helperConfiguredFg ? 1 : 0,
             wantDxr ? 1 : 0, live.bridge->HasUniversalRt() ? 1 : 0,
             live.bridge->IsWine(), live.bridge->WaitOnCpu());
@@ -350,6 +351,7 @@ void ProbeGBuffer(IDirect3DDevice9* device)
 
 void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
 {
+    dynamicScene.Finish();
     live.evaluated = true;
     // Keep a discontinuity pending on every early return, including failed
     // camera recovery, decoding, submission or acquisition of the output.
@@ -383,11 +385,7 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
         ? double(start.QuadPart - live.lastEvaluate.QuadPart) * 1000.0 / double(live.frequency.QuadPart) : 0.0;
     const auto timing = RenderScene::ResolveTemporalTiming(float(sinceLast),
         pendingReset || !live.hasPreviousCamera || !fsr_live::CanReproject(camera, live.previousCamera));
-    const unsigned previousScale = inputScale.level;
-    inputScale.Update(helperDynamicInput && (rtEffects & 128u),timing.reset,sinceLast,rtTargetFps);
-    const UINT activeWidth = inputScale.Size(live.width), activeHeight = inputScale.Size(live.height);
-    if (previousScale != inputScale.level)
-        Log("status stage=fsr-active input=%ux%u allocation=%ux%u",activeWidth,activeHeight,live.width,live.height);
+    const UINT activeWidth=live.width, activeHeight=live.height;
     const bool reset = timing.reset;
     const fsr_live::Matrix reproject = reset ? fsr_live::Matrix{} :
         fsr_live::Multiply(live.previousCamera.viewProjection, fsr_live::Inverse(camera.viewProjection));

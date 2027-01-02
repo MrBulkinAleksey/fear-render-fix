@@ -19,6 +19,25 @@ struct InputScale {
         return !level || full<256 ? full : ((full*(16-level)/16) & ~1u);
     }
 };
+// Render resolution changes only at a frame boundary. Missing timings
+// and CPU-only stalls never reduce quality. Give new targets time to warm.
+struct SceneBudget {
+    bool low{};
+    unsigned count{},hold{};
+    double sum{};
+    void Observe(bool enabled,bool valid,double rasterMs,double dxrMs,unsigned fps) {
+        if (!enabled || !fps) { *this={}; return; }
+        if (hold) { --hold; return; }
+        if (!valid || !(rasterMs>0 && rasterMs<200 && dxrMs>=0 && dxrMs<200)) return;
+        sum+=(rasterMs+dxrMs)*fps;
+        if (++count<32) return;
+        bool next=low ? sum>740.*count : sum>1060.*count;
+        if (next!=low) hold=96;
+        low=next;
+        sum=0;
+        count=0;
+    }
+};
 struct StreamBudget {
     using Budget = RenderScene::UploadBudget;
     Budget units{}, data{};
