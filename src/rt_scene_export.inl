@@ -2683,7 +2683,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     // The completed DXR interval belongs to an earlier submission.
     auto& budget = rtUniversal.budget;
     auto& intervals = rtUniversal.intervals;
-    if (rtBudget || !rtUniversal.autoBudget || !historyValid || frameMs >= 150.0 || rtView) {
+    if (rtBudget || !rtUniversal.autoBudget || !historyValid || frameMs >= 150.0 || rtView || rtReflectionView) {
         intervals = {};
         budget.Reset(int(rtTargetFps));
     } else if (packet.Result == RenderScene::Status::Ready && packet.SeenSerial == rtUniversal.serial &&
@@ -2748,6 +2748,8 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     }
     if (live_server::dxrProbesEnabled.load(std::memory_order_relaxed)) rtFlags |= F::Probes;
     if (hasAnyEmissive) rtFlags |= F::HasEmissive | F::Emissive;
+    if (rtRayCounters) rtFlags |= F::Profile;
+    frame.Fx.Debug = (rtFlags & F::Reflections) ? rtReflectionView : 0u;
     frame.Flags = rtFlags;
 
     // Convert F.E.A.R. particles to RenderScene::Effects::Particle (up to 64 nearest sprites)

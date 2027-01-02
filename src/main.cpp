@@ -177,7 +177,8 @@ bool contactKeyWasDown = false;
 bool cloudsKeyWasDown = false;
 // The ray-traced views over FSR's output: 0 off, 1 occlusion left half, 2 whole frame, 3 alignment, 4 bounce,
 // 5 reflections. Ctrl+Shift+F5 cycles them.
-std::uint32_t rtView = 0;
+std::uint32_t rtView = 0, rtReflectionView = 0;
+bool rtRayCounters = false;
 bool rtViewKeyWasDown = false;
 bool rtEnabled = false; // [RayTracing] Enabled, as buffer_census::copyBuffers further down
 bool rtAmbientOcclusion = false; // [RayTracing] AmbientOcclusion: the traced occlusion takes the screen-space one's place
@@ -5374,6 +5375,9 @@ DWORD WINAPI Initialize(void* self)
                 std::swscanf(spec,L"%f %f %f %f %f %f",&area.x,&area.y,&area.z,&area.radius,&area.gain,&area.limit)!=6)
                 area={};
         }
+        const auto reflectionView = GetPrivateProfileIntW(L"RayTracing", L"RayTracingDebugView", 0, path);
+        rtReflectionView = reflectionView < RenderScene::ReflectionViewCount ? reflectionView : 0u;
+        rtRayCounters = GetPrivateProfileIntW(L"RayTracing", L"RayTracingRayCounters", 0, path) != 0;
         rtSmokeTiming = GetPrivateProfileIntW(L"RayTracing", L"SmokeTiming", 0, path) != 0;
         rtSmokeGpu = GetPrivateProfileIntW(L"RayTracing", L"SmokeGpu", 0, path) != 0;
         rtSmoke = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"VolumetricSmoke", 1, path) != 0;
