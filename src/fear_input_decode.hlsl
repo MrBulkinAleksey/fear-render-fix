@@ -8,7 +8,7 @@ sampler2D sceneSampler : register(s0);
 sampler2D packedDepthSampler : register(s1);
 sampler2D motionOrDepthSampler : register(s2); // object motion (decode), device depth (G-buffer)
 sampler2D albedoSampler : register(s3);
-sampler2D specSampler : register(s4);
+sampler2D specSampler : register(s4); // specular on decode, AO visibility + depth on pack
 
 float4 reproject0 : register(c0);
 float4 reproject1 : register(c1);
@@ -143,10 +143,16 @@ RtGbufferOut FearRtGbufferPack(float2 uv : TEXCOORD0)
     float deviceZ = tex2D(motionOrDepthSampler, uv).r;
     float viewZ = -zParams.y / max(zParams.x - deviceZ, 1e-7);
     bool viewModel = flags.z > 0.5 && IsViewModel(tex2D(albedoSampler, uv).a, viewZ);
-    // FEAR does not send ScreenAO. The helper uses min(R,B) to budget rays
-    // and max(R,B) to protect reflections from lamp shadows. A constant B=1
-    // would protect the full reflection even on a weakly specular receiver.
+    // Keep reflection strength in B. Alpha contains only the host AO
+    // that reached this frame's composite, validated at full resolution.
+    float visibility = 1.0;
+    if (zParams.z > 0.0 && viewZ > 0.0)
+    {
+        float4 seen = tex2D(specSampler,uv);
+        float agreement = seen.a > 0.0 ? saturate(1.0-abs(seen.a-viewZ)/(0.03*viewZ+2.0)) : 0.0;
+        visibility = 1.0-saturate(zParams.z*agreement)*(1.0-saturate(seen.r));
+    }
     float specular = saturate(intensity);
-    o.specular = viewModel ? float4(0, 1, 0, 1) : float4(specular, saturate(gloss), specular, 1.0);
+    o.specular = viewModel ? float4(0, 1, 0, 1) : float4(specular, saturate(gloss), specular, visibility);
     return o;
 }

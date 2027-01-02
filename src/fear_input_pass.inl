@@ -262,7 +262,9 @@ struct FearInputPass {
         original.SetTexture(dev, 1, reinterpret_cast<IDirect3DBaseTexture9*>(specTex ? specTex : normalTex));
         original.SetTexture(dev, 2, reinterpret_cast<IDirect3DBaseTexture9*>(depthR32));
         original.SetTexture(dev, 3, reinterpret_cast<IDirect3DBaseTexture9*>(albedo));
-        for (DWORD s = 0; s < 4; ++s) {
+        auto* ao = appliedScreenAO ? indirect.textures[3+indirect.history] : nullptr;
+        original.SetTexture(dev, 4, reinterpret_cast<IDirect3DBaseTexture9*>(ao ? ao : normalTex));
+        for (DWORD s = 0; s < 5; ++s) {
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_MINFILTER, D3DTEXF_POINT);
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
@@ -285,7 +287,7 @@ struct FearInputPass {
         IDirect3DDevice9_SetRenderState(dev, D3DRS_FILLMODE, D3DFILL_SOLID);
         IDirect3DDevice9_SetRenderState(dev, D3DRS_CLIPPLANEENABLE, 0);
 
-        const float zParams[4] = {zFromW, zIntercept, 0, 0};
+        const float zParams[4] = {zFromW, zIntercept, ao ? occlusionStrength : 0.f, 0};
         IDirect3DDevice9_SetPixelShaderConstantF(dev, 4, zParams, 1);
         const float flagsConst[4] = {specTex ? 1.0f : 0.0f, specSrgb ? 1.0f : 0.0f, albedo ? 1.0f : 0.0f, screenReflectionBlur};
         IDirect3DDevice9_SetPixelShaderConstantF(dev, 6, flagsConst, 1);

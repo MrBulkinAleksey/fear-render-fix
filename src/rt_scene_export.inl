@@ -1091,7 +1091,7 @@ struct RtCopy {
     D3DFORMAT format = D3DFMT_UNKNOWN;
 };
 RtCopy rtOcclusion{"occlusion"}, rtBounceCopy{"bounce"}, rtReflectionCopy{"reflection"}, rtShadowCopy{"lamp-shadows"},
-    rtNativeColor{"native-color"}, rtAmbientOnly{"ambient-only"};
+    rtAmbientOnly{"ambient-only"};
 
 void ReleaseRtCopy(RtCopy& copy)
 {
@@ -1102,7 +1102,7 @@ void ReleaseRtCopy(RtCopy& copy)
 
 void ReleaseRtOutputs()
 {
-    for (auto* copy : {&rtOcclusion, &rtBounceCopy, &rtReflectionCopy, &rtShadowCopy, &rtNativeColor, &rtAmbientOnly}) {
+    for (auto* copy : {&rtOcclusion, &rtBounceCopy, &rtReflectionCopy, &rtShadowCopy, &rtAmbientOnly}) {
         ReleaseRtCopy(*copy);
         copy->failed = false;
     }
@@ -1199,27 +1199,6 @@ void CaptureAmbientOnly(IDirect3DDevice9* device)
             static_cast<unsigned long>(source));
         reported = true;
     }
-}
-
-// Keep the rays' input free of their own earlier results, and of effects such as bloom.
-IDirect3DTexture9* CopyNativeColor(IDirect3DDevice9* device, IDirect3DSurface9* source)
-{
-    D3DSURFACE_DESC desc{};
-    if (!source || FAILED(IDirect3DSurface9_GetDesc(source, &desc)) ||
-        (desc.Format != D3DFMT_A8R8G8B8 && desc.Format != D3DFMT_X8R8G8B8) ||
-        desc.Width != live.width || desc.Height != live.height) return nullptr;
-    auto* texture = RtCopyForFrame(rtNativeColor, device, true, desc.Width, desc.Height, desc.Format);
-    if (!texture) return nullptr;
-    IDirect3DSurface9* surface = nullptr;
-    HRESULT result = IDirect3DTexture9_GetSurfaceLevel(texture, 0, &surface);
-    if (SUCCEEDED(result)) {
-        result = original.StretchRect(device, source, nullptr, surface, nullptr, D3DTEXF_NONE);
-        IDirect3DSurface9_Release(surface);
-    }
-    if (SUCCEEDED(result)) return texture;
-    Log("error stage=rt-native-color-copy hresult=0x%08X", unsigned(result));
-    rtNativeColor.failed = true;
-    return nullptr;
 }
 
 [[maybe_unused]] IDirect3DTexture9* RtOcclusionForFrame(IDirect3DDevice9* device)
@@ -2506,7 +2485,11 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
                     if (range->material.ambient) skinMat.ambientRgb8 = range->material.ambient & 0x00ffffffu;
                 }
                 pushInstance(body.instance, body.dynamicKey, RenderScene::InstanceFlags::DynamicSkinned, skinMat, false, false);
-                if (instCount > idx) placedBodies.emplace_back(std::size_t(match), idx);
+                if (instCount > idx) {
+                    if (skinMat.diffuseSlot && skinScatterStrength > 0.f)
+                        packet.Instances[idx].Surface |= RenderScene::SurfaceFlags::Skin;
+                    placedBodies.emplace_back(std::size_t(match), idx);
+                }
             }
             continue;
         }
@@ -2702,6 +2685,19 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         if (live_server::dxrNrdEnabled.load(std::memory_order_relaxed)) rtFlags |= F::NrdDiffuse;
     }
     if (rtAmbientOcclusion) rtFlags |= F::AmbientOcclusion;
+    if (appliedScreenAO) rtFlags |= F::ScreenAO;
+    if (appliedScreenGI) {
+        rtFlags |= F::ScreenGI;
+        frame.ScreenGIIntensity = std::clamp(indirectLightStrength / 8.f,0.f,1.f);
+        frame.ScreenGIRange = 22.f;
+        frame.ScreenGIRayLength = indirectRays ? indirectRayLength*0.01f : 1.2f;
+    }
+    // Scatter lamp light without adding another layer of distance fog
+    // over the game's own atmospheric extinction.
+    if ((rtEffects & 16u) && rtVolumeDensity > 0.f) {
+        rtFlags |= F::Fog;
+        frame.FogLightDensity = rtVolumeDensity;
+    }
     if (rtLampShadows) {
         rtFlags |= F::LocalShadows;
         // Reservoirs alone also schedule the helper's local shadow pass.

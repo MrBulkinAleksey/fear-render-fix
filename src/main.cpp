@@ -196,6 +196,7 @@ float rtSkySeconds = 0;
 wchar_t rtSettingsPath[MAX_PATH]{};
 std::uint32_t rtSkip = 0; // live rt-skip: trace parts left out for a cost measurement
 bool rtGpuSkinning = true;
+float rtVolumeDensity = 0.001f;
 bool rtCharacters = true; // [RayTracing] Characters: characters and bodies in the traced scene
 bool rtSmoke = true;
 unsigned smokeParticles = 0;
@@ -1069,6 +1070,8 @@ bool PrepareIndirect(IDirect3DDevice9* device, UINT width, UINT height)
 }
 
 // Trace and accumulate at half resolution, then add the bounce to the scene, which stays bound with its depth buffer
+bool appliedScreenGI = false, appliedScreenAO = false;
+
 void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* depth,
     const float (&constants)[14][4], IDirect3DTexture9* objectMotion, bool bounce, bool occlusion,
     const FrameDiffuse& diffuse)
@@ -1163,6 +1166,8 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
         original.SetTexture(device, 5, traced ? reinterpret_cast<IDirect3DBaseTexture9*>(traced) :
             occlusion ? reinterpret_cast<IDirect3DBaseTexture9*>(indirect.textures[3 + written]) : nullptr);
         result = pass(2, source, desc.Width, desc.Height);
+        appliedScreenGI = SUCCEEDED(result) && bounce && !tracedBounce && indirectLightStrength > 0;
+        appliedScreenAO = SUCCEEDED(result) && occlusion && !traced && occlusionStrength > 0;
         original.SetTexture(device, 8, nullptr);
     }
     // Skin scatter, on the finished scene: only with skinned models in the G-buffer this frame
@@ -1209,6 +1214,7 @@ void ApplyIndirectPasses(IDirect3DDevice9* device, IDirect3DSurface9* source, ID
     IDirect3DStateBlock9_Apply(cas.state);
     IDirect3DDevice9_SetViewport(device, &previous);
     if (SUCCEEDED(result)) indirect.history = written;
+    else appliedScreenGI = appliedScreenAO = false;
     indirect.bounceHistory = SUCCEEDED(result) && bounce && !tracedBounce;
     indirect.occlusionHistory = SUCCEEDED(result) && occlusion && !traced;
     if (!cas.indirectReported) {
@@ -3236,6 +3242,7 @@ bool indirectAppliedThisFrame = false;
 
 void ApplySceneLighting(IDirect3DDevice9* device, IDirect3DSurface9* source, const FrameDiffuse& diffuse)
 {
+    appliedScreenGI = appliedScreenAO = false;
     const bool skinScatterActive = gbufferTargets.written && gbufferTargets.skinnedDraws > 0 && (skinScatterStrength > 0 || skinScatterMask);
     const bool indirectLighting = (indirectLightEnabled || occlusionEnabled || skinScatterActive) && live.packedDepth;
     const bool reflections = (screenReflectionsEnabled || (rtReflections && LiveActive())) && gbufferTargets.specularWritten;
@@ -5308,6 +5315,7 @@ DWORD WINAPI Initialize(void* self)
         rtReflections = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Reflections", 0, path) != 0;
         rtLampShadows = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampShadows", 0, path) != 0;
         rtLampLight = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"LampLight", 0, path) != 0;
+        rtVolumeDensity = std::min(unsigned(GetPrivateProfileIntW(L"RayTracing", L"VolumeDensity", 1000, path)), 20000u)*0.000001f;
         rtGpuSkinning = GetPrivateProfileIntW(L"RayTracing", L"GpuSkinning", 1, path) != 0;
         rtCharacters = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Characters", 1, path) != 0;
         rtSmoke = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"VolumetricSmoke", 1, path) != 0;

@@ -120,7 +120,7 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         shared.MaxWidth = live.width;
         shared.MaxHeight = live.height;
         shared.Flags = P::ConfigureFlags::HighDynamicRange |
-            P::ConfigureFlags::OptionalReactive |
+            P::ConfigureFlags::OptionalReactive | P::ConfigureFlags::PackedSurfaceGuides |
             (rtEnhancedInputs ? P::ConfigureFlags::EnhancedInputs | P::ConfigureFlags::ColorReactivity : 0u) |
             (rtEnhancedInputs && rtMotionRepair ? P::ConfigureFlags::MotionRepair : 0u) |
             (live.nrEnabled ? P::ConfigureFlags::NeuralRendering : 0u) |
@@ -172,24 +172,17 @@ void LiveBeforeCopy(IDirect3DDevice9* device, IDirect3DSurface9* source, const R
     live.sceneCopied = true;
 }
 
-IDirect3DTexture9* CopyNativeColor(IDirect3DDevice9* device, IDirect3DSurface9* source);
-void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* nativeColor,
-    FrameDiffuse& diffuse, bool diffuseOnly);
+void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source);
 
 // The scene is finished. The helper writes its output or CAS sharpens the original scene in place before the HUD.
 void LiveSceneEnd(IDirect3DDevice9* device)
 {
     live.sceneCopied = false;
     IDirect3DSurface9* source = live.backBuffer;
-    const bool liveActive = LiveActive();
-    auto* nativeColor = liveActive && live.packedDepth && live.cameraSeen &&
-        (rtBounce || rtReflections || rtView == 4 || rtView == 5) ? CopyNativeColor(device, source) : nullptr;
     cas.reflectionHealthy = false;
-    FrameDiffuse diffuse;
-    if (liveActive && rtView != 3 && ((indirectLightEnabled && rtBounce) || (occlusionEnabled && rtAmbientOcclusion)))
-        LiveEvaluate(device, source, nativeColor, diffuse, true);
+    FrameDiffuse diffuse{};
     ApplySceneLighting(device, source, diffuse);
-    if (LiveActive()) LiveEvaluate(device, source, nativeColor, diffuse, false);
+    if (LiveActive()) LiveEvaluate(device, source);
     else live.evaluated = true;
     if (!LiveWroteOutput() && casStrength > 0.0f) ApplySceneFilter(device, source);
     ScaleAfterCopy(device, source);
@@ -345,15 +338,12 @@ void ProbeGBuffer(IDirect3DDevice9* device)
     }
 }
 
-void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DTexture9* nativeColor,
-    FrameDiffuse& diffuse, bool diffuseOnly)
+void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source)
 {
-    if (!diffuseOnly) {
-        live.evaluated = true;
-        ProbeGBuffer(device);
-    }
+    live.evaluated = true;
+    ProbeGBuffer(device);
     if (!live.packedDepth || !live.cameraSeen) {
-        if (!diffuseOnly) ++(live.packedDepth ? live.noCamera : live.noDepth);
+        ++(live.packedDepth ? live.noCamera : live.noDepth);
         live.reset = true;
         return;
     }
@@ -366,9 +356,6 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     const UINT outputHeight = scaled ? scale.outputHeight : live.height;
     if (!LiveReady(device, outputWidth, outputHeight)) return;
 
-    (void)nativeColor;
-    (void)diffuse;
-    if (diffuseOnly) return;
     fsr_live::Camera camera{};
     try {
         camera = fsr_live::RecoverCamera(live.camera);
