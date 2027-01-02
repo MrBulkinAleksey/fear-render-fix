@@ -1,5 +1,6 @@
 // One front-to-back integration over all particles from a steam emitter.
 // Positions, extinction and the packed scene depth use game units (cm).
+float4 SmokeProfile : register(c10); // edge width, density, phase gain
 sampler2D SpriteMap : register(s0);
 sampler2D SceneDepth : register(s1);
 sampler3D Billows : register(s2);
@@ -78,7 +79,7 @@ float4 SmokePlume(float2 pixel : VPOS, float3 ray : TEXCOORD0, out float hardwar
     float3 albedo = sprite * Tint.rgb;
     if (Flow.w < 0.5) albedo *= sprite;
     float3 dir = normalize(ray);
-    float phase = 0.85 + 1.2 * pow(saturate(dot(Lamp.xyz, dir)), 3.0);
+    float phase = 0.85 + 1.2 * SmokeProfile.z * pow(saturate(dot(Lamp.xyz, dir)), 3.0);
     float delta = (finish - start) / 32.0;
     float ds = delta * length(ray);
     float transmittance = 1.0;
@@ -104,7 +105,7 @@ float4 SmokePlume(float2 pixel : VPOS, float3 ray : TEXCOORD0, out float hardwar
             float2 n = tex3Dlod(Billows, float4(q + 0.21 * warp, 0)).rg;
             float detail = tex3Dlod(Billows, float4(q * 3.0 + 0.55 * warp - Flow.xyz, 0)).r;
             float body = smoothstep(0.29, 0.70, dot(n,float2(0.55,0.2)) + 0.25 * detail);
-            float sigma = medium.a * 0.125 * lerp(0.95, 0.12 + 1.72 * body, saturate(6.0 * progress));
+            float sigma = medium.a * SmokeProfile.y * 0.125 * lerp(0.95, 0.12 + 1.72 * body, saturate(6.0 * progress));
             float opacity = 1.0 - exp2(-1.442695 * ds * sigma);
 
             // A broad overhead component keeps the upper and lower surfaces

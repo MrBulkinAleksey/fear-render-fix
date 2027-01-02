@@ -287,10 +287,18 @@ bool Render(IDirect3DDevice9* device, const fsr_live::Camera& camera, const Vec&
         {forward[0], forward[1], forward[2], float(camera.zFromW)},
         {3.0f*phase, -12.0f*phase, 5.0f*phase, srgb ? 1.0f : 0.0f}
     };
+    // Radius and linear tint are validated above. Avoid classifying
+    // animated texture IDs or replacing native additive sparks.
+    const auto& sample = batch.front();
+    const bool dust = sample.color[0]>sample.color[2]*1.3f && sample.color[0]>0.05f;
+    const bool steam = !dust && sample.color[2]>0.55f && sample.radius<42.f;
+    const float profile[4] = {dust ? 0.55f : steam ? 0.18f : 0.30f,
+        dust ? 0.74f : steam ? 0.88f : 1.f, dust ? 0.55f : steam ? 1.15f : 1.f,0.f};
     HRESULT hr = IDirect3DDevice9_SetVertexShader(device, nullptr);
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetFVF(device, Format);
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetPixelShader(device, volume ? plume::shader : shader);
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants[0], 3);
+    if (SUCCEEDED(hr)) hr=IDirect3DDevice9_SetPixelShaderConstantF(device,10,profile,1);
     if (SUCCEEDED(hr) && volume) hr = IDirect3DDevice9_SetPixelShaderConstantF(device, 3, pass.constants[0], 7);
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, FALSE);

@@ -1,5 +1,6 @@
 // One finite cloud per native billboard. Keep the animated atlas and vertex
 // fade as the envelope. Sample the interior in world space before upscaling.
+float4 SmokeProfile : register(c10); // edge width, density, phase gain
 sampler2D SpriteMap : register(s0);
 sampler2D SceneDepth : register(s1);
 sampler3D Billows : register(s2);
@@ -30,7 +31,7 @@ float4 VolumetricSmoke(float2 pixel : VPOS, float4 tint : COLOR0,
     float front = -min(radius * chord, source.w);
     float back = min(radius * chord, gap);
     // Keep the remaining front half from popping at the hardware depth test.
-    float soft = saturate(gap / max(1.0, 0.3 * radius));
+    float soft = saturate(gap / max(1.0, SmokeProfile.x * radius));
     float stepLength = max(0.0, back - front) * 0.25;
     // Keep a common density envelope across overlapping layers. Integrating
     // only fine noise through dozens of puffs washes out the whole jet.
@@ -48,8 +49,8 @@ float4 VolumetricSmoke(float2 pixel : VPOS, float4 tint : COLOR0,
     float ambient = 0.92 + clamp(1.7 * (coarse - overhead), -0.36, 0.48) - 0.18 * body;
     float3 towardLamp = source.xyz;
     float alignment = dot(towardLamp, View.xyz);
-    float phase = 1.1 + 0.85 * saturate(alignment);
-    float extinction = -log2(max(1.0 - opacity, 0.005)) * column;
+    float phase = 1.1 + 0.85 * SmokeProfile.z * saturate(alignment);
+    float extinction = -log2(max(1.0 - opacity, 0.005)) * column * SmokeProfile.y;
     float transmittance = 1.0;
     float3 scattered = 0.0;
     [unroll] for (int i = 0; i < 4; ++i)

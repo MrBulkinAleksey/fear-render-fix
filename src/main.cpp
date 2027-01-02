@@ -23,6 +23,7 @@
 #include "renderer/writer.hpp"
 #include "renderer/ray_budget.hpp"
 #include "rt_stream.hpp"
+#include "particle_lighting.hpp"
 #include "fsr_camera.hpp"
 #include "gbuffer.hpp"
 #include "fsr_live_input.hpp"
@@ -203,7 +204,8 @@ std::uint32_t rtSkip = 0; // live rt-skip: trace parts left out for a cost measu
 bool rtGpuSkinning = true, rtAdaptiveGI = true;
 float rtVolumeDensity = 0.001f;
 bool rtCharacters = true; // [RayTracing] Characters: characters and bodies in the traced scene
-bool rtSmoke = true, rtSmokeGpu = false;
+bool rtSmoke = true, rtSmokeGpu = false, rtFlashParticles = false;
+std::array<rt_scene::ScatteringArea,16> scatteringAreas{};
 unsigned smokeParticles = 0;
 void ReleaseSmoke();
 std::vector<rt_link::Light> rtFrameLights;
@@ -5325,6 +5327,16 @@ DWORD WINAPI Initialize(void* self)
         rtAdaptiveGI = GetPrivateProfileIntW(L"RayTracing", L"AdaptiveGI", 1, path) != 0;
         rtGpuSkinning = GetPrivateProfileIntW(L"RayTracing", L"GpuSkinning", 1, path) != 0;
         rtCharacters = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Characters", 1, path) != 0;
+        rtFlashParticles = GetPrivateProfileIntW(L"RayTracing", L"ParticleFlashLights", 0, path) != 0;
+        unsigned areaIndex=0;
+        for (auto& area : scatteringAreas) {
+            wchar_t key[24]{}, spec[192]{};
+            std::swprintf(key,std::size(key),L"Area%u",++areaIndex);
+            area={};
+            if (GetPrivateProfileStringW(L"ScatteringAreas",key,L"",spec,std::size(spec),path) &&
+                std::swscanf(spec,L"%f %f %f %f %f %f",&area.x,&area.y,&area.z,&area.radius,&area.gain,&area.limit)!=6)
+                area={};
+        }
         rtSmokeGpu = GetPrivateProfileIntW(L"RayTracing", L"SmokeGpu", 0, path) != 0;
         rtSmoke = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"VolumetricSmoke", 1, path) != 0;
         lstrcpynW(rtSettingsPath, path, MAX_PATH);

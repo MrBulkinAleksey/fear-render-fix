@@ -1,7 +1,33 @@
 #include "rt_stream.hpp"
+#include "particle_lighting.hpp"
 #include <cassert>
 int main() {
     using namespace RenderScene;
+    rt_scene::FlashPool flashes;
+    static FrameData frame{};
+    rt_link::Particle burst{{100,200,300},25,{1,0.8f,0.2f},-0.8f};
+    flashes.Observe(burst);
+    flashes.Submit(frame);
+    assert(frame.LightCount==1 && frame.Lights[0].Position[1]==-3.f);
+    flashes.Submit(frame);
+    assert(frame.LightCount==1);
+    flashes.Advance(76,false);
+    frame.LightCount=0;
+    flashes.Submit(frame);
+    assert(frame.LightCount==0);
+    burst.radius=80;
+    flashes.Observe(burst);
+    flashes.Advance(100,false);
+    flashes.Submit(frame);
+    assert(frame.LightCount==1);
+    frame.FogLightDensity=0.01f;
+    rt_scene::ScatteringArea area{0,0,0,10,0.5f,0.2f};
+    area.Apply(frame);
+    assert(frame.FogLightDensity==0.005f && frame.Lights[0].Color[0]<0.201f);
+    flashes.Advance(0,true);
+    frame.LightCount=0;
+    flashes.Submit(frame);
+    assert(frame.LightCount==0);
     for (float t : {0.f,250.f,251.f,500.f,1000.f})
         assert(ResolveTemporalTiming(t,false).reset);
     assert(!ResolveTemporalTiming(249.f,false).reset);
