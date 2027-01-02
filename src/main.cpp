@@ -47,6 +47,10 @@
 #include "volumetric_clouds.hpp"
 #include "volumetric_smoke_bytecode.hpp"
 #include "smoke_plume_bytecode.hpp"
+#include "smoke_deposit_bytecode.hpp"
+#include "smoke_illuminate_bytecode.hpp"
+#include "smoke_half_bytecode.hpp"
+#include "smoke_resolve_bytecode.hpp"
 
 namespace {
 
@@ -199,7 +203,7 @@ std::uint32_t rtSkip = 0; // live rt-skip: trace parts left out for a cost measu
 bool rtGpuSkinning = true, rtAdaptiveGI = true;
 float rtVolumeDensity = 0.001f;
 bool rtCharacters = true; // [RayTracing] Characters: characters and bodies in the traced scene
-bool rtSmoke = true;
+bool rtSmoke = true, rtSmokeGpu = false;
 unsigned smokeParticles = 0;
 void ReleaseSmoke();
 std::vector<rt_link::Light> rtFrameLights;
@@ -5321,6 +5325,7 @@ DWORD WINAPI Initialize(void* self)
         rtAdaptiveGI = GetPrivateProfileIntW(L"RayTracing", L"AdaptiveGI", 1, path) != 0;
         rtGpuSkinning = GetPrivateProfileIntW(L"RayTracing", L"GpuSkinning", 1, path) != 0;
         rtCharacters = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"Characters", 1, path) != 0;
+        rtSmokeGpu = GetPrivateProfileIntW(L"RayTracing", L"SmokeGpu", 0, path) != 0;
         rtSmoke = rtEnabled && GetPrivateProfileIntW(L"RayTracing", L"VolumetricSmoke", 1, path) != 0;
         lstrcpynW(rtSettingsPath, path, MAX_PATH);
         rtQuality = std::min(3u, unsigned(GetPrivateProfileIntW(L"RayTracing", L"Quality", 2, path)));

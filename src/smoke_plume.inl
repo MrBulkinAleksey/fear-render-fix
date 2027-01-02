@@ -10,12 +10,18 @@ struct Cell {
 std::array<Cell, N*N*N> grid;
 
 struct Pass {
+    bool useGpu{};
+    float coverage{};
     Vertex quad[4]{};
     float constants[7][4]{}; // c3..c9, see smoke_plume.hlsl
 };
 
+#include "smoke_gpu.inl"
+unsigned uploads=0, occupied=0, gpuDraws=0;
+
 void Release()
 {
+    gpu.Release();
     if (shader) IDirect3DPixelShader9_Release(shader);
     if (field) IDirect3DVolumeTexture9_Release(field);
     shader = nullptr;
@@ -124,6 +130,8 @@ bool Upload()
         if (capturedDevice) Log("error stage=smoke-plume-upload hresult=0x%08X", unsigned(hr));
         return false;
     }
+    ++uploads;
+    occupied=0;
     const auto pack = [](float x) { return DWORD(std::clamp(x*255.0f + 0.5f, 0.0f, 255.0f)); };
     for (int z = 0; z < N; ++z)
         for (int y = 0; y < N; ++y) {
@@ -131,6 +139,7 @@ bool Upload()
             for (int x = 0; x < N; ++x) {
                 const auto& c = grid[(z*N+y)*N+x];
                 if (c.sigma <= 0.0f) { row[x] = 0; continue; }
+                ++occupied;
                 const float scale = 0.5f/c.sigma;
                 row[x] = D3DCOLOR_ARGB(pack(c.sigma*8.0f),pack(c.r*scale),pack(c.g*scale),pack(c.b*scale));
             }
@@ -211,6 +220,12 @@ bool Prepare(Pass& pass, const fsr_live::Camera& camera)
     pass.constants[0][3] = float(camera.nearPlane);
     pass.constants[1][3] = maxRadius;
     pass.constants[2][3] = minRadius;
+    pass.coverage = std::abs((pass.quad[3].x-pass.quad[0].x)*(pass.quad[3].y-pass.quad[0].y)) /
+        (float(live.width)*float(live.height));
+    if (rtSmokeGpu && pass.coverage>=0.12f && gpu.Build(lo,step)) {
+        pass.useGpu=true;
+        return true;
+    }
     grid.fill({});
     for (std::size_t i = 0; i < batch.size(); ++i)
         Deposit(batch[i],triangles[i*6].lighting,lo,step);

@@ -14,9 +14,17 @@ python3 tools/embed_pixel_shader.py "$indirect_pso" build/indirect_composite_byt
 if [ -z "${FEAR_SHADER_DIR:-}" ]; then
     fxc /nologo /T ps_3_0 /E VolumetricSmoke /O3 /Fo build/VolumetricSmoke.pso src/volumetric_smoke.hlsl
     fxc /nologo /T ps_3_0 /E SmokePlume /O3 /Fo build/SmokePlume.pso src/smoke_plume.hlsl
+    fxc /nologo /T ps_3_0 /E SmokeDeposit /O3 /Fo build/SmokeDeposit.pso src/smoke_gpu.hlsl
+    fxc /nologo /T ps_3_0 /E SmokeIlluminate /O3 /Fo build/SmokeIlluminate.pso src/smoke_gpu.hlsl
+    fxc /nologo /T ps_3_0 /E SmokeHalf /O3 /Fo build/SmokeHalf.pso src/smoke_gpu.hlsl
+    fxc /nologo /T ps_3_0 /E SmokeResolve /O3 /Fo build/SmokeResolve.pso src/smoke_gpu.hlsl
 fi
 python3 tools/embed_pixel_shader.py "${FEAR_SHADER_DIR:-build}/VolumetricSmoke.pso" build/volumetric_smoke_bytecode.hpp SmokeBytecode
 python3 tools/embed_pixel_shader.py "${FEAR_SHADER_DIR:-build}/SmokePlume.pso" build/smoke_plume_bytecode.hpp PlumeBytecode
+python3 tools/embed_pixel_shader.py "${FEAR_SHADER_DIR:-build}/SmokeDeposit.pso" build/smoke_deposit_bytecode.hpp SmokeDepositBytecode
+python3 tools/embed_pixel_shader.py "${FEAR_SHADER_DIR:-build}/SmokeIlluminate.pso" build/smoke_illuminate_bytecode.hpp SmokeIlluminateBytecode
+python3 tools/embed_pixel_shader.py "${FEAR_SHADER_DIR:-build}/SmokeHalf.pso" build/smoke_half_bytecode.hpp SmokeHalfBytecode
+python3 tools/embed_pixel_shader.py "${FEAR_SHADER_DIR:-build}/SmokeResolve.pso" build/smoke_resolve_bytecode.hpp SmokeResolveBytecode
 
 # The SSR passes and the contact and lamp shadows, compiled by the same job: their headers in src/ rebuilt from them
 if [ -n "${FEAR_SHADER_DIR:-}" ]; then

@@ -1,0 +1,143 @@
+// Included inside smoke::plume. Render slices into an 8x4 atlas. No volume
+// readback or locking, and no new resources on the ordinary sprite path.
+struct GpuVolume {
+    IDirect3DTexture9* image[4]{};
+    IDirect3DSurface9* target[4]{};
+    IDirect3DPixelShader9* program[4]{};
+    UINT width{}, height{};
+    std::vector<Vertex> slices;
+    void Release() {
+        for (auto& p : program) { if (p) IDirect3DPixelShader9_Release(p); p=nullptr; }
+        for (auto& p : target) { if (p) IDirect3DSurface9_Release(p); p=nullptr; }
+        for (auto& p : image) { if (p) IDirect3DTexture9_Release(p); p=nullptr; }
+        width=height=0;
+    }
+    bool Ensure() {
+        if (width==live.width && height==live.height) return program[3]!=nullptr;
+        Release();
+        const DWORD* code[]={SmokeDepositBytecode,SmokeIlluminateBytecode,SmokeHalfBytecode,SmokeResolveBytecode};
+        for (unsigned i=0;i<4;++i) {
+            if (FAILED(IDirect3DDevice9_CreateTexture(owner,i<2 ? 256 : live.width/2,i<2 ? 128 : live.height/2,
+                    1,D3DUSAGE_RENDERTARGET,D3DFMT_A16B16G16R16F,D3DPOOL_DEFAULT,&image[i],nullptr)) ||
+                FAILED(IDirect3DTexture9_GetSurfaceLevel(image[i],0,&target[i])) ||
+                FAILED(IDirect3DDevice9_CreatePixelShader(owner,code[i],&program[i]))) {
+                Release();
+                width=live.width; height=live.height;
+                Log("status stage=smoke-atlas unavailable=1");
+                return false;
+            }
+        }
+        width=live.width; height=live.height;
+        return true;
+    }
+
+    bool Build(const Vec& lo,const Vec& step) {
+        if ((live.width|live.height)&1u || batch.size()>128 || !Ensure()) return false;
+        slices.clear();
+        for (size_t i=0;i<batch.size();++i) {
+            const auto& puff=batch[i];
+            float sigma=-std::log(std::max(1.0f-0.78f*puff.alpha,0.01f))*(35.f/32.f)/puff.radius;
+            float center[3],radius[3];
+            int first[3],last[3];
+            for (unsigned j=0;j<3;++j) {
+                center[j]=(puff.renderCenter[j]-lo[j])/step[j]-0.5f;
+                radius[j]=std::max(puff.radius/step[j],1.65f);
+                sigma*=puff.radius/(radius[j]*step[j]);
+                first[j]=std::max(1,int(std::ceil(center[j]-radius[j])));
+                last[j]=std::min(N-2,int(center[j]+radius[j]));
+            }
+            if (last[0]<first[0] || last[1]<first[1]) continue;
+            for (int z=first[2];z<=last[2];++z) {
+                Vertex corners[4]{};
+                for (int k=0;k<4;++k) {
+                    auto& v=corners[k];
+                    const float x=float((k&1) ? last[0]+1 : first[0])-0.5f;
+                    const float y=float((k&2) ? last[1]+1 : first[1])-0.5f;
+                    v.x=x+(z%8)*32; v.y=y+(z/8)*32; v.rhw=1.f;
+                    v.atlas[0]=(x-center[0])/radius[0];
+                    v.atlas[1]=(y-center[1])/radius[1];
+                    v.atlas[2]=(z-center[2])/radius[2];
+                    for (int a=0;a<3;++a) v.volume[a]=sigma*triangles[i*6].lighting[a];
+                    v.volume[3]=sigma;
+                }
+                for (int k : {0,1,2,2,1,3}) slices.push_back(corners[k]);
+            }
+        }
+        return !slices.empty();
+    }
+
+    HRESULT Render(const Pass& pass) {
+        auto* d=owner;
+        IDirect3DSurface9 *scene=nullptr,*depth=nullptr;
+        for (unsigned i=1;i<4;++i) {
+            IDirect3DSurface9* bound=nullptr;
+            if (SUCCEEDED(IDirect3DDevice9_GetRenderTarget(d,i,&bound)) && bound) {
+                IDirect3DSurface9_Release(bound);
+                return E_FAIL;
+            }
+        }
+        if (FAILED(IDirect3DDevice9_GetRenderTarget(d,0,&scene)) || !scene) return E_FAIL;
+        IDirect3DDevice9_GetDepthStencilSurface(d,&depth);
+        HRESULT hr=original.SetDepthStencilSurface(d,nullptr);
+        auto set=[&](D3DRENDERSTATETYPE key,DWORD value) {
+            if (SUCCEEDED(hr)) hr=IDirect3DDevice9_SetRenderState(d,key,value);
+        };
+        auto bind=[&](unsigned slot,unsigned id) {
+            if (SUCCEEDED(hr)) hr=original.SetTexture(d,slot,reinterpret_cast<IDirect3DBaseTexture9*>(image[id]));
+        };
+        auto begin=[&](unsigned i, bool clear) {
+            if (SUCCEEDED(hr)) hr=original.SetRenderTarget(d,0,target[i]);
+            if (SUCCEEDED(hr) && i==2) hr=original.SetRenderTarget(d,1,target[3]);
+            if (SUCCEEDED(hr)) hr=IDirect3DDevice9_SetPixelShader(d,program[i]);
+            if (SUCCEEDED(hr) && clear) hr=IDirect3DDevice9_Clear(d,0,nullptr,D3DCLEAR_TARGET,0,1,0);
+        };
+        set(D3DRS_ZENABLE,FALSE);
+        set(D3DRS_STENCILENABLE,FALSE);
+        set(D3DRS_SCISSORTESTENABLE,FALSE);
+        set(D3DRS_SRGBWRITEENABLE,FALSE);
+        set(D3DRS_COLORWRITEENABLE,15);
+        set(D3DRS_COLORWRITEENABLE1,15);
+        set(D3DRS_SEPARATEALPHABLENDENABLE,FALSE);
+        set(D3DRS_SRCBLEND,D3DBLEND_ONE);
+        set(D3DRS_DESTBLEND,D3DBLEND_ONE);
+        begin(0,true);
+        if (SUCCEEDED(hr)) hr=original.DrawPrimitiveUP(d,D3DPT_TRIANGLELIST,UINT(slices.size()/3),slices.data(),sizeof(Vertex));
+        set(D3DRS_ALPHABLENDENABLE,FALSE);
+        begin(1,false);
+        bind(3,0);
+        if (SUCCEEDED(hr)) hr=IDirect3DDevice9_SetFVF(d,D3DFVF_XYZRHW|D3DFVF_TEX1);
+        if (SUCCEEDED(hr)) hr=DrawFullscreenQuad(d,256,128);
+        if (SUCCEEDED(hr)) hr=IDirect3DDevice9_SetFVF(d,Format);
+        begin(2,true);
+        bind(3,1);
+        Vertex quad[4];
+        std::copy_n(pass.quad,4,quad);
+        for (auto& v : quad) { v.x*=0.5f; v.y*=0.5f; }
+        if (SUCCEEDED(hr)) hr=original.DrawPrimitiveUP(d,D3DPT_TRIANGLESTRIP,2,quad,sizeof(Vertex));
+
+        // D3D9 state blocks do not save render targets or depth surfaces.
+        const HRESULT detach=original.SetRenderTarget(d,1,nullptr);
+        const HRESULT restore=original.SetRenderTarget(d,0,scene);
+        const HRESULT restoreDepth=original.SetDepthStencilSurface(d,depth);
+        IDirect3DSurface9_Release(scene);
+        if (depth) IDirect3DSurface9_Release(depth);
+        if (FAILED(hr) || FAILED(restore) || FAILED(detach) || FAILED(restoreDepth)) return E_FAIL;
+        if (FAILED(IDirect3DStateBlock9_Apply(state))) return E_FAIL;
+        set(D3DRS_CULLMODE,D3DCULL_NONE);
+        set(D3DRS_ALPHATESTENABLE,FALSE);
+        if (SUCCEEDED(hr)) hr=IDirect3DDevice9_SetVertexShader(d,nullptr);
+        if (SUCCEEDED(hr)) hr=IDirect3DDevice9_SetFVF(d,Format);
+        if (SUCCEEDED(hr)) hr=IDirect3DDevice9_SetPixelShader(d,program[3]);
+        if (SUCCEEDED(hr)) hr=original.SetTexture(d,1,reinterpret_cast<IDirect3DBaseTexture9*>(SceneDepth()));
+        bind(3,2); bind(4,3);
+        for (DWORD slot : {1u,3u,4u}) {
+            IDirect3DDevice9_SetSamplerState(d,slot,D3DSAMP_ADDRESSU,D3DTADDRESS_CLAMP);
+            IDirect3DDevice9_SetSamplerState(d,slot,D3DSAMP_ADDRESSV,D3DTADDRESS_CLAMP);
+            IDirect3DDevice9_SetSamplerState(d,slot,D3DSAMP_MINFILTER,D3DTEXF_POINT);
+            IDirect3DDevice9_SetSamplerState(d,slot,D3DSAMP_MAGFILTER,D3DTEXF_POINT);
+            IDirect3DDevice9_SetSamplerState(d,slot,D3DSAMP_MIPFILTER,D3DTEXF_NONE);
+            IDirect3DDevice9_SetSamplerState(d,slot,D3DSAMP_SRGBTEXTURE,FALSE);
+        }
+        return hr;
+    }
+} gpu;

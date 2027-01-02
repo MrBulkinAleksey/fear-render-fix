@@ -3,7 +3,22 @@
 sampler2D SpriteMap : register(s0);
 sampler2D SceneDepth : register(s1);
 sampler3D Billows : register(s2);
+#ifdef PLUME_ATLAS
+sampler2D Atlas : register(s3);
+float4 AtlasVoxel(float3 uvw)
+{
+    float3 cell = clamp(uvw*32.0-0.5,0.0,31.0);
+    float z = floor(cell.z);
+    float2 xy = (cell.xy+0.5)/32.0;
+    float2 a = float2(frac(z/8.0)*8.0,floor(z/8.0));
+    float nextZ = min(z+1.0,31.0);
+    float2 b = float2(frac(nextZ/8.0)*8.0,floor(nextZ/8.0));
+    return lerp(tex2Dlod(Atlas,float4((xy+a)/float2(8,4),0,0)),
+                tex2Dlod(Atlas,float4((xy+b)/float2(8,4),0,0)),frac(cell.z));
+}
+#else
 sampler3D Medium : register(s3);
+#endif
 float4 DepthParams : register(c0);
 float4 View : register(c1);
 float4 Flow : register(c2);
@@ -17,7 +32,11 @@ float4 Axis : register(c9);      // box-relative position to distance along plum
 
 float Density(float3 uvw)
 {
+#ifdef PLUME_ATLAS
+    return AtlasVoxel(uvw).a * 0.125;
+#else
     return tex3Dlod(Medium, float4(uvw, 0)).a * 0.125;
+#endif
 }
 
 // Increasing sample intervals approximate the column between the point
@@ -31,7 +50,11 @@ float Transmission(float3 p, float3 direction, float radius)
     return exp2(-1.442695 * radius * tau);
 }
 
+#ifdef PLUME_ATLAS
+float4 SmokeHalf(float2 pixel : VPOS, float3 ray : TEXCOORD0, out float4 guide : COLOR1) : COLOR0
+#else
 float4 SmokePlume(float2 pixel : VPOS, float3 ray : TEXCOORD0, out float hardwareZ : DEPTH) : COLOR0
+#endif
 {
     // Slab intersections in clip W. The same ray multiplied by W gives
     // the world offset from the eye, even off axis and during zoom.
@@ -41,7 +64,11 @@ float4 SmokePlume(float2 pixel : VPOS, float3 ray : TEXCOORD0, out float hardwar
     float3 entry = min(a, b), exitPoint = max(a, b);
     float start = max(Eye.w, max(entry.x, max(entry.y, entry.z)));
     float finish = min(exitPoint.x, min(exitPoint.y, exitPoint.z));
+#ifdef PLUME_ATLAS
+    float2 uv = (pixel+0.5)*2.0*DepthParams.xy;
+#else
     float2 uv = (pixel + 0.5) * DepthParams.xy;
+#endif
     float3 packedZ = tex2Dlod(SceneDepth, float4(uv, 0, 0)).rgb;
     float z = dot(packedZ, float3(1, 1.0/256, 1.0/65536)) * (255.0/256.0) * DepthParams.z;
     if (z > 0) finish = min(finish, (z - DepthParams.w) / View.w);
@@ -67,7 +94,11 @@ float4 SmokePlume(float2 pixel : VPOS, float3 ray : TEXCOORD0, out float hardwar
         float2 swirl = tex3Dlod(Billows, float4(q + Flow.xyz, 0)).rg - 0.5;
         float3 warp = float3(swirl.x, swirl.y, swirl.x - swirl.y);
         float3 samplePos = (p + min(radius, 45.0) * (0.38 * saturate(5.0 * progress)) * warp) / Extent.xyz;
+#ifdef PLUME_ATLAS
+        float4 medium = AtlasVoxel(samplePos);
+#else
         float4 medium = tex3Dlod(Medium, float4(samplePos, 0));
+#endif
         [branch] if (medium.a > 0.0005)
         {
             float2 n = tex3Dlod(Billows, float4(q + 0.21 * warp, 0)).rg;
@@ -78,9 +109,13 @@ float4 SmokePlume(float2 pixel : VPOS, float3 ray : TEXCOORD0, out float hardwar
 
             // A broad overhead component keeps the upper and lower surfaces
             // distinct even in the spaces between local light cones.
+#ifdef PLUME_ATLAS
+            float3 light = medium.rgb*phase;
+#else
             float sky = Transmission(samplePos, float3(0,1,0), radius);
             float lamp = Transmission(samplePos, Lamp.xyz, radius);
             float3 light = 0.24 + 1.06 * sky + 2.0 * medium.rgb * phase * lamp;
+#endif
             scatter += light * (transmittance * opacity);
             transmittance *= 1.0 - opacity;
             if (transmittance < 0.995) first = min(first,w);
@@ -89,7 +124,11 @@ float4 SmokePlume(float2 pixel : VPOS, float3 ray : TEXCOORD0, out float hardwar
     }
     // Preserve the hardware depth test for foreground draws absent from
     // the packed scene texture. The particle pass never writes depth.
+#ifdef PLUME_ATLAS
+    guide = float4(first,z,0,1);
+#else
     hardwareZ = saturate(View.w + DepthParams.w / max(first, 0.001));
+#endif
     float alpha = 1.0 - transmittance;
     clip(alpha - 0.001);
     float3 rgb = albedo * scatter / max(alpha, 0.001);

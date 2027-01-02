@@ -315,7 +315,13 @@ bool Render(IDirect3DDevice9* device, const fsr_live::Camera& camera, const Vec&
         set(D3DSAMP_MAXMIPLEVEL, 0);
     }
     if (SUCCEEDED(hr)) {
-        if (volume) hr = original.DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, pass.quad, sizeof(Vertex));
+        if (volume && pass.useGpu) {
+            hr=plume::gpu.Render(pass);
+            if (SUCCEEDED(hr)) hr=IDirect3DDevice9_SetPixelShaderConstantF(device,0,constants[0],3);
+            if (SUCCEEDED(hr)) hr=original.DrawPrimitiveUP(device,D3DPT_TRIANGLESTRIP,2,pass.quad,sizeof(Vertex));
+            if (SUCCEEDED(hr)) ++plume::gpuDraws;
+        }
+        else if (volume) hr = original.DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, pass.quad, sizeof(Vertex));
         else hr = original.DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, UINT(triangles.size()/3),
             triangles.data(), sizeof(Vertex));
     }
@@ -327,7 +333,9 @@ bool Render(IDirect3DDevice9* device, const fsr_live::Camera& camera, const Vec&
         return false;
     }
     if (capturedDevice == device)
-        Log("status stage=smoke-plume volume=%d count=%zu size=%.1f,%.1f,%.1f", int(volume), batch.size(),
+        Log("status stage=smoke-plume volume=%d count=%zu coverage=%.3f gpu=%d gpu_draws=%u uploads=%u occupied_cpu=%u size=%.1f,%.1f,%.1f",
+            int(volume),batch.size(),pass.coverage,int(pass.useGpu),plume::gpuDraws,plume::uploads,
+            volume && !pass.useGpu ? plume::occupied : 0u,
             pass.constants[1][0], pass.constants[1][1], pass.constants[1][2]);
     smokeParticles += unsigned(triangles.size()/6);
     return true;
