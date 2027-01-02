@@ -19,7 +19,11 @@ float4 SmokeIlluminate(float2 pixel : VPOS) : COLOR0
     float3 light = field.rgb/max(field.a,0.0001);
     float sky = Transmission(uvw,float3(0,1,0),radius);
     float lamp = Transmission(uvw,Lamp.xyz,radius);
-    float3 value = 0.24+1.06*sky+min(light,2.0)*lamp;
+    // A voxel has one view direction. Apply the phase function to
+    // incident lamp energy only, leaving overhead light isotropic.
+    float3 delta = uvw*Extent.xyz-Eye.xyz;
+    float3 dir = delta*rsqrt(max(dot(delta,delta),0.00001));
+    float3 value = PlumeLighting(sky,lamp,min(light,2.0),dir);
     return float4(value,saturate(field.a*8.0));
 }
 

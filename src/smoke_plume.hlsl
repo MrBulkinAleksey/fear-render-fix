@@ -31,10 +31,17 @@ float4 Tint : register(c7);      // linear particle colour, sprite centre U
 float4 Drift : register(c8);     // flow along emitter, sprite centre V
 float4 Axis : register(c9);      // box-relative position to distance along plume (0..1)
 
+float3 PlumeLighting(float sky,float lamp,float3 incident,float3 dir)
+{
+    float cosine = saturate(dot(Lamp.xyz,dir));
+    float phase = 0.85 + 1.2*SmokeProfile.z*cosine*cosine*cosine;
+    return 0.24 + 1.06*sky + incident*phase*lamp;
+}
+
 float Density(float3 uvw)
 {
 #ifdef PLUME_ATLAS
-    return AtlasVoxel(uvw).a * 0.125;
+    return saturate(AtlasVoxel(uvw).a * 8.0) * 0.125;
 #else
     return tex3Dlod(Medium, float4(uvw, 0)).a * 0.125;
 #endif
@@ -79,7 +86,7 @@ float4 SmokePlume(float2 pixel : VPOS, float3 ray : TEXCOORD0, out float hardwar
     float3 albedo = sprite * Tint.rgb;
     if (Flow.w < 0.5) albedo *= sprite;
     float3 dir = normalize(ray);
-    float phase = 0.85 + 1.2 * SmokeProfile.z * pow(saturate(dot(Lamp.xyz, dir)), 3.0);
+
     float delta = (finish - start) / 32.0;
     float ds = delta * length(ray);
     float transmittance = 1.0;
@@ -111,11 +118,11 @@ float4 SmokePlume(float2 pixel : VPOS, float3 ray : TEXCOORD0, out float hardwar
             // A broad overhead component keeps the upper and lower surfaces
             // distinct even in the spaces between local light cones.
 #ifdef PLUME_ATLAS
-            float3 light = medium.rgb*phase;
+            float3 light = medium.rgb;
 #else
             float sky = Transmission(samplePos, float3(0,1,0), radius);
             float lamp = Transmission(samplePos, Lamp.xyz, radius);
-            float3 light = 0.24 + 1.06 * sky + 2.0 * medium.rgb * phase * lamp;
+            float3 light = PlumeLighting(sky,lamp,2.0*medium.rgb,dir);
 #endif
             scatter += light * (transmittance * opacity);
             transmittance *= 1.0 - opacity;

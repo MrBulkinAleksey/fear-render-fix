@@ -17,10 +17,17 @@ struct Pass {
 };
 
 #include "smoke_gpu.inl"
+struct EmitterHistory {
+    Vec center{};
+    std::uint64_t frame{};
+    bool active{};
+};
+std::array<EmitterHistory,32> recent{};
 unsigned uploads=0, occupied=0, gpuDraws=0;
 
 void Release()
 {
+    recent={};
     gpu.Release();
     if (shader) IDirect3DPixelShader9_Release(shader);
     if (field) IDirect3DVolumeTexture9_Release(field);
@@ -222,9 +229,23 @@ bool Prepare(Pass& pass, const fsr_live::Camera& camera)
     pass.constants[2][3] = minRadius;
     pass.coverage = std::abs((pass.quad[3].x-pass.quad[0].x)*(pass.quad[3].y-pass.quad[0].y)) /
         (float(live.width)*float(live.height));
-    if (rtSmokeGpu && pass.coverage>=0.12f && gpu.Build(lo,step)) {
-        pass.useGpu=true;
-        return true;
+    if (rtSmokeGpu) {
+        auto* slot=&recent.front();
+        float best=std::max(16.f,minRadius*minRadius);
+        bool match=false;
+        for (auto& h : recent) {
+            Vec d=Delta(h.center,mean);
+            float distance=Dot(d,d);
+            if (live.frameId-h.frame<=2 && distance<best) {
+                best=distance;
+                slot=&h;
+                match=true;
+            } else if (!match && h.frame<slot->frame) slot=&h;
+        }
+        const float cutoff=(match && slot->active) ? 0.10f : 0.14f;
+        pass.useGpu=pass.coverage>=cutoff && gpu.Build(lo,step);
+        *slot={mean,live.frameId,pass.useGpu};
+        if (pass.useGpu) return true;
     }
     grid.fill({});
     for (std::size_t i = 0; i < batch.size(); ++i)

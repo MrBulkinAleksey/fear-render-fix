@@ -5,7 +5,13 @@ struct GpuVolume {
     IDirect3DSurface9* target[4]{};
     IDirect3DPixelShader9* program[4]{};
     UINT width{}, height{};
-    std::vector<Vertex> slices;
+    struct SliceVertex {
+        float x,y,z,rhw;
+        float atlas[3], volume[4];
+    };
+    static_assert(sizeof(SliceVertex)==44);
+    std::vector<SliceVertex> slices;
+    std::vector<WORD> indices;
     void Release() {
         for (auto& p : program) { if (p) IDirect3DPixelShader9_Release(p); p=nullptr; }
         for (auto& p : target) { if (p) IDirect3DSurface9_Release(p); p=nullptr; }
@@ -48,7 +54,7 @@ struct GpuVolume {
             }
             if (last[0]<first[0] || last[1]<first[1]) continue;
             for (int z=first[2];z<=last[2];++z) {
-                Vertex corners[4]{};
+                SliceVertex corners[4]{};
                 for (int k=0;k<4;++k) {
                     auto& v=corners[k];
                     const float x=float((k&1) ? last[0]+1 : first[0])-0.5f;
@@ -60,7 +66,10 @@ struct GpuVolume {
                     for (int a=0;a<3;++a) v.volume[a]=sigma*triangles[i*6].lighting[a];
                     v.volume[3]=sigma;
                 }
-                for (int k : {0,1,2,2,1,3}) slices.push_back(corners[k]);
+                // At most 128 particles x 30 slices x 4 vertices.
+                if (indices.size()<6*(slices.size()/4+1))
+                    for (int k : {0,1,2,2,1,3}) indices.push_back(WORD(slices.size()+k));
+                slices.insert(slices.end(),corners,corners+4);
             }
         }
         return !slices.empty();
@@ -101,7 +110,11 @@ struct GpuVolume {
         set(D3DRS_SRCBLEND,D3DBLEND_ONE);
         set(D3DRS_DESTBLEND,D3DBLEND_ONE);
         begin(0,true);
-        if (SUCCEEDED(hr)) hr=original.DrawPrimitiveUP(d,D3DPT_TRIANGLELIST,UINT(slices.size()/3),slices.data(),sizeof(Vertex));
+        constexpr DWORD sliceFormat=D3DFVF_XYZRHW | D3DFVF_TEX2 |
+            D3DFVF_TEXCOORDSIZE3(0) | D3DFVF_TEXCOORDSIZE4(1);
+        if (SUCCEEDED(hr)) hr=IDirect3DDevice9_SetFVF(d,sliceFormat);
+        if (SUCCEEDED(hr)) hr=original.DrawIndexedPrimitiveUP(d,D3DPT_TRIANGLELIST,0,UINT(slices.size()),
+            UINT(slices.size()/2),indices.data(),D3DFMT_INDEX16,slices.data(),sizeof(SliceVertex));
         set(D3DRS_ALPHABLENDENABLE,FALSE);
         begin(1,false);
         bind(3,0);

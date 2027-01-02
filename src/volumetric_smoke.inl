@@ -280,20 +280,30 @@ bool Render(IDirect3DDevice9* device, const fsr_live::Camera& camera, const Vec&
     const bool volume = plume::Prepare(pass, camera);
     // The volume marches shadows through the unattenuated field. Retain the
     // neighbour estimate for individual sprites and simplified DXR particles.
-    ShadeNeighbours();
+    if (!volume || rtReflections) ShadeNeighbours();
     const float phase = FlowPhase();
     const float constants[3][4] = {
         {1.0f/live.width, 1.0f/live.height, live.clipDepthScale, float(camera.zIntercept)},
         {forward[0], forward[1], forward[2], float(camera.zFromW)},
         {3.0f*phase, -12.0f*phase, 5.0f*phase, srgb ? 1.0f : 0.0f}
     };
-    // Radius and linear tint are validated above. Avoid classifying
-    // animated texture IDs or replacing native additive sparks.
-    const auto& sample = batch.front();
-    const bool dust = sample.color[0]>sample.color[2]*1.3f && sample.color[0]>0.05f;
-    const bool steam = !dust && sample.color[2]>0.55f && sample.radius<42.f;
-    const float profile[4] = {dust ? 0.55f : steam ? 0.18f : 0.30f,
-        dust ? 0.74f : steam ? 0.88f : 1.f, dust ? 0.55f : steam ? 1.15f : 1.f,0.f};
+    // Blend profiles by opacity over the whole emitter. Atlas animation
+    // and particle sorting must not flip the material of a plume.
+    float profile[4]{};
+    float mass=0;
+    for (const auto& puff : batch) {
+        const float r=puff.color[0], b=puff.color[2];
+        const float heat=std::clamp((r-1.6f*b-0.08f)*5.f,0.f,1.f);
+        const float dust=(1.f-heat)*std::clamp((r-1.15f*b)*8.f,0.f,1.f);
+        const float steam=(1.f-heat-dust)*std::clamp((b-0.45f)*5.f,0.f,1.f)*
+            std::clamp((54.f-puff.radius)/24.f,0.f,1.f);
+        const float smoke=1.f-steam-dust-heat;
+        profile[0]+=puff.alpha*(0.55f*dust+0.18f*steam+0.30f*smoke+0.24f*heat);
+        profile[1]+=puff.alpha*(0.74f*dust+0.88f*steam+smoke+1.12f*heat);
+        profile[2]+=puff.alpha*(0.55f*dust+1.15f*steam+smoke+0.72f*heat);
+        mass+=puff.alpha;
+    }
+    for (float& channel : profile) channel/=std::max(0.001f,mass);
     HRESULT hr = IDirect3DDevice9_SetVertexShader(device, nullptr);
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetFVF(device, Format);
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetPixelShader(device, volume ? plume::shader : shader);
