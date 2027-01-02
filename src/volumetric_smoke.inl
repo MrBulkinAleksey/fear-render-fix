@@ -356,7 +356,7 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
 {
     using namespace smoke;
     const bool singleQuad = primCount == 2 && (type == D3DPT_TRIANGLESTRIP || type == D3DPT_TRIANGLEFAN);
-    if (!rtEnabled || (!rtReflections && !rtSmoke) || !LiveActive() || live.evaluated || !live.cameraSeen ||
+    if (!rtEnabled || (!rtReflections && !rtSmoke && !rtFlashParticles) || !LiveActive() || live.evaluated || !live.cameraSeen ||
         (!singleQuad && type != D3DPT_TRIANGLELIST) || primCount < 2 || (primCount & 1u) || primCount > 2048) return false;
     DWORD blend = 0, zEnable = 0, zWrite = 1, src = 0, dst = 0, op = 0;
     if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||
@@ -477,7 +477,7 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
         smokeParticles + quads <= 2048 && rtView == 0;
     const char* reason = replace ? "none" : !rtSmoke ? "disabled" : additive ? "additive" :
         uvOffset < 0 ? "no-uv" : !live.packedDepth ? "no-depth" : rtView ? "debug" : "budget";
-    if (!replace && (!rtReflections || rtFrameParticles.size() >= 256)) return false;
+    if (!replace && !(rtFlashParticles && additive) && (!rtReflections || rtFrameParticles.size() >= 256)) return false;
     triangles.clear();
     batch.clear();
 
@@ -642,6 +642,14 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
             }
             Log("status stage=smoke-lighting radius_min=%.2f radius_max=%.2f lit=%u total=%zu peak=%.3f",
                 smallest, largest, lit, batch.size(), peak);
+        }
+    }
+    if (rtFlashParticles && additive) {
+        for (const auto& c : batch) {
+            if (rtFlashCandidates.size()>=256) break;
+            if (c.alpha>0.4f && c.radius>=8 && c.color[0]>0.75f)
+                rtFlashCandidates.push_back({{c.center[0],c.center[1],c.center[2]},c.radius,
+                    {c.color[0],c.color[1],c.color[2]},-c.alpha});
         }
     }
     if (rtReflections)

@@ -6,6 +6,27 @@ int main() {
     rt_scene::FlashPool flashes;
     static FrameData frame{};
     rt_link::Particle burst{{100,200,300},25,{1,0.8f,0.2f},-0.8f};
+    for (int fps : {30,60,120,144}) {
+        rt_scene::FlashPool pool;
+        int rises=0;
+        float last=0;
+        for (int i=0;i<fps;++i) {
+            pool.Advance(1000.f/fps,false);
+            pool.Observe(burst);
+            pool.Observe(burst);
+            frame.LightCount=0;
+            pool.Submit(frame);
+            float next=frame.LightCount ? frame.Lights[0].Color[0] : 0;
+            rises+=next>last;
+            last=next;
+        }
+        assert(rises==1);
+        for (int i=0;i<10;++i) pool.Advance(16,false);
+        pool.Observe(burst);
+        pool.Submit(frame);
+        assert(frame.LightCount==1);
+        frame.LightCount=0;
+    }
     flashes.Observe(burst);
     flashes.Submit(frame);
     assert(frame.LightCount==1 && frame.Lights[0].Position[1]==-3.f);

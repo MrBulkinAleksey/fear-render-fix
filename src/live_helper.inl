@@ -596,6 +596,7 @@ void LiveEndFrame(bool togglePressed)
     if (!live.wroteOutput) RtCopied(false, false);
     rtFrameLights.clear();
     rtFrameParticles.clear();
+    rtFlashCandidates.clear();
     live.evaluated = false;
     live.sceneCopied = false;
     live.sceneDepthFresh = false;

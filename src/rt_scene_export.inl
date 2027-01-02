@@ -2827,7 +2827,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
     static rt_scene::FlashPool flashes;
     flashes.Advance(float(frameMs),!historyValid || !rtFlashParticles);
     if (rtFlashParticles) {
-        for (const auto& particle : rtFrameParticles) flashes.Observe(particle);
+        for (const auto& particle : rtFlashCandidates) flashes.Observe(particle);
         flashes.Submit(frame);
     }
     for (const auto& area : scatteringAreas) area.Apply(frame);

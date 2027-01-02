@@ -209,7 +209,7 @@ std::array<rt_scene::ScatteringArea,16> scatteringAreas{};
 unsigned smokeParticles = 0;
 void ReleaseSmoke();
 std::vector<rt_link::Light> rtFrameLights;
-std::vector<rt_link::Particle> rtFrameParticles;
+std::vector<rt_link::Particle> rtFrameParticles, rtFlashCandidates;
 // [RayTracing] LightRadius: kept level lamps whose reach comes this close to the eye light the rays (game units)
 float rtLightRadius = 3000.0f;
 std::array<rt_link::Light, rt_link::ShadowLights> rtShadowLights{};
