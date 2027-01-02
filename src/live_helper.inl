@@ -121,6 +121,8 @@ bool LiveReady(IDirect3DDevice9* device, UINT outputWidth, UINT outputHeight)
         shared.MaxHeight = live.height;
         shared.Flags = P::ConfigureFlags::HighDynamicRange |
             P::ConfigureFlags::OptionalReactive |
+            (rtEnhancedInputs ? P::ConfigureFlags::EnhancedInputs | P::ConfigureFlags::ColorReactivity : 0u) |
+            (rtEnhancedInputs && rtMotionRepair ? P::ConfigureFlags::MotionRepair : 0u) |
             (live.nrEnabled ? P::ConfigureFlags::NeuralRendering : 0u) |
             (wantFg ? (P::ConfigureFlags::FrameGeneration | P::ConfigureFlags::EightBitFrames) : 0u);
         if (wantDxr) {
@@ -385,7 +387,10 @@ void LiveEvaluate(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3D
     const bool haveGBuffer = gbufferTargets.device == device && gbufferTargets.written &&
         gbufferTargets.width == live.width && gbufferTargets.height == live.height;
     auto* albedo = haveGBuffer ? gbufferTargets.textures[1] : nullptr;
-    if (!fearInputPass.Decode(device, source, SceneDepth(), objectMotion, albedo, reproject,
+    auto* spec = rtEnhancedInputs && haveGBuffer && gbufferTargets.specularWritten
+        ? gbufferTargets.textures[2] : nullptr;
+    if (!fearInputPass.Decode(device, source, SceneDepth(), objectMotion, albedo, spec,
+            gbufferTargets.specularSrgb, reproject,
             static_cast<float>(camera.zFromW), static_cast<float>(camera.zIntercept), static_cast<float>(clipScale),
             !reset, live.width, live.height, outputWidth, outputHeight))
         return;

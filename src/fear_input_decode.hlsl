@@ -2,11 +2,13 @@
 // and the universal dx12-render-helper (linear RGBA16F Color, R32F Depth [0..1], RG16F Motion prevUV - currUV).
 
 #include "viewmodel_motion.hlsli"
+#include "scene_radiance.hlsli"
 
 sampler2D sceneSampler : register(s0);
 sampler2D packedDepthSampler : register(s1);
 sampler2D motionOrDepthSampler : register(s2); // object motion (decode), device depth (G-buffer)
 sampler2D albedoSampler : register(s3);
+sampler2D specSampler : register(s4);
 
 float4 reproject0 : register(c0);
 float4 reproject1 : register(c1);
@@ -78,6 +80,22 @@ DecodeOut FearInputDecode(float2 uv : TEXCOORD0)
             mvPixels = cameraFallback ? cameraMotion : ViewModelMotion(objectPixels, hasObjMv, cameraMotion);
         }
     }
+    // Carry coverage independently of vector validity. Do not repair weapon
+    // motion or any pixel that already has an object vector.
+    if (flags.z >= 0.0)
+    {
+        float mask = 0.0;
+        if (flags.z > 0.0 && valid && !viewModel)
+        {
+            float4 spec = tex2D(specSampler,uv);
+            if (flags.w > 0.5) spec.rgb = SrgbToLinear(spec.rgb);
+            float rough = MaterialRoughness(spec.rgb,spec.a);
+            mask = flags.z * (1.0-smoothstep(0.18,ReflectionFadeEnd,rough)) *
+                saturate(3.0*max(spec.r,max(spec.g,spec.b)));
+        }
+        bool missing = valid && !viewModel && !hasObjMv && IsSkinned(mark) && cameraFallback;
+        o.color.a = (missing ? 0.0 : 0.5) + 0.49*saturate(mask);
+    }
     // UpscalerProtocol convention: motion stores prevUV - currUV, MotionScaleX/Y = +width/+height
     o.motion = float4(mvPixels * sizeParams.zw, 0.0, 1.0);
     return o;
@@ -114,11 +132,11 @@ RtGbufferOut FearRtGbufferPack(float2 uv : TEXCOORD0)
     float4 sp = tex2D(packedDepthSampler, uv);
     float intensity = flags.x > 0.5 ? max(sp.r, max(sp.g, sp.b)) : 0.04;
     if (flags.x > 0.5 && flags.y > 0.5) intensity = SrgbToLinear(intensity.xxx).x;
-    // Match F.E.A.R.'s MaterialRoughness (screen_reflections.hlsl) so every smooth surface
-    // that SSR traces with a sharp mirror ray (fearRoughness < 0.68) also gets a crisp
-    // roughness=0.04 DXR ray in dx12-render-helper with zero blur seam at the SSR->DXR boundary.
-    float fearRough = max(lerp(0.94, 0.10, sp.a), lerp(0.94, 0.10, saturate(intensity * 2.0)));
-    float gloss = flags.x > 0.5 ? (1.0 - smoothstep(0.68, 0.88, fearRough)) * 0.96 : 0.0;
+    // SSR spreads its lobe by blur*roughness^2. The helper decodes
+    // 1-gloss, so target the same width, including sharp mode.
+    float fearRough = MaterialRoughness(intensity.xxx,sp.a);
+    float rayRough = max(0.04,fearRough*sqrt(saturate(flags.w)));
+    float gloss = flags.x > 0.5 && intensity >= 0.02 && fearRough < ReflectionFadeEnd ? 1.0-rayRough : 0.0;
     // A rough reflection request can bypass the helper's camera visibility
     // check. Exclude first-person pixels even then, and keep the glossy
     // screen-sample rejection active so they cannot light secondary hits.

@@ -191,7 +191,7 @@ bool rtReflections = false, rtLampShadows = false, rtLampLight = false;
 // frame, and with ScreenReflectionsBlur 0 those of roughness 0.75 and over (half faded out) one ray a 2x2 block
 bool rtFastReflections = true;
 unsigned rtQuality = 2, rtEffects = 3, rtBudget = 10, rtTargetFps = 60;
-bool rtTiles = true, rtEnhancedInputs = true;
+bool rtTiles = true, rtEnhancedInputs = true, rtMotionRepair = true;
 float rtSkySeconds = 0;
 wchar_t rtSettingsPath[MAX_PATH]{};
 std::uint32_t rtSkip = 0; // live rt-skip: trace parts left out for a cost measurement
@@ -5319,6 +5319,7 @@ DWORD WINAPI Initialize(void* self)
         if (rtBudget == 1) rtBudget = 2;
         rtTargetFps = std::clamp(unsigned(GetPrivateProfileIntW(L"RayTracing", L"TargetFPS", 60, path)), 30u, 240u);
         rtTiles = GetPrivateProfileIntW(L"RayTracing", L"ReflectionTiles", 1, path) != 0;
+        rtMotionRepair = GetPrivateProfileIntW(L"RayTracing", L"MotionRepair", 1, path) != 0;
         rtEnhancedInputs = GetPrivateProfileIntW(L"RayTracing", L"EnhancedInputs", 1, path) != 0;
         live_server::dxrProbesEnabled.store((rtEffects & 4u) != 0, std::memory_order_relaxed);
         rtFastReflections = GetPrivateProfileIntW(L"RayTracing", L"FastReflections", 1, path) != 0;

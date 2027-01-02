@@ -97,7 +97,7 @@ struct FearInputPass {
 
     bool Decode(IDirect3DDevice9* dev, IDirect3DSurface9* source, IDirect3DTexture9* packedDepth,
         IDirect3DTexture9* objectMotion, IDirect3DTexture9* albedo,
-        const fsr_live::Matrix& reproject, float zFromW, float zIntercept,
+        IDirect3DTexture9* spec, bool specSrgb, const fsr_live::Matrix& reproject, float zFromW, float zIntercept,
         float clipScale, bool hasPrevious, UINT w, UINT h, UINT ow, UINT oh)
     {
         if (!Ensure(dev, w, h, ow, oh)) return false;
@@ -125,7 +125,8 @@ struct FearInputPass {
         original.SetTexture(dev, 2, reinterpret_cast<IDirect3DBaseTexture9*>(objectMotion));
         original.SetTexture(dev, 3, reinterpret_cast<IDirect3DBaseTexture9*>(albedo));
 
-        for (DWORD s = 0; s < 4; ++s) {
+        original.SetTexture(dev, 4, reinterpret_cast<IDirect3DBaseTexture9*>(spec ? spec : sceneCopy));
+        for (DWORD s = 0; s < 5; ++s) {
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_MINFILTER, D3DTEXF_POINT);
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
             IDirect3DDevice9_SetSamplerState(dev, s, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
@@ -163,6 +164,8 @@ struct FearInputPass {
         constants[23] = 1.0f / static_cast<float>(h);
         constants[24] = objectMotion ? 1.0f : 0.0f;
         constants[25] = albedo ? 1.0f : 0.0f;
+        constants[26] = rtEnhancedInputs ? (spec ? reflectionReactive : 0.f) : -1.f;
+        constants[27] = specSrgb ? 1.f : 0.f;
         IDirect3DDevice9_SetPixelShaderConstantF(dev, 0, constants, 7);
 
         const HRESULT hr = DrawFullscreenQuad(dev, w, h);
@@ -284,7 +287,7 @@ struct FearInputPass {
 
         const float zParams[4] = {zFromW, zIntercept, 0, 0};
         IDirect3DDevice9_SetPixelShaderConstantF(dev, 4, zParams, 1);
-        const float flagsConst[4] = {specTex ? 1.0f : 0.0f, specSrgb ? 1.0f : 0.0f, albedo ? 1.0f : 0.0f, 0};
+        const float flagsConst[4] = {specTex ? 1.0f : 0.0f, specSrgb ? 1.0f : 0.0f, albedo ? 1.0f : 0.0f, screenReflectionBlur};
         IDirect3DDevice9_SetPixelShaderConstantF(dev, 6, flagsConst, 1);
 
         const HRESULT hr = DrawFullscreenQuad(dev, w, h);
