@@ -2825,6 +2825,7 @@ void RtWriteUniversalPacket(const fsr_live::Camera& camera, bool reset, bool has
         }
     }
     frame.LightCount = lightCount;
+    if (rtSurfaceMarks) rtMarks.Submit(float(frameMs),!historyValid,frame.Fx);
     static rt_scene::FlashPool flashes;
     flashes.Advance(float(frameMs),!historyValid || !rtFlashParticles);
     if (rtFlashParticles) {

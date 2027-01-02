@@ -366,16 +366,24 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
 {
     using namespace smoke;
     const bool singleQuad = primCount == 2 && (type == D3DPT_TRIANGLESTRIP || type == D3DPT_TRIANGLEFAN);
-    if (!rtEnabled || (!rtReflections && !rtSmoke && !rtFlashParticles) || !LiveActive() || live.evaluated || !live.cameraSeen ||
+    if (!rtEnabled || (!rtReflections && !rtSmoke && !rtFlashParticles && !rtSurfaceMarks) || !LiveActive() || live.evaluated || !live.cameraSeen ||
         (!singleQuad && type != D3DPT_TRIANGLELIST) || primCount < 2 || (primCount & 1u) || primCount > 2048) return false;
     DWORD blend = 0, zEnable = 0, zWrite = 1, src = 0, dst = 0, op = 0;
     if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||
         FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ZENABLE, &zEnable)) || !zEnable ||
         FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ZWRITEENABLE, &zWrite)) || zWrite ||
         FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_BLENDOP, &op)) || op != D3DBLENDOP_ADD ||
-        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_SRCBLEND, &src)) || src != D3DBLEND_SRCALPHA ||
-        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_DESTBLEND, &dst)) ||
-        (dst != D3DBLEND_INVSRCALPHA && dst != D3DBLEND_ONE)) return false;
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_SRCBLEND, &src)) ||
+        FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_DESTBLEND, &dst))) return false;
+    // shaders/rigid/Translucent/multiply.fx. Do not suppress the host
+    // pigment or feed these draws into the particle/flash classifiers.
+    const bool mark=rtSurfaceMarks && src==D3DBLEND_ZERO && dst==D3DBLEND_SRCCOLOR;
+    if (mark) {
+        DWORD cull=0, z=0;
+        if (FAILED(IDirect3DDevice9_GetRenderState(device,D3DRS_CULLMODE,&cull)) || cull!=D3DCULL_NONE ||
+            FAILED(IDirect3DDevice9_GetRenderState(device,D3DRS_ZFUNC,&z)) ||
+            (z!=D3DCMP_LESSEQUAL && z!=D3DCMP_EQUAL && z!=D3DCMP_LESS)) return false;
+    } else if (src!=D3DBLEND_SRCALPHA || (dst!=D3DBLEND_INVSRCALPHA && dst!=D3DBLEND_ONE)) return false;
     IDirect3DSurface9* target = nullptr;
     if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &target)) || !target) return false;
     const bool mainScene = target == live.backBuffer;
@@ -389,6 +397,7 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
     if (SUCCEEDED(IDirect3DDevice9_GetPixelShader(device, &ps)) && ps) {
         UseShaderTable(device);
         const auto& pm = LookupShader(ps);
+        if (mark && (pm.diffuseSampler!=0 || pm.samplerCount!=1)) return false;
         pixelHash = pm.hash;
         if (pm.inverseLightRadius >= 0 || pm.normalSampler >= 0 || pm.nativeGBuffer ||
             pm.reflectionSceneSampler >= 0 || pm.skinned || pm.controlMap || pm.sky || pm.skybox) return false;
@@ -439,7 +448,7 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
         Log("status stage=particle-draw ps=0x%016llX type=%u indexed=%d up=%d primitives=%u additive=%d pos=%d color=%d uv=%d",
             static_cast<unsigned long long>(pixelHash), unsigned(type), int(indexed), int(upVertices != nullptr),
             primCount, int(dst == D3DBLEND_ONE), posOffset, colOffset, uvOffset);
-    if (posOffset < 0 || colOffset < 0) return false;
+    if (posOffset < 0 || colOffset < 0 || (mark && (!pixelHash || uvOffset<0))) return false;
 
     fsr_live::Camera camera{};
     try { camera = fsr_live::RecoverCamera(live.camera); }
@@ -450,7 +459,7 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
     if (SUCCEEDED(IDirect3DDevice9_GetVertexShader(device, &vs)) && vs) {
         UseShaderTable(device);
         const auto& vm = LookupShader(vs);
-        if (vm.skinned) return false;
+        if (vm.skinned || (mark && vm.objectToClip<0 && vm.objectToWorld<0)) return false;
         float m[4][4]{};
         if (vm.objectToWorld >= 0 && SUCCEEDED(IDirect3DDevice9_GetVertexShaderConstantF(device, vm.objectToWorld, &m[0][0], 4))) {
             for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) o2w[r][c] = m[r][c];
@@ -483,11 +492,11 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
     const UINT count = primCount * 3;
     const UINT inputCount = singleQuad ? 4 : count;
     UINT invisible = 0;
-    bool replace = rtSmoke && !additive && uvOffset >= 0 && live.packedDepth &&
+    bool replace = !mark && rtSmoke && !additive && uvOffset >= 0 && live.packedDepth &&
         smokeParticles + quads <= 2048 && rtView == 0;
     const char* reason = replace ? "none" : !rtSmoke ? "disabled" : additive ? "additive" :
         uvOffset < 0 ? "no-uv" : !live.packedDepth ? "no-depth" : rtView ? "debug" : "budget";
-    if (!replace && !(rtFlashParticles && additive) && (!rtReflections || rtFrameParticles.size() >= 256)) return false;
+    if (!mark && !replace && !(rtFlashParticles && additive) && (!rtReflections || rtFrameParticles.size() >= 256)) return false;
     triangles.clear();
     batch.clear();
 
@@ -589,6 +598,16 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
             const Vec e2 = Delta(corners[2].world, corners[0].world);
             const Vec normal{e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0]};
             const float area = std::sqrt(Dot(normal, normal));
+            if (mark) {
+                if (seam || !(area>1.5f*r2Max) ||
+                    std::abs(Dot(normal,Delta(corners[3].world,corners[0].world)))>area*0.25f) continue;
+                // The input is centimetres, Y up. Use the inscribed disc
+                // of a compact quad, so highlights stay inside the mark.
+                rtMarks.Observe({{center[0]*0.01f,-center[2]*0.01f,center[1]*0.01f},
+                    std::sqrt(r2Max)*0.005f,{normal[0]/area,-normal[2]/area,normal[1]/area},
+                    float(combinedAlpha>>24)/255.f});
+                continue;
+            }
             if (!(area > 1e-4f) || std::abs(Dot(normal,camFwd)) < 0.8f * area) continue;
             const float radius = std::sqrt(r2Max) * 0.65f;
             if (!std::isfinite(radius) || radius < 0.5f || radius > 180.0f) continue;
@@ -626,6 +645,7 @@ bool DrawParticles(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UI
         IDirect3DVertexBuffer9_Release(vb);
         if (!read && capturedDevice == device) Log("status stage=particle-skip reason=vertex-copy stride=%u", stride);
     }
+    if (mark) return false;
     // Publish the same lighting to reflections only after the replacement
     // succeeds. A rejected or mixed draw keeps the game's particle colours.
     if (replace && (batch.empty() || triangles.size() != batch.size()*6 || batch.size() + invisible != quads)) {

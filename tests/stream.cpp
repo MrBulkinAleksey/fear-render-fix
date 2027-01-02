@@ -1,8 +1,25 @@
 #include "rt_stream.hpp"
 #include "particle_lighting.hpp"
+#include "surface_marks.hpp"
 #include <cassert>
 int main() {
     using namespace RenderScene;
+    rt_scene::StaticMarks marks;
+    Effects fx{};
+    SurfaceMark spot{{1,2,3},0.1f,{0,0,1},1.f};
+    for (int i=0;i<100;++i) {
+        marks.Observe(spot);
+        marks.Observe(spot);
+        marks.Submit(250,false,fx);
+        assert(fx.Paint.Valid==((i>0 && i<87) ? -1.f : 0.f));
+    }
+    marks.Submit(16,true,fx);
+    for (int i=0;i<100;++i) {
+        spot.Center[0]+=0.025f;
+        marks.Observe(spot);
+        marks.Submit(16,false,fx);
+        assert(fx.Paint.Valid==0.f);
+    }
     rt_scene::FlashPool flashes;
     static FrameData frame{};
     rt_link::Particle burst{{100,200,300},25,{1,0.8f,0.2f},-0.8f};
